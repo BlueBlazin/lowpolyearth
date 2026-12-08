@@ -136,9 +136,9 @@ const EXISTING_LANDMARKS: &[Landmark] = &[
     },
     Landmark {
         name: "golden-gate-bridge",
-        lat_deg: 37.8202408,
-        lon_deg: -122.4785700,
-        heading_deg: 353.7, // surveyed OSM axis; +z toward Marin
+        lat_deg: 37.8197580,
+        lon_deg: -122.4785620,
+        heading_deg: 354.73, // surveyed OSM tower-to-tower axis; +z toward Marin
         base: Base::Fixed(0.0),
         bbox_min: [-25.0, 0.0, -1370.0],
         bbox_max: [25.0, 231.0, 1370.0],

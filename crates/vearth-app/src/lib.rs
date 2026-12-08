@@ -3,17 +3,22 @@
 #![recursion_limit = "256"]
 
 pub mod admission;
+pub mod aerial_lut;
 pub mod app;
 pub mod atlas;
 mod benchmark_drone;
 pub mod camera;
 pub mod capture;
 mod cloud_shadows;
-mod egui_input;
+pub mod egui_input;
+pub mod foliage_atlas;
 pub mod gfx;
+pub mod ground_cover;
+pub mod hiz_cull;
 pub mod host;
 pub mod image_contract;
 pub mod input;
+pub mod landscape_textures;
 mod launch_wordmark;
 mod local_time;
 pub mod location;
@@ -35,7 +40,12 @@ mod sky_environment;
 pub mod solar;
 pub mod streaming;
 pub mod telemetry;
+pub mod terrain_atlas;
 pub mod transition;
+pub mod tree_impostor;
+pub mod water_prepass;
+pub mod water_reflection;
+pub mod water_textures;
 pub mod weather;
 mod world_aa;
 

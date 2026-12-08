@@ -914,6 +914,7 @@ fn build_generated_building_samples(
                 location_rad: Some(self.2),
                 roof_shape: None,
                 use_kind: self.1.unwrap_or_default(),
+                landmark_role: Default::default(),
                 rings: vec![
                     vec![[-4.0, -4.0], [4.0, -4.0], [4.0, 4.0], [-4.0, 4.0]]
                         .into_iter()
@@ -4045,7 +4046,7 @@ impl ApplicationHandler for StageApp {
                 .create_window(
                     Window::default_attributes()
                         .with_title(WINDOW_TITLE)
-                        .with_inner_size(winit::dpi::LogicalSize::new(1280, 800)),
+                        .with_inner_size(winit::dpi::LogicalSize::new(1280, 720)),
                 )
                 .expect("stage window"),
         );
@@ -4165,10 +4166,12 @@ pub fn run_native(options: StageOptions) {
 /// layout, lighting and camera math with the interactive workspace.
 pub fn run_screenshot(
     out: &str,
-    width: u32,
-    height: u32,
+    _width: u32,
+    _height: u32,
     options: StageOptions,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let width = crate::gfx::ENGINE_RENDER_WIDTH;
+    let height = crate::gfx::ENGINE_RENDER_HEIGHT;
     let instance =
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {

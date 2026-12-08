@@ -169,7 +169,8 @@ impl Fixture {
             pass.draw(0..vertices.len() as u32, 0..1);
         }
         if let Some(targets) = &ms {
-            self.aa.resolve_depth(&mut encoder, targets, &depth_view);
+            self.aa
+                .resolve_depth(&mut encoder, targets, &depth_view, None);
         }
         let buffers: Vec<_> = [&color, &depth]
             .into_iter()

@@ -53,6 +53,9 @@ const MAX_CLIFF_LINES_PER_PACK: usize = 8_192;
 const MAX_CLIFF_POINTS_PER_PACK: usize = 65_536;
 const MAX_CLIFF_PROJECTED_BYTES: usize = 8 * 1024 * 1024;
 const MAX_EXACT_TREES_PER_PACK: usize = 4_096;
+const MAX_LANDMARK_HINTS_PER_PACK: usize = 512;
+const MAX_FERRY_ROUTES_PER_PACK: usize = 64;
+const MAX_WATERFALLS_PER_PACK: usize = 128;
 /// Fixed-detail query support retained for detached night-light proxy callers.
 /// z14 retains mapped medium/tall buildings while bounding the query to a 5x5
 /// tile window.
@@ -378,7 +381,7 @@ fn building_use(detail: Option<&str>) -> BuildingUse {
         Some("industrial" | "warehouse" | "hangar" | "factory") => BuildingUse::Industrial,
         Some(
             "chimney" | "smokestack" | "silo" | "storage_tank" | "water_tower" | "cooling_tower"
-            | "spire" | "steeple",
+            | "spire" | "steeple" | "bridge" | "bridge_support" | "pylon" | "viaduct",
         ) => BuildingUse::Utility,
         Some(
             "school" | "university" | "hospital" | "civic" | "public" | "government" | "church"
@@ -406,6 +409,35 @@ fn building_roof(shape: Option<&str>) -> Option<RoofShape> {
     })
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum BuildingLandmarkRole {
+    #[default]
+    None,
+    Church,
+    Mosque,
+    Temple,
+    Synagogue,
+    CivicHall,
+    WaterTower,
+}
+
+fn building_landmark_role(detail: Option<&str>) -> BuildingLandmarkRole {
+    match detail {
+        Some(
+            "church" | "cathedral" | "chapel" | "basilica" | "spire" | "steeple" | "bell_tower"
+            | "campanile",
+        ) => BuildingLandmarkRole::Church,
+        Some("mosque" | "minaret") => BuildingLandmarkRole::Mosque,
+        Some("temple" | "shrine" | "pagoda") => BuildingLandmarkRole::Temple,
+        Some("synagogue") => BuildingLandmarkRole::Synagogue,
+        Some("townhall" | "museum" | "palace" | "castle" | "courthouse" | "train_station") => {
+            BuildingLandmarkRole::CivicHall
+        }
+        Some("water_tower") => BuildingLandmarkRole::WaterTower,
+        _ => BuildingLandmarkRole::None,
+    }
+}
+
 pub struct Building {
     pub rings: Rings,
     /// Latitude/longitude in radians from the source component bounds, before local
@@ -420,6 +452,34 @@ pub struct Building {
     /// or a particular use merely from the country containing the footprint.
     pub roof_shape: Option<RoofShape>,
     pub use_kind: BuildingUse,
+    /// Specific landmark typology preserved from `kind_detail` before collapsing
+    /// into [`BuildingUse`].
+    pub landmark_role: BuildingLandmarkRole,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LandmarkHintKind {
+    ChristianChurch,
+    IslamicMosque,
+    EastAsianTemple,
+    PlazaFountain,
+    Monument,
+}
+
+/// Source POI hint for architectural landmark superstructures and civic focal
+/// features (churches, mosques, temples, plaza fountains, monuments).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LandmarkHint {
+    pub point: [f32; 2],
+    pub kind: LandmarkHintKind,
+    pub seed: u64,
+}
+
+/// Source POI locating a mapped waterfall for cascade / mist generation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WaterfallPoi {
+    pub point: [f32; 2],
+    pub seed: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -762,6 +822,7 @@ impl Water {
 pub struct FeaturePack {
     pub buildings: Vec<Building>,
     pub observation_hints: Vec<ObservationHint>,
+    pub landmark_hints: Vec<LandmarkHint>,
     pub exact_trees: Vec<ExactTree>,
     pub cliffs: Vec<CliffLine>,
     pub roads: Vec<Road>,
@@ -775,6 +836,14 @@ pub struct FeaturePack {
     pub ground: Vec<(GroundKind, Rings)>,
     /// Source-preserved agricultural and floral polygons.
     pub flora: Vec<FloraRegion>,
+    /// Pedestrian plazas and civic squares preserved alongside `GroundKind::Paved`.
+    pub plazas: Vec<Rings>,
+    /// Harbor piers preserved alongside `GroundKind::Paved`.
+    pub piers: Vec<Rings>,
+    /// Mapped maritime/lake ferry routes extracted from `roads.kind == "ferry"`.
+    pub ferry_routes: Vec<Vec<[f32; 2]>>,
+    /// Mapped waterfall POIs extracted from `pois.kind == "waterfall"`.
+    pub waterfalls: Vec<WaterfallPoi>,
     /// Coarse official z0–7 landcover, kept separate from detailed landuse so
     /// consumer authority remains explicit.
     pub regional_landcover: Vec<RegionalLandcoverRegion>,
@@ -797,6 +866,7 @@ impl FeaturePack {
         FeaturePack {
             buildings: Vec::new(),
             observation_hints: Vec::new(),
+            landmark_hints: Vec::new(),
             exact_trees: Vec::new(),
             cliffs: Vec::new(),
             roads: Vec::new(),
@@ -807,6 +877,10 @@ impl FeaturePack {
             forest: Vec::new(),
             ground: Vec::new(),
             flora: Vec::new(),
+            plazas: Vec::new(),
+            piers: Vec::new(),
+            ferry_routes: Vec::new(),
+            waterfalls: Vec::new(),
             regional_landcover: Vec::new(),
             regional_landcover_mode: RegionalLandcoverMode::SelectiveRegionalTerrain,
             bridges: Vec::new(),
@@ -818,6 +892,7 @@ impl FeaturePack {
     pub fn is_empty(&self) -> bool {
         self.buildings.is_empty()
             && self.observation_hints.is_empty()
+            && self.landmark_hints.is_empty()
             && self.exact_trees.is_empty()
             && self.cliffs.is_empty()
             && self.roads.is_empty()
@@ -826,6 +901,10 @@ impl FeaturePack {
             && self.forest.is_empty()
             && self.ground.is_empty()
             && self.flora.is_empty()
+            && self.plazas.is_empty()
+            && self.piers.is_empty()
+            && self.ferry_routes.is_empty()
+            && self.waterfalls.is_empty()
             && self.regional_landcover.is_empty()
             && self.bridges.is_empty()
     }
@@ -3085,6 +3164,7 @@ fn append_buildings(
                 continue;
             }
             let (rings, location_rad) = p.geometry_with_location(&component.paths);
+            let detail = f.get(layer, "kind_detail").and_then(Value::as_str);
             pack.buildings.push(Building {
                 rings,
                 location_rad,
@@ -3093,7 +3173,8 @@ fn append_buildings(
                 seed,
                 kind,
                 roof_shape: building_roof(f.get(layer, "roof:shape").and_then(Value::as_str)),
-                use_kind: building_use(f.get(layer, "kind_detail").and_then(Value::as_str)),
+                use_kind: building_use(detail),
+                landmark_role: building_landmark_role(detail),
             });
         }
     }
@@ -3339,6 +3420,10 @@ fn append_semantic_buildings(
                 continue;
             }
             let (rings, location_rad) = p.geometry_with_location(&component.paths);
+            let detail = facts
+                .physical
+                .kind_detail
+                .and_then(|fact| tile.source_text(layer, fact));
             pack.buildings.push(Building {
                 rings,
                 location_rad,
@@ -3352,12 +3437,8 @@ fn append_semantic_buildings(
                         .roof_shape
                         .and_then(|fact| tile.source_text(layer, fact)),
                 ),
-                use_kind: building_use(
-                    facts
-                        .physical
-                        .kind_detail
-                        .and_then(|fact| tile.source_text(layer, fact)),
-                ),
+                use_kind: building_use(detail),
+                landmark_role: building_landmark_role(detail),
             });
         }
         if pack.buildings.len() == initial_count {
@@ -3383,7 +3464,7 @@ fn append_semantic_poi_features(
     let Some(layer) = tile.semantic_layer("pois") else {
         return;
     };
-    if z < 15 {
+    if z < 14 {
         for _ in &layer.features {
             report.discarded(
                 SemanticLayerFamily::Pois,
@@ -3426,6 +3507,60 @@ fn append_semantic_poi_features(
             continue;
         }
         let source_kind = facts.kind.and_then(|fact| tile.source_text(layer, fact));
+        let religion = facts
+            .religion
+            .and_then(|fact| tile.source_text(layer, fact));
+        if source_kind == Some("waterfall") {
+            let Some(first) = feature.paths.iter().flatten().next().copied() else {
+                report.rejected(
+                    SemanticLayerFamily::Pois,
+                    SemanticDiscardReason::UnsupportedGeometry,
+                );
+                continue;
+            };
+            let seed = feature_seed(semantic.source_id, z, tx, ty, first, source_layer.extent);
+            for point in projection.paths_to_en(&feature.paths).into_iter().flatten() {
+                pack.waterfalls.push(WaterfallPoi { point, seed });
+            }
+            report.consumed(SemanticLayerFamily::Pois);
+            continue;
+        }
+        let landmark_kind = match source_kind {
+            Some("church" | "cathedral" | "chapel") => Some(LandmarkHintKind::ChristianChurch),
+            Some("mosque") => Some(LandmarkHintKind::IslamicMosque),
+            Some("temple" | "shrine" | "pagoda") => Some(LandmarkHintKind::EastAsianTemple),
+            Some("place_of_worship") => match religion {
+                Some("muslim" | "islam") => Some(LandmarkHintKind::IslamicMosque),
+                Some("buddhist" | "shinto" | "taoist") => Some(LandmarkHintKind::EastAsianTemple),
+                Some("christian") | None => Some(LandmarkHintKind::ChristianChurch),
+                _ => None,
+            },
+            Some("fountain") => Some(LandmarkHintKind::PlazaFountain),
+            Some("monument" | "memorial") => Some(LandmarkHintKind::Monument),
+            _ => None,
+        };
+        if let Some(kind) = landmark_kind {
+            let Some(first) = feature.paths.iter().flatten().next().copied() else {
+                report.rejected(
+                    SemanticLayerFamily::Pois,
+                    SemanticDiscardReason::UnsupportedGeometry,
+                );
+                continue;
+            };
+            let seed = feature_seed(semantic.source_id, z, tx, ty, first, source_layer.extent);
+            for point in projection.paths_to_en(&feature.paths).into_iter().flatten() {
+                pack.landmark_hints.push(LandmarkHint { point, kind, seed });
+            }
+            report.consumed(SemanticLayerFamily::Pois);
+            continue;
+        }
+        if z < 15 {
+            report.discarded(
+                SemanticLayerFamily::Pois,
+                SemanticDiscardReason::RankOrMinimumZoom,
+            );
+            continue;
+        }
         if source_kind == Some("tree") {
             let Some(first) = feature.paths.iter().flatten().next().copied() else {
                 report.rejected(
@@ -3524,6 +3659,60 @@ fn finalize_exact_trees(
             SemanticDiscardReason::ConsumerBudget,
         );
     }
+}
+
+fn finalize_landmark_hints(pack: &mut FeaturePack, half_e_m: f64, half_n_m: f64) {
+    let (half_e_m, half_n_m) = (half_e_m.abs() as f32 + 12.0, half_n_m.abs() as f32 + 12.0);
+    pack.landmark_hints.retain(|hint| {
+        hint.point[0].is_finite()
+            && hint.point[1].is_finite()
+            && hint.point[0].abs() <= half_e_m
+            && hint.point[1].abs() <= half_n_m
+    });
+    pack.landmark_hints.sort_by(|left, right| {
+        left.kind
+            .cmp(&right.kind)
+            .then_with(|| left.seed.cmp(&right.seed))
+            .then_with(|| left.point[0].total_cmp(&right.point[0]))
+            .then_with(|| left.point[1].total_cmp(&right.point[1]))
+    });
+    pack.landmark_hints.dedup_by(|left, right| {
+        left.kind == right.kind
+            && left.seed == right.seed
+            && (left.point[0] - right.point[0]).abs() < 0.25
+            && (left.point[1] - right.point[1]).abs() < 0.25
+    });
+    pack.landmark_hints.truncate(MAX_LANDMARK_HINTS_PER_PACK);
+}
+
+fn finalize_waterfalls(pack: &mut FeaturePack, half_e_m: f64, half_n_m: f64) {
+    let (half_e_m, half_n_m) = (half_e_m.abs() as f32 + 24.0, half_n_m.abs() as f32 + 24.0);
+    pack.waterfalls.retain(|wf| {
+        wf.point[0].is_finite()
+            && wf.point[1].is_finite()
+            && wf.point[0].abs() <= half_e_m
+            && wf.point[1].abs() <= half_n_m
+    });
+    pack.waterfalls.sort_by(|left, right| {
+        left.seed
+            .cmp(&right.seed)
+            .then_with(|| left.point[0].total_cmp(&right.point[0]))
+            .then_with(|| left.point[1].total_cmp(&right.point[1]))
+    });
+    pack.waterfalls.dedup_by(|left, right| {
+        left.seed == right.seed
+            && (left.point[0] - right.point[0]).abs() < 0.5
+            && (left.point[1] - right.point[1]).abs() < 0.5
+    });
+    pack.waterfalls.truncate(MAX_WATERFALLS_PER_PACK);
+}
+
+fn finalize_ferry_routes(pack: &mut FeaturePack) {
+    pack.ferry_routes.retain(|route| route.len() >= 2);
+    pack.ferry_routes
+        .sort_by(|left, right| cliff_points_cmp(left, right));
+    pack.ferry_routes.dedup();
+    pack.ferry_routes.truncate(MAX_FERRY_ROUTES_PER_PACK);
 }
 
 fn append_semantic_cliffs(
@@ -3771,8 +3960,13 @@ fn append_semantic_land_regions(
         } else if layer_name == "landuse"
             && let Some(kind) = ground_kind(source_kind)
         {
-            pack.ground
-                .push((kind, projection.paths_to_en(&feature.paths)));
+            let rings = projection.paths_to_en(&feature.paths);
+            if landuse_class == Some(LanduseKind::Pedestrian) {
+                pack.plazas.push(rings.clone());
+            } else if landuse_class == Some(LanduseKind::Pier) {
+                pack.piers.push(rings.clone());
+            }
+            pack.ground.push((kind, rings));
         } else {
             report.rejected(
                 SemanticLayerFamily::from_name(layer_name),
@@ -4045,8 +4239,20 @@ fn reconcile_watercourse_fragments(watercourses: &mut Vec<Watercourse>) {
     *watercourses = reconciled;
 }
 
+#[cfg(test)]
 fn append_semantic_roads(
     roads: &mut Vec<Road>,
+    tile: &SemanticTile,
+    tile_key: TileKey,
+    origin: (f64, f64),
+    report: &mut SemanticConsumerReport,
+) {
+    append_semantic_roads_and_ferries(roads, None, tile, tile_key, origin, report);
+}
+
+fn append_semantic_roads_and_ferries(
+    roads: &mut Vec<Road>,
+    mut ferry_routes: Option<&mut Vec<Vec<[f32; 2]>>>,
     tile: &SemanticTile,
     tile_key: TileKey,
     origin: (f64, f64),
@@ -4088,17 +4294,30 @@ fn append_semantic_roads(
                     == Some(&Value::Bool(true))
             };
             let is_bridge = raw_true(facts.physical.is_bridge);
-            let Some(class) = facts.physical.kind.and_then(|fact| {
-                tile.source_text(layer, fact).and_then(|kind| {
-                    road_class_for_feature(
-                        kind,
-                        facts
-                            .physical
-                            .kind_detail
-                            .and_then(|detail| tile.source_text(layer, detail)),
-                        is_bridge,
-                    )
-                })
+            let source_kind = facts
+                .physical
+                .kind
+                .and_then(|fact| tile.source_text(layer, fact));
+            if source_kind == Some("ferry")
+                && !raw_true(facts.physical.is_tunnel)
+                && let Some(ferries) = ferry_routes.as_deref_mut()
+            {
+                for path in &feature.paths {
+                    if path.len() >= 2 && ferries.len() < MAX_FERRY_ROUTES_PER_PACK {
+                        let (geometry, _) = p.road_geometry_with_location(path);
+                        ferries.push(geometry);
+                    }
+                }
+            }
+            let Some(class) = source_kind.and_then(|kind| {
+                road_class_for_feature(
+                    kind,
+                    facts
+                        .physical
+                        .kind_detail
+                        .and_then(|detail| tile.source_text(layer, detail)),
+                    is_bridge,
+                )
             }) else {
                 let reason = if facts.physical.kind.is_some_and(|fact| {
                     fact.normalized == crate::protomaps_semantics::NormalizedValue::Invalid
@@ -4194,7 +4413,14 @@ fn append_current_tile_features(
     );
     append_semantic_cliffs(pack, tile, tile_key, origin, report);
 
-    append_semantic_roads(&mut pack.roads, tile, tile_key, origin, report);
+    append_semantic_roads_and_ferries(
+        &mut pack.roads,
+        Some(&mut pack.ferry_routes),
+        tile,
+        tile_key,
+        origin,
+        report,
+    );
 
     if let Some(layer) = tile.semantic_layer("water") {
         let p = proj(layer.extent);
@@ -4469,6 +4695,9 @@ impl VectorSource for ProtomapsSource {
                 self.semantic_telemetry.record_consumer(&regional_report);
             } else if query.kind == VectorQueryKind::TerrainDetail {
                 finalize_exact_trees(&mut pack, half_e_m, half_n_m, &mut detail_report);
+                finalize_landmark_hints(&mut pack, half_e_m, half_n_m);
+                finalize_waterfalls(&mut pack, half_e_m, half_n_m);
+                finalize_ferry_routes(&mut pack);
                 finalize_cliffs(&mut pack, half_e_m, half_n_m, &mut detail_report);
                 if !enforce_watercourse_budget(
                     &mut pack,
@@ -5386,6 +5615,7 @@ mod tests {
                         } else {
                             building_use(None)
                         },
+                        landmark_role: BuildingLandmarkRole::None,
                     };
                     assert_building_equal(&original, &pack.buildings[0]);
                 }
@@ -8541,5 +8771,58 @@ mod tests {
                 .unwrap_or_else(|| panic!("{expected}: no location"));
             assert_eq!(location.name, expected, "{location:?}");
         }
+    }
+
+    #[test]
+    fn landmark_roles_hints_plazas_piers_ferries_and_waterfalls_survive_ingestion() {
+        assert_eq!(
+            building_landmark_role(Some("cathedral")),
+            BuildingLandmarkRole::Church
+        );
+        assert_eq!(
+            building_landmark_role(Some("mosque")),
+            BuildingLandmarkRole::Mosque
+        );
+        assert_eq!(
+            building_landmark_role(Some("pagoda")),
+            BuildingLandmarkRole::Temple
+        );
+        assert_eq!(
+            building_landmark_role(Some("water_tower")),
+            BuildingLandmarkRole::WaterTower
+        );
+        assert_eq!(
+            building_landmark_role(Some("house")),
+            BuildingLandmarkRole::None
+        );
+
+        let mut pack = FeaturePack::empty();
+        assert!(pack.is_empty());
+        for i in 0..(MAX_LANDMARK_HINTS_PER_PACK + 25) {
+            pack.landmark_hints.push(LandmarkHint {
+                point: [i as f32 * 0.1, 0.0],
+                kind: LandmarkHintKind::ChristianChurch,
+                seed: i as u64,
+            });
+        }
+        finalize_landmark_hints(&mut pack, 500.0, 500.0);
+        assert_eq!(pack.landmark_hints.len(), MAX_LANDMARK_HINTS_PER_PACK);
+        assert!(!pack.is_empty());
+
+        for i in 0..(MAX_WATERFALLS_PER_PACK + 10) {
+            pack.waterfalls.push(WaterfallPoi {
+                point: [0.0, i as f32 * 0.5],
+                seed: i as u64,
+            });
+        }
+        finalize_waterfalls(&mut pack, 500.0, 500.0);
+        assert_eq!(pack.waterfalls.len(), MAX_WATERFALLS_PER_PACK);
+
+        for i in 0..(MAX_FERRY_ROUTES_PER_PACK + 5) {
+            pack.ferry_routes
+                .push(vec![[0.0, i as f32], [10.0, i as f32]]);
+        }
+        finalize_ferry_routes(&mut pack);
+        assert_eq!(pack.ferry_routes.len(), MAX_FERRY_ROUTES_PER_PACK);
     }
 }

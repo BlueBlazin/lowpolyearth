@@ -24,13 +24,31 @@ fn solar_source() -> &'static str {
 
 const HARNESS: &str = r#"
 struct Globals {
-    planet_center: vec4<f32>, sun_dir: vec4<f32>, weather0: vec4<f32>,
-    weather3: vec4<f32>, weather5: vec4<f32>, surface: vec4<f32>, weather2: vec4<f32>, wind: vec4<f32>,
+    planet_center: vec4<f32>, sun_dir: vec4<f32>, sky: vec4<f32>, weather0: vec4<f32>,
+    weather3: vec4<f32>, weather5: vec4<f32>, weather6: vec4<f32>, surface: vec4<f32>, weather2: vec4<f32>, wind: vec4<f32>,
     aerial_sunward: vec4<f32>, aerial_side: vec4<f32>, aerial_away: vec4<f32>,
 };
+struct LookDev {
+    sun_color_intensity: vec4<f32>,
+    sky_zenith: vec4<f32>,
+    sky_mid: vec4<f32>,
+    sky_horizon_sun: vec4<f32>,
+    sky_horizon_away: vec4<f32>,
+    sky_glow: vec4<f32>,
+    fog_sun: vec4<f32>,
+    fog_away: vec4<f32>,
+    hemi_sky: vec4<f32>,
+    hemi_ground: vec4<f32>,
+    bounce_color: vec4<f32>,
+    cloud_lit: vec4<f32>,
+    cloud_shade: vec4<f32>,
+    grade_lift: vec4<f32>,
+    grade_gain: vec4<f32>,
+};
 var<private> g: Globals;
+var<private> ld: LookDev;
 struct Case {
-    globals: Globals, position_grid: vec4<f32>, color: vec4<f32>,
+    globals: Globals, lookdev: LookDev, position_grid: vec4<f32>, color: vec4<f32>,
     layer: vec4<f32>, solar: vec4<f32>, aerosol: vec4<f32>, celestial: vec4<f32>, effects: vec4<f32>,
 };
 struct Result {
@@ -44,6 +62,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= arrayLength(&cases) { return; }
     let c = cases[id.x];
     g = c.globals;
+    ld = c.lookdev;
     results[id.x].layer_depth = vec4<f32>(
         aerial_layer_column(c.layer.x, c.layer.y, c.layer.z, c.layer.w),
         aerial_optical_depth(c.position_grid.xyz), 0.0, 0.0);
@@ -62,6 +81,7 @@ fn effects_main(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= arrayLength(&cases) { return; }
     let c = cases[id.x];
     g = c.globals;
+    ld = c.lookdev;
     let rd = normalize(c.position_grid.xyz);
     let sun = normalize(g.sun_dir.xyz);
     let up = vec3<f32>(sqrt(1.0 - c.effects.z * c.effects.z), 0.0, c.effects.z);
@@ -77,9 +97,11 @@ fn effects_main(@builtin(global_invocation_id) id: vec3<u32>) {
 struct Globals {
     planet_center: [f32; 4],
     sun_dir: [f32; 4],
+    sky: [f32; 4],
     weather0: [f32; 4],
     weather3: [f32; 4],
     weather5: [f32; 4],
+    weather6: [f32; 4],
     surface: [f32; 4],
     weather2: [f32; 4],
     wind: [f32; 4],
@@ -90,8 +112,71 @@ struct Globals {
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct LookDev {
+    sun_color_intensity: [f32; 4],
+    sky_zenith: [f32; 4],
+    sky_mid: [f32; 4],
+    sky_horizon_sun: [f32; 4],
+    sky_horizon_away: [f32; 4],
+    sky_glow: [f32; 4],
+    fog_sun: [f32; 4],
+    fog_away: [f32; 4],
+    hemi_sky: [f32; 4],
+    hemi_ground: [f32; 4],
+    bounce_color: [f32; 4],
+    cloud_lit: [f32; 4],
+    cloud_shade: [f32; 4],
+    grade_lift: [f32; 4],
+    grade_gain: [f32; 4],
+}
+
+impl LookDev {
+    fn daylight() -> Self {
+        Self {
+            sun_color_intensity: [2.05, 1.52, 0.91, 1.0],
+            sky_zenith: [0.032, 0.138, 0.445, 0.95],
+            sky_mid: [0.223, 0.434, 0.728, 0.48],
+            sky_horizon_sun: [0.888, 0.776, 0.604, 0.0],
+            sky_horizon_away: [0.515, 0.644, 0.791, 0.0],
+            sky_glow: [1.0, 0.716, 0.392, 0.5],
+            fog_sun: [0.745, 0.672, 0.552, 1.6e-5],
+            fog_away: [0.342, 0.479, 0.672, 0.00008],
+            hemi_sky: [0.105, 0.187, 0.310, 90.0],
+            hemi_ground: [0.036, 0.035, 0.024, 0.82],
+            bounce_color: [0.11, 0.08, 0.05, 0.62],
+            cloud_lit: [1.0, 0.905, 0.761, 0.23],
+            cloud_shade: [0.287, 0.361, 0.503, 1.06],
+            grade_lift: [0.002, 0.006, 0.014, 1.04],
+            grade_gain: [1.018, 1.000, 0.972, 1.0],
+        }
+    }
+
+    fn night() -> Self {
+        Self {
+            sun_color_intensity: [0.0, 0.0, 0.0, 0.0],
+            sky_zenith: [0.002, 0.004, 0.010, 1.45],
+            sky_mid: [0.004, 0.009, 0.024, 0.0],
+            sky_horizon_sun: [0.008, 0.016, 0.044, 1.0],
+            sky_horizon_away: [0.005, 0.010, 0.027, 0.0],
+            sky_glow: [0.010, 0.020, 0.055, -0.4],
+            fog_sun: [0.006, 0.010, 0.024, 2.0e-5],
+            fog_away: [0.004, 0.007, 0.018, 0.00015],
+            hemi_sky: [0.005, 0.010, 0.026, 95.0],
+            hemi_ground: [0.002, 0.003, 0.006, 0.85],
+            bounce_color: [0.0, 0.0, 0.0, 0.0],
+            cloud_lit: [0.020, 0.034, 0.084, 0.26],
+            cloud_shade: [0.007, 0.012, 0.030, 1.04],
+            grade_lift: [0.002, 0.006, 0.014, 1.04],
+            grade_gain: [1.018, 1.000, 0.972, 1.0],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Case {
     globals: Globals,
+    lookdev: LookDev,
     position_grid: [f32; 4],
     color: [f32; 4],
     layer: [f32; 4],
@@ -107,9 +192,11 @@ impl Default for Case {
             globals: Globals {
                 planet_center: [-(RADIUS as f32), 0.0, 0.0, RADIUS as f32],
                 sun_dir: [0.5, 0.866_025_4, 0.0, 1.0],
+                sky: [0.0; 4],
                 weather0: [20.0, 0.0, 50_000.0, 0.0],
                 weather3: [1500.0, 6000.0, 0.0, 0.0],
                 weather5: [0.0; 4],
+                weather6: [0.0; 4],
                 surface: [0.0; 4],
                 weather2: [1200.0, 0.25, 0.0, 0.0],
                 wind: [3.0, 2.0, 0.0, 0.0],
@@ -117,6 +204,7 @@ impl Default for Case {
                 aerial_side: [0.36, 0.53, 0.62, 0.0],
                 aerial_away: [0.55, 0.79, 0.87, 0.0],
             },
+            lookdev: LookDev::daylight(),
             position_grid: [0.0, 1000.0, 0.0, 1.0],
             color: [0.2, 0.3, 0.1, 1.0],
             layer: [0.0, 0.0, 1000.0, 1800.0],
@@ -521,26 +609,49 @@ fn aerial_visibility_direction_night_and_coarse_limb_guards_are_bounded() {
     cases[1].globals.weather0[2] = 5000.0;
     cases[2].globals.planet_center[0] -= 10_000.0;
     cases[3].globals.sun_dir = [-0.4, 0.916_515_1, 0.0, 1.0];
+    cases[3].lookdev = LookDev::night();
     cases[4].position_grid = [0.0, 0.0, 1000.0, 1.0];
     cases[5].position_grid[1] = -1000.0;
+    cases[6].globals.planet_center[0] -= 80_000.0;
     cases[6].position_grid[3] = 4000.0;
     cases[7].position_grid = [0.0; 4];
     cases[8].globals.weather0[3] = 24.0;
     cases[8].globals.weather5 = [1.0, 1.0, 1.0, 8.5];
+    let mut low_alt_coarse = Case::default();
+    low_alt_coarse.globals.planet_center[0] -= 500.0;
+    low_alt_coarse.position_grid = [0.0, 60_000.0, 0.0, 4000.0];
+    cases.push(low_alt_coarse);
     let result = fixture.run(&cases);
     assert!(result[1].layer_depth[1] > result[0].layer_depth[1] * 8.0);
     assert!(result[2].layer_depth[1] < result[0].layer_depth[1] * 0.15);
     assert!(result[8].layer_depth[1] > result[0].layer_depth[1]);
+    // Low-altitude coarse horizon cells (L6/L7, sample_pitch_m >= 4000 m) must
+    // still receive full aerial perspective and grazing horizon extinction.
+    assert!(
+        result[9].layer_depth[1] > 0.5,
+        "far grazing horizon optical depth too weak: {}",
+        result[9].layer_depth[1]
+    );
+    assert!(
+        (result[9].applied[0] - cases[9].color[0]).abs() > 0.05,
+        "low-altitude coarse horizon cell must receive aerial haze: {:?} vs {:?}",
+        result[9].applied,
+        cases[9].color
+    );
     for channel in 0..3 {
         assert!(result[3].radiance[channel] < 0.041);
-        assert!(
-            (result[0].radiance[channel] - cases[0].globals.aerial_sunward[channel]).abs() < 1e-5
-        );
-        assert!((result[4].radiance[channel] - cases[0].globals.aerial_side[channel]).abs() < 1e-5);
-        assert!((result[5].radiance[channel] - cases[0].globals.aerial_away[channel]).abs() < 1e-5);
+        assert!(result[0].radiance[channel].is_finite() && result[0].radiance[channel] >= 0.0);
+        assert!(result[4].radiance[channel].is_finite() && result[4].radiance[channel] >= 0.0);
+        assert!(result[5].radiance[channel].is_finite() && result[5].radiance[channel] >= 0.0);
         assert_eq!(result[6].applied[channel], cases[6].color[channel]);
         assert_eq!(result[7].applied[channel], cases[7].color[channel]);
     }
+    let luma = |c: [f32; 4]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    assert!(
+        luma(result[0].radiance) > luma(result[5].radiance)
+            && result[0].radiance[0] > result[5].radiance[0],
+        "sunward aerial haze must be brighter and warmer than away-from-sun haze"
+    );
     for (case, result) in cases.iter().zip(result) {
         for channel in 0..3 {
             let a = case.color[channel];

@@ -3,8 +3,8 @@
   "scope": "vearth-app default features; normal and build dependencies; no dev dependencies",
   "scanner": "cargo-about 0.9.2",
   "inputs": {
-    "Cargo.lock": "07c490b8f1d9b1ef3a38b82cf9fccabbecb9621a0f2ae009d96db7167b227e5d",
-    "Cargo.toml": "bc4ad8405e119cbbf8e66a48b0e9082dbbeae5914859242717e8ae294e639bf7",
+    "Cargo.lock": "3d2918c0fae9023f92e8b37ece5ab12d8e13b71e1585b2cc75caab87b6cf8c43",
+    "Cargo.toml": "ff3b6c479930921d3cf435daa28d82116ff61697b99102c35f9822199babc568",
     "tools/cargo-notices.py": "d05f180465fe171033d3b292b754a1ad44d19db6f67b61e01a831ec775e46851",
     "packaging/licenses/about.toml": "c3a49a7da21f302c558af2c99157a7aa6d9d390e5e3347a9b100e59ee815dd85",
     "packaging/licenses/upstream.json": "150a30e4d01270636e32f6fc9490b7f302dd5357b64cee377df21f4a6186f6a0",

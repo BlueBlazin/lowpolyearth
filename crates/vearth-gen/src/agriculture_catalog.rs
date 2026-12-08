@@ -212,6 +212,8 @@ pub fn crop_recipe(seed: u64, e: CropEnvironment) -> &'static CropTreatment {
     {
         return Tea.treatment();
     }
+    let tropical_highland_tea =
+        e.lat_deg.abs() < 18.0 && e.elevation_m > 900.0 && crop_is_plausible(Tea, e);
     let region = AdminRegionAtlas::bundled()
         .context_at(
             f64::from(e.lat_deg).to_radians(),
@@ -226,17 +228,23 @@ pub fn crop_recipe(seed: u64, e: CropEnvironment) -> &'static CropTreatment {
                 _ => family,
             })
         });
-    let choices = region.map(regional_crops).unwrap_or_else(|| {
-        if e.temp_c < 12.0 {
-            [Barley, Oats, Rye, RootVegetables]
-        } else if e.aridity >= 0.65 {
-            [Wheat, Millet, Sorghum, Pulses]
-        } else if e.temp_c >= 21.0 {
-            [Rice, Maize, Sugarcane, Pulses]
-        } else {
-            [Wheat, Barley, Pulses, RootVegetables]
-        }
-    });
+    let choices = if tropical_highland_tea {
+        // Humid tropical highlands (Nuwara Eliya, Munnar, Cameron Highlands)
+        // prioritize evergreen tea hedges over lowland rice and sugarcane.
+        [Tea, Tea, Tea, LeafVegetables]
+    } else {
+        region.map(regional_crops).unwrap_or_else(|| {
+            if e.temp_c < 12.0 {
+                [Barley, Oats, Rye, RootVegetables]
+            } else if e.aridity >= 0.65 {
+                [Wheat, Millet, Sorghum, Pulses]
+            } else if e.temp_c >= 21.0 {
+                [Rice, Maize, Sugarcane, Pulses]
+            } else {
+                [Wheat, Barley, Pulses, RootVegetables]
+            }
+        })
+    };
     // Each weighted slot has its own stable score. Removing an implausible
     // alternative cannot reshuffle fields whose selected crop is still valid.
     choices
@@ -328,6 +336,8 @@ const WINE_LANDSCAPES: &[CultivationLandscape] = &[
 // Indonesia Travel identifies Rancabali in Ciwidey; TAT identifies Mae Salong.
 const TEA_LANDSCAPES: &[CultivationLandscape] = &[
     cultivation_landscape([4.48, 101.42], [0.16, 0.15], 0.72), // Cameron Highlands/BOH
+    cultivation_landscape([6.96, 80.78], [0.26, 0.28], 0.76),  // Nuwara Eliya, Sri Lanka
+    cultivation_landscape([10.09, 77.06], [0.22, 0.24], 0.74), // Munnar, Western Ghats
     cultivation_landscape([20.84, 104.65], [0.23, 0.25], 0.65), // Moc Chau
     cultivation_landscape([21.60, 105.80], [0.23, 0.25], 0.58), // Thai Nguyen
     cultivation_landscape([11.60, 107.80], [0.18, 0.25], 0.62), // Bao Loc
@@ -804,5 +814,41 @@ mod tests {
             tea[0].calendar,
             flora::CultivationCalendar::PerennialOrchard
         );
+    }
+
+    #[test]
+    fn humid_tropical_highlands_prioritize_tea_over_lowland_rice_and_sugarcane() {
+        for (name, lat, lon, elev) in [
+            ("Nuwara Eliya", 6.97, 80.78, 1850.0),
+            ("Munnar", 10.09, 77.06, 1550.0),
+            ("Cameron Highlands", 4.48, 101.38, 1450.0),
+            ("Generic tropical highland", 8.5, 98.5, 1200.0),
+        ] {
+            let mut e = environment(lat, lon);
+            e.elevation_m = elev;
+            e.temp_c = 17.5;
+            e.humidity = 0.84;
+            e.aridity = 0.18;
+            e.precipitation_mm_day = 5.0;
+            let tea_count = (0..256)
+                .filter(|&seed| crop_recipe(seed, e).kind == CropKind::Tea)
+                .count();
+            let rice_or_cane = (0..256)
+                .filter(|&seed| {
+                    matches!(
+                        crop_recipe(seed, e).kind,
+                        CropKind::Rice | CropKind::Sugarcane
+                    )
+                })
+                .count();
+            assert!(
+                tea_count >= 160,
+                "{name}: expected tea to dominate tropical humid highland (got {tea_count}/256)"
+            );
+            assert_eq!(
+                rice_or_cane, 0,
+                "{name}: lowland rice/sugarcane must not appear in tropical humid highlands"
+            );
+        }
     }
 }

@@ -170,6 +170,60 @@ fn pack_indices(indices: Vec<u32>, indices_u16: bool) -> TerrainIndices {
     }
 }
 
+fn empty_indices(indices_u16: bool) -> TerrainIndices {
+    if indices_u16 {
+        TerrainIndices::U16(Vec::new())
+    } else {
+        TerrainIndices::U32(Vec::new())
+    }
+}
+
+/// Partitions `indices` in-place into `[shadow_caster_tris (0..prefix) |
+/// shadow_omitted_tris (prefix..len)]`, preserving relative order within both
+/// partitions and avoiding any separate shadow index buffer allocation.
+fn partition_shadow_indices_in_place(
+    indices: &mut [u32],
+    omissions: &[vearth_gen::ShadowOmission],
+) -> (u32, f32) {
+    let total = indices.len();
+    let max_deviation_m = omissions
+        .iter()
+        .fold(0.0_f32, |acc, span| acc.max(span.max_deviation_m));
+    if omissions.len() == 1
+        && (omissions[0].first_index as usize + omissions[0].index_count as usize) == total
+    {
+        return (omissions[0].first_index, max_deviation_m);
+    }
+    let omitted_total = omissions
+        .iter()
+        .map(|span| span.index_count as usize)
+        .sum::<usize>();
+    let mut omitted = Vec::with_capacity(omitted_total);
+    let mut write = 0usize;
+    let mut previous_end = 0usize;
+    for span in omissions {
+        let start = span.first_index as usize;
+        let end = start + span.index_count as usize;
+        if start > previous_end {
+            if write != previous_end {
+                indices.copy_within(previous_end..start, write);
+            }
+            write += start - previous_end;
+        }
+        omitted.extend_from_slice(&indices[start..end]);
+        previous_end = end;
+    }
+    if total > previous_end {
+        if write != previous_end {
+            indices.copy_within(previous_end..total, write);
+        }
+        write += total - previous_end;
+    }
+    debug_assert_eq!(write + omitted.len(), total);
+    indices[write..].copy_from_slice(&omitted);
+    (write as u32, max_deviation_m)
+}
+
 fn validate_index_ranges(ranges: &[RenderIndexRange], count: usize) -> Result<(), String> {
     if ranges.is_empty() {
         return Ok(());
@@ -209,9 +263,24 @@ pub struct PackedRenderChunk {
     pub has_fragment_feedback: bool,
     /// Whether any stored vertex needs the world shader's rare-surface paths.
     pub has_rare_surface: bool,
+    /// True when the chunk is non-empty, has no calibration/feedback/rare
+    /// surfaces, and every vertex uses blended terrain (`TERRAIN_BLEND_FACE`)
+    /// or natural ground materials (`2..=5 | 66..=70`).
+    pub is_terrain_only: bool,
+    /// True when the chunk is non-empty, has no calibration/feedback surfaces,
+    /// and every vertex uses architectural/built/road/bridge/landmark materials
+    /// (zero natural terrain, water, foliage, or vehicle surfaces).
+    pub arch_only: bool,
+    /// Total metric surface area (m^2) when this batch is exclusively a water
+    /// surface (`material::WATER`, `face != 7`), otherwise `0.0`.
+    pub water_area_m2: f32,
     /// Empty means draw the entire batch. Nonempty ranges partition its
     /// indices and share the original vertices, transform and admission slot.
     pub ranges: Vec<RenderIndexRange>,
+    /// When `Some(count)`, shadow casters are partitioned in-place as the
+    /// prefix `0..count` of `indices`, and `shadow.indices` is empty (zero
+    /// duplicate index VRAM).
+    pub shadow_index_prefix_count: Option<u32>,
     pub shadow: Option<PackedShadowIndices>,
 }
 
@@ -281,10 +350,14 @@ impl PackedRenderChunk {
         let mut scanned_calibration = false;
         let mut scanned_feedback = false;
         let mut scanned_rare = false;
+        let mut scanned_terrain_only = !self.vertices.is_empty();
+        let mut scanned_arch_only = !self.vertices.is_empty();
         let mut inspect = |face_ao: u32| {
             scanned_calibration |= face_ao & CALIBRATION_TAG != 0;
             scanned_feedback |= material_has_fragment_feedback(face_ao);
             scanned_rare |= material_has_rare_surface(face_ao);
+            scanned_terrain_only &= vertex_is_terrain_only(face_ao);
+            scanned_arch_only &= vertex_is_arch_only(face_ao);
         };
         match &self.vertices {
             TerrainVertices::Packed(vertices) => {
@@ -310,11 +383,37 @@ impl PackedRenderChunk {
         if scanned_rare != self.has_rare_surface {
             return Err("render chunk rare-surface flag does not match its vertices".into());
         }
+        if scanned_terrain_only != self.is_terrain_only {
+            return Err("render chunk terrain-only flag does not match its vertices".into());
+        }
+        if scanned_arch_only != self.arch_only {
+            return Err("render chunk arch-only flag does not match its vertices".into());
+        }
+        if !self.water_area_m2.is_finite() || self.water_area_m2 < 0.0 {
+            return Err("render chunk has an invalid water surface area".into());
+        }
         if !self.ranges.is_empty() && (self.detail.is_some() || self.has_calibration_landmark) {
             return Err("render chunk has unsupported index ranges".into());
         }
         validate_index_ranges(&self.ranges, self.indices.len())?;
-        if let Some(shadow) = &self.shadow {
+        if let Some(prefix_count) = self.shadow_index_prefix_count {
+            let Some(shadow) = &self.shadow else {
+                return Err("render chunk shadow prefix is missing shadow metadata".into());
+            };
+            if self.has_calibration_landmark
+                || self.detail.is_some()
+                || !self.ranges.is_empty()
+                || !shadow.ranges.is_empty()
+                || !shadow.indices.is_empty()
+                || shadow.indices.format() != self.indices.format()
+                || prefix_count as usize >= self.indices.len()
+                || !prefix_count.is_multiple_of(3)
+                || !shadow.max_deviation_m.is_finite()
+                || shadow.max_deviation_m < 0.0
+            {
+                return Err("render chunk has invalid shadow indices".into());
+            }
+        } else if let Some(shadow) = &self.shadow {
             if self.has_calibration_landmark
                 || self.detail.is_some()
                 || shadow.indices.format() != self.indices.format()
@@ -379,6 +478,8 @@ pub struct PackedRenderCell {
     pub terrain_collision: Option<vearth_gen::TerrainCollision>,
     pub road_guides: Vec<RoadGuide>,
     pub flora_bounds: Option<PackedFloraBounds>,
+    pub ground_cover: Vec<crate::ground_cover::GroundCoverTuft>,
+    pub ground_cover_bound: Option<(glam::DVec3, f32)>,
 }
 
 /// Worker-to-renderer handoff for the settled packed terrain layout.
@@ -421,6 +522,10 @@ impl PackedRenderCell {
         std::mem::take(&mut self.road_guides)
     }
 
+    pub fn take_ground_cover(&mut self) -> Vec<crate::ground_cover::GroundCoverTuft> {
+        std::mem::take(&mut self.ground_cover)
+    }
+
     pub fn gpu_bytes(&self) -> usize {
         self.chunks
             .iter()
@@ -454,6 +559,7 @@ impl PackedRenderCell {
             + std::mem::size_of_val(self.water.as_slice())
             + self.flora.len() * size_of::<FloraCell>()
             + self.road_guides.len() * size_of::<RoadGuide>()
+            + self.ground_cover.len() * size_of::<crate::ground_cover::GroundCoverTuft>()
             + self
                 .terrain_collision
                 .as_ref()
@@ -508,6 +614,13 @@ impl PackedRenderCell {
         } else if !self.flora.is_empty() {
             return Err("flora descriptors are missing their bounds".into());
         }
+        if let Some((center, radius_m)) = self.ground_cover_bound {
+            if !center.is_finite() || !radius_m.is_finite() || radius_m < 0.0 {
+                return Err("ground cover bounds are invalid".into());
+            }
+        } else if !self.ground_cover.is_empty() {
+            return Err("ground cover tufts are missing their bounds".into());
+        }
         Ok(())
     }
 
@@ -559,6 +672,9 @@ impl PackedRenderCell {
             hasher.bool(chunk.has_calibration_landmark);
             hasher.bool(chunk.has_fragment_feedback);
             hasher.bool(chunk.has_rare_surface);
+            hasher.bool(chunk.is_terrain_only);
+            hasher.bool(chunk.arch_only);
+            hasher.f32(chunk.water_area_m2);
             vearth_gen::built_surface::hash_detail(&mut hasher, chunk.detail);
             for value in chunk.bounds.center_ecef {
                 hasher.f64(value);
@@ -576,6 +692,10 @@ impl PackedRenderCell {
                     hasher.f64(value);
                 }
                 hasher.f64(range.bounds.radius_m);
+            }
+            hasher.bool(chunk.shadow_index_prefix_count.is_some());
+            if let Some(prefix_count) = chunk.shadow_index_prefix_count {
+                hasher.u32(prefix_count);
             }
             hasher.bool(chunk.shadow.is_some());
             if let Some(shadow) = &chunk.shadow {
@@ -740,13 +860,22 @@ pub(crate) fn pack_surface_cell_with(
             }
             indices_u16 &= u16::try_from(index).is_ok();
         }
+        let frame = ChunkFrame::of(chunk.addr);
         let MeshBounds {
             bounds,
             local_bounds,
             has_calibration_landmark,
             has_fragment_feedback,
             has_rare_surface,
-        } = mesh_bounds(&ChunkFrame::of(chunk.addr), &chunk.mesh.vertices)?;
+            is_terrain_only,
+            arch_only,
+            is_water_surface,
+        } = mesh_bounds(&frame, &chunk.mesh.vertices)?;
+        let water_area_m2 = if is_water_surface {
+            compute_water_area_m2(&frame, &chunk.mesh.vertices, &chunk.mesh.indices)
+        } else {
+            0.0
+        };
         if has_repeated_surface_vertices(&chunk.mesh.vertices) {
             // Surface emitters retain independent triangle corners. Share only
             // identical values before storage/upload; this changes neither
@@ -766,25 +895,54 @@ pub(crate) fn pack_surface_cell_with(
                 has_calibration_landmark,
                 has_fragment_feedback,
                 has_rare_surface,
+                is_terrain_only,
+                arch_only,
+                is_water_surface,
             },
+            water_area_m2,
             indices_u16,
         ));
     }
     on_validated(&meshed);
     let mut chunks = Vec::with_capacity(meshed.batches.len());
-    for (mut chunk, (mesh_bounds, indices_u16)) in meshed.batches.into_iter().zip(batch_metadata) {
+    for (mut chunk, (mesh_bounds, water_area_m2, indices_u16)) in
+        meshed.batches.into_iter().zip(batch_metadata)
+    {
         let MeshBounds {
             bounds,
             local_bounds,
             has_calibration_landmark,
             has_fragment_feedback,
             has_rare_surface,
+            is_terrain_only,
+            arch_only,
+            is_water_surface: _,
         } = mesh_bounds;
-        let shadow = if chunk.shadow_omissions.is_empty()
+        let can_use_ranges = chunk.detail.is_none()
+            && !has_calibration_landmark
+            && index_ranges::eligible(&chunk.mesh);
+        let (shadow_index_prefix_count, shadow, ranges) = if chunk.shadow_omissions.is_empty()
             || chunk.detail.is_some()
             || has_calibration_landmark
         {
-            None
+            let ranges = if can_use_ranges {
+                index_ranges::partition(&ChunkFrame::of(chunk.addr), &mut chunk.mesh)
+            } else {
+                Vec::new()
+            };
+            (None, None, ranges)
+        } else if !can_use_ranges {
+            let (prefix_count, max_deviation_m) =
+                partition_shadow_indices_in_place(&mut chunk.mesh.indices, &chunk.shadow_omissions);
+            (
+                Some(prefix_count),
+                Some(PackedShadowIndices {
+                    indices: empty_indices(indices_u16),
+                    ranges: Vec::new(),
+                    max_deviation_m,
+                }),
+                Vec::new(),
+            )
         } else {
             let omitted = chunk
                 .shadow_omissions
@@ -802,24 +960,19 @@ pub(crate) fn pack_surface_cell_with(
                 max_deviation_m = max_deviation_m.max(span.max_deviation_m);
             }
             shadow_indices.extend_from_slice(&chunk.mesh.indices[previous_end..]);
-            let ranges = index_ranges::partition_indices(
-                &ChunkFrame::of(chunk.addr),
-                &chunk.mesh.vertices,
-                &mut shadow_indices,
-            );
-            Some(PackedShadowIndices {
-                indices: pack_indices(shadow_indices, indices_u16),
+            let frame = ChunkFrame::of(chunk.addr);
+            let shadow_ranges =
+                index_ranges::partition_indices(&frame, &chunk.mesh.vertices, &mut shadow_indices);
+            let ranges = index_ranges::partition(&frame, &mut chunk.mesh);
+            (
+                None,
+                Some(PackedShadowIndices {
+                    indices: pack_indices(shadow_indices, indices_u16),
+                    ranges: shadow_ranges,
+                    max_deviation_m,
+                }),
                 ranges,
-                max_deviation_m,
-            })
-        };
-        let ranges = if chunk.detail.is_none()
-            && !has_calibration_landmark
-            && index_ranges::eligible(&chunk.mesh)
-        {
-            index_ranges::partition(&ChunkFrame::of(chunk.addr), &mut chunk.mesh)
-        } else {
-            Vec::new()
+            )
         };
         let vertices = match pack_surface_vertices(&chunk.mesh.vertices) {
             Some(vertices) => TerrainVertices::Packed(vertices),
@@ -836,14 +989,18 @@ pub(crate) fn pack_surface_cell_with(
             has_calibration_landmark,
             has_fragment_feedback,
             has_rare_surface,
+            is_terrain_only,
+            arch_only,
+            water_area_m2,
             ranges,
+            shadow_index_prefix_count,
             shadow,
         });
     }
 
     let night_lights = pack_night_lights(meshed.cell, &meshed.night_lights);
     let flora_bounds = pack_flora_bounds(meshed.cell, meshed.terrain_step_m, &meshed.flora);
-    let prepared = PackedRenderCell {
+    let mut prepared = PackedRenderCell {
         cell,
         complete: meshed.complete,
         chunks,
@@ -859,22 +1016,43 @@ pub(crate) fn pack_surface_cell_with(
         terrain_collision: meshed.terrain_collision,
         road_guides: meshed.road_guides,
         flora_bounds,
+        ground_cover: Vec::new(),
+        ground_cover_bound: None,
     };
+    let ground_cover = crate::ground_cover::extract_cell_ground_cover(&prepared);
+    let ground_cover_bound = crate::ground_cover::compute_ground_cover_bound(&ground_cover);
+    prepared.ground_cover = ground_cover;
+    prepared.ground_cover_bound = ground_cover_bound;
     Ok(prepared)
 }
 
 fn has_repeated_surface_vertices(vertices: &[SurfaceVertex]) -> bool {
-    if vertices.len() < 4_096 {
+    let len = vertices.len();
+    if len < 64 {
         return false;
     }
-    // Cached/indexed meshes normally have no duplicate vertex records. A
-    // bounded prefix avoids hashing their entire payload again on every load.
-    // Missing duplicates only skips an optional lossless memory optimization.
+    // Cached/indexed meshes normally have no duplicate vertex records. Sample
+    // up to 128 vertices across evenly spaced local windows spanning the whole
+    // buffer so mixed terrain + unindexed building/detail batches are caught
+    // without hashing the entire vertex payload on every load.
     let mut seen = std::collections::HashSet::with_capacity(128);
-    vertices
-        .iter()
-        .take(128)
-        .any(|vertex| !seen.insert((vertex.pos.map(f32::to_bits), vertex.face_ao, vertex.rgba)))
+    if len <= 128 {
+        return vertices.iter().any(|vertex| {
+            !seen.insert((vertex.pos.map(f32::to_bits), vertex.face_ao, vertex.rgba))
+        });
+    }
+    const WINDOWS: usize = 16;
+    const WINDOW_LEN: usize = 8;
+    let span = len - WINDOW_LEN;
+    for w in 0..WINDOWS {
+        let start = (w * span) / (WINDOWS - 1);
+        for vertex in &vertices[start..start + WINDOW_LEN] {
+            if !seen.insert((vertex.pos.map(f32::to_bits), vertex.face_ao, vertex.rgba)) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 // Match surface_vertex's calibration-tag removal before fs_main decodes
@@ -891,12 +1069,74 @@ fn material_has_rare_surface(face_ao: u32) -> bool {
     matches!(material, 79 | 80 | 95 | 103..=118)
 }
 
+// Vertices eligible for the shader's TERRAIN_ONLY specialization: opaque
+// natural ground (blended terrain face, base natural ground, or farmland),
+// excluding calibration landmarks and feedback/rare surfaces.
+fn vertex_is_terrain_only(face_ao: u32) -> bool {
+    if face_ao & CALIBRATION_TAG != 0 {
+        return false;
+    }
+    let material = (face_ao >> 5) & 255;
+    if material_has_fragment_feedback(face_ao) || material_has_rare_surface(face_ao) {
+        return false;
+    }
+    (face_ao & 7) == 6 || matches!(material, 2..=5 | 66..=70 | 72..=78)
+}
+
+// Vertices eligible for the shader's slim ARCH_ONLY specialization: opaque
+// architectural, built, road, bridge, and landmark surfaces with zero natural
+// terrain, seabed, farmland, water, foliage, or vehicle paths.
+fn vertex_is_arch_only(face_ao: u32) -> bool {
+    if face_ao & CALIBRATION_TAG != 0 {
+        return false;
+    }
+    let face = face_ao & 7;
+    if face == 6 || face == 7 {
+        return false;
+    }
+    let material = (face_ao >> 5) & 255;
+    matches!(material, 7..=12 | 15..=21 | 71 | 79..=95 | 103..=127)
+}
+
+fn vertex_is_water_surface(face_ao: u32) -> bool {
+    if face_ao & CALIBRATION_TAG != 0 {
+        return false;
+    }
+    let material = (face_ao >> 5) & 255;
+    material == u32::from(vearth_gen::material::WATER) && (face_ao & 7) != 7
+}
+
+fn compute_water_area_m2(frame: &ChunkFrame, vertices: &[SurfaceVertex], indices: &[u32]) -> f32 {
+    let s = frame.grid_scale;
+    let mut area = 0.0_f64;
+    for tri in indices.chunks_exact(3) {
+        let p0 = vertices[tri[0] as usize].pos;
+        let p1 = vertices[tri[1] as usize].pos;
+        let p2 = vertices[tri[2] as usize].pos;
+        let e1 = glam::DVec3::new(
+            f64::from(p1[0] - p0[0]) * s.x,
+            f64::from(p1[1] - p0[1]) * s.y,
+            f64::from(p1[2] - p0[2]) * s.z,
+        );
+        let e2 = glam::DVec3::new(
+            f64::from(p2[0] - p0[0]) * s.x,
+            f64::from(p2[1] - p0[1]) * s.y,
+            f64::from(p2[2] - p0[2]) * s.z,
+        );
+        area += 0.5 * e1.cross(e2).length();
+    }
+    area as f32
+}
+
 struct MeshBounds {
     bounds: RenderBounds,
     local_bounds: RenderLocalBox,
     has_calibration_landmark: bool,
     has_fragment_feedback: bool,
     has_rare_surface: bool,
+    is_terrain_only: bool,
+    arch_only: bool,
+    is_water_surface: bool,
 }
 
 fn mesh_bounds(frame: &ChunkFrame, vertices: &[SurfaceVertex]) -> Result<MeshBounds, String> {
@@ -905,6 +1145,9 @@ fn mesh_bounds(frame: &ChunkFrame, vertices: &[SurfaceVertex]) -> Result<MeshBou
     let mut has_calibration_landmark = false;
     let mut has_fragment_feedback = false;
     let mut has_rare_surface = false;
+    let mut is_terrain_only = !vertices.is_empty();
+    let mut arch_only = !vertices.is_empty();
+    let mut is_water_surface = !vertices.is_empty();
     for vertex in vertices {
         let local = glam::DVec3::from_array(vertex.pos.map(f64::from));
         if !local.is_finite() {
@@ -915,6 +1158,9 @@ fn mesh_bounds(frame: &ChunkFrame, vertices: &[SurfaceVertex]) -> Result<MeshBou
         has_calibration_landmark |= vertex.face_ao & CALIBRATION_TAG != 0;
         has_fragment_feedback |= material_has_fragment_feedback(vertex.face_ao);
         has_rare_surface |= material_has_rare_surface(vertex.face_ao);
+        is_terrain_only &= vertex_is_terrain_only(vertex.face_ao);
+        arch_only &= vertex_is_arch_only(vertex.face_ao);
+        is_water_surface &= vertex_is_water_surface(vertex.face_ao);
     }
     let (center, radius, local_bounds) = if vertices.is_empty() {
         (
@@ -952,6 +1198,9 @@ fn mesh_bounds(frame: &ChunkFrame, vertices: &[SurfaceVertex]) -> Result<MeshBou
         has_calibration_landmark,
         has_fragment_feedback,
         has_rare_surface,
+        is_terrain_only,
+        arch_only,
+        is_water_surface,
     })
 }
 
@@ -1695,6 +1944,16 @@ mod tests {
                 );
                 let rare = matches!(shader_material, 79 | 80 | 95 | 103..=118);
                 assert_eq!(chunk.has_rare_surface, rare, "source material {material}");
+                let terrain_only =
+                    (material & 128 == 0) && matches!(shader_material, 2..=5 | 66..=70 | 72..=78);
+                assert_eq!(
+                    chunk.is_terrain_only, terrain_only,
+                    "source material {material}"
+                );
+                let arch_only = (material & 128 == 0)
+                    && matches!(shader_material, 7..=12 | 15..=21 | 71 | 79..=95 | 103..=127);
+                assert_eq!(chunk.arch_only, arch_only, "source material {material}");
+                assert!(!(chunk.is_terrain_only && chunk.arch_only));
                 assert_eq!(chunk.has_calibration_landmark, material & 128 != 0);
                 assert_eq!(
                     chunk.vertices.format() == TerrainVertexFormat::Packed12,
@@ -1717,8 +1976,146 @@ mod tests {
                 let mut invalid = packed.clone();
                 invalid.chunks[0].has_rare_surface = !rare;
                 assert!(invalid.validate().unwrap_err().contains("rare-surface"));
+                let mut invalid = packed.clone();
+                invalid.chunks[0].is_terrain_only = !terrain_only;
+                assert!(invalid.validate().unwrap_err().contains("terrain-only"));
+                let mut invalid = packed.clone();
+                invalid.chunks[0].arch_only = !arch_only;
+                assert!(invalid.validate().unwrap_err().contains("arch-only"));
             }
         }
+    }
+
+    #[test]
+    fn in_place_shadow_index_partition_eliminates_duplicate_bytes_and_preserves_casters() {
+        let mut source = test_surface(cell());
+        let mesh = &mut source.batches[0].mesh;
+        mesh.vertices.clear();
+        mesh.indices.clear();
+        for t in 0..12u32 {
+            let base = mesh.vertices.len() as u32;
+            let x = t as f32;
+            for pos in [[x, 1.0, 0.0], [x + 0.5, 1.0, 0.0], [x, 1.0, 0.5]] {
+                mesh.vertices.push(SurfaceVertex {
+                    pos,
+                    face_ao: 2 | (3 << 3) | (11 << 5),
+                    rgba: [180, 170, 160, 255],
+                });
+            }
+            mesh.indices.extend([base, base + 1, base + 2]);
+        }
+
+        // Case 1: trailing omission (terrain-skirt fast path).
+        let mut trailing = source.clone();
+        trailing.batches[0]
+            .shadow_omissions
+            .push(vearth_gen::ShadowOmission {
+                first_index: 27,
+                index_count: 9,
+                max_deviation_m: 0.0,
+            });
+        let packed_trailing = pack_surface_cell(trailing.clone()).unwrap();
+        packed_trailing.validate().unwrap();
+        let chunk_t = &packed_trailing.chunks[0];
+        assert!(chunk_t.ranges.is_empty());
+        assert_eq!(chunk_t.shadow_index_prefix_count, Some(27));
+        assert!(chunk_t.shadow.as_ref().unwrap().indices.is_empty());
+        assert_eq!(chunk_t.combined_index_bytes(), chunk_t.index_bytes().len());
+        assert_eq!(
+            chunk_t.indices.to_u32_vec()[..27],
+            trailing.batches[0].mesh.indices[..27]
+        );
+        assert_eq!(
+            chunk_t.indices.to_u32_vec(),
+            trailing.batches[0].mesh.indices
+        );
+
+        // Case 2: scattered omissions (general in-place compaction path).
+        let mut scattered = source;
+        scattered.batches[0].shadow_omissions = vec![
+            vearth_gen::ShadowOmission {
+                first_index: 3,
+                index_count: 6,
+                max_deviation_m: 0.1,
+            },
+            vearth_gen::ShadowOmission {
+                first_index: 21,
+                index_count: 6,
+                max_deviation_m: 0.35,
+            },
+        ];
+        let orig_tris: Vec<[u32; 3]> = scattered.batches[0]
+            .mesh
+            .indices
+            .chunks_exact(3)
+            .map(|t| [t[0], t[1], t[2]])
+            .collect();
+        let expected_casters: Vec<[u32; 3]> = orig_tris
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| !(1..3).contains(&i) && !(7..9).contains(&i))
+            .map(|(_, &t)| t)
+            .collect();
+        let packed = pack_surface_cell(scattered).unwrap();
+        packed.validate().unwrap();
+        let chunk = &packed.chunks[0];
+        assert_eq!(chunk.shadow_index_prefix_count, Some(24));
+        assert_eq!(chunk.shadow.as_ref().unwrap().max_deviation_m, 0.35);
+        assert!(chunk.shadow.as_ref().unwrap().indices.is_empty());
+        assert_eq!(chunk.combined_index_bytes(), chunk.index_bytes().len());
+        assert!(chunk.arch_only);
+        assert!(!chunk.is_terrain_only);
+
+        let all_indices = chunk.indices.to_u32_vec();
+        let actual_casters: Vec<[u32; 3]> = all_indices[..24]
+            .chunks_exact(3)
+            .map(|t| [t[0], t[1], t[2]])
+            .collect();
+        assert_eq!(actual_casters, expected_casters);
+        let mut actual_world: Vec<[u32; 3]> = all_indices
+            .chunks_exact(3)
+            .map(|t| [t[0], t[1], t[2]])
+            .collect();
+        let mut expected_world = orig_tris;
+        actual_world.sort_unstable();
+        expected_world.sort_unstable();
+        assert_eq!(actual_world, expected_world);
+
+        // Tampered prefix fails validation.
+        let mut bad = packed.clone();
+        bad.chunks[0].shadow_index_prefix_count = Some(36);
+        assert!(bad.validate().is_err());
+        let mut bad2 = packed;
+        bad2.chunks[0].shadow = None;
+        assert!(bad2.validate().is_err());
+    }
+
+    #[test]
+    fn water_area_and_sampled_vertex_repeat_detection_cover_full_buffer() {
+        let mut source = test_surface(cell());
+        for vertex in &mut source.batches[0].mesh.vertices {
+            vertex.face_ao = 2 | (u32::from(vearth_gen::material::WATER) << 5);
+        }
+        let packed = pack_surface_cell(source).unwrap();
+        assert!(packed.chunks[0].water_area_m2 > 0.0);
+        assert!(!packed.chunks[0].is_terrain_only);
+
+        // Unique prefix of 500 vertices followed by an unindexed quad at the tail.
+        let mut verts: Vec<SurfaceVertex> = (0..500)
+            .map(|i| SurfaceVertex {
+                pos: [i as f32 * 0.1, 1.0, (i % 17) as f32 * 0.25],
+                face_ao: 2 | (3 << 3) | (3 << 5),
+                rgba: [80, 120, 60, 255],
+            })
+            .collect();
+        assert!(!has_repeated_surface_vertices(&verts));
+        let quad_base = SurfaceVertex {
+            pos: [10.0, 2.0, 10.0],
+            face_ao: 2 | (3 << 3) | (12 << 5),
+            rgba: [150, 150, 150, 255],
+        };
+        verts.extend([quad_base; 8]);
+        assert!(has_repeated_surface_vertices(&verts));
     }
 
     #[test]
@@ -1773,6 +2170,60 @@ mod tests {
             source.compute_semantic_fingerprint(),
             changed.compute_semantic_fingerprint()
         );
+    }
+
+    #[test]
+    fn pack_surface_cell_populates_and_validates_ground_cover_off_main_thread() {
+        let mut source = test_surface(cell());
+        // Use flat grass material (mat_id = 3) spanning enough area to emit meadow tufts.
+        source.batches[0].mesh.vertices = vec![
+            SurfaceVertex {
+                pos: [1.0, 4.0, 1.0],
+                face_ao: 2 | (3 << 3) | (3 << 5),
+                rgba: [100, 130, 72, 255],
+            },
+            SurfaceVertex {
+                pos: [30.0, 4.0, 1.0],
+                face_ao: 2 | (3 << 3) | (3 << 5),
+                rgba: [100, 130, 72, 255],
+            },
+            SurfaceVertex {
+                pos: [30.0, 4.0, 30.0],
+                face_ao: 2 | (3 << 3) | (3 << 5),
+                rgba: [100, 130, 72, 255],
+            },
+            SurfaceVertex {
+                pos: [1.0, 4.0, 30.0],
+                face_ao: 2 | (3 << 3) | (3 << 5),
+                rgba: [100, 130, 72, 255],
+            },
+        ];
+        source.batches[0].mesh.indices = vec![0, 1, 2, 0, 2, 3];
+
+        let packed = pack_surface_cell(source).unwrap();
+        packed.validate().unwrap();
+        assert!(!packed.ground_cover.is_empty());
+        assert_eq!(
+            packed.ground_cover,
+            crate::ground_cover::extract_cell_ground_cover(&packed)
+        );
+        assert_eq!(
+            packed.ground_cover_bound,
+            crate::ground_cover::compute_ground_cover_bound(&packed.ground_cover)
+        );
+
+        let mut missing_bound = packed.clone();
+        missing_bound.ground_cover_bound = None;
+        assert!(
+            missing_bound
+                .validate()
+                .unwrap_err()
+                .contains("ground cover")
+        );
+
+        let mut bad_bound = packed.clone();
+        bad_bound.ground_cover_bound = Some((glam::DVec3::ZERO, -1.0));
+        assert!(bad_bound.validate().unwrap_err().contains("ground cover"));
     }
 }
 

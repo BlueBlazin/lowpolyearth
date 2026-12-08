@@ -26,7 +26,7 @@ use crate::{
 const RADIUS: f64 = 6_371_008.8;
 const MERCATOR_RADIUS: f64 = 6_378_137.0;
 const SPACING_M: f64 = 4.0;
-const MIN_LEVEL: u8 = 16;
+const MIN_LEVEL: u8 = 15;
 const MAX_CROWNS: usize = 96;
 const TRIANGLES_PER_CROWN: usize = 24;
 
@@ -37,68 +37,149 @@ struct HedgeStyle {
     width_m: f64,
     color: [u8; 3],
     season: FoliageSeasonClass,
+    /// Percentage of selected field boundaries built as low dry-stone walls
+    /// (warm Cotswolds/Tuscan limestone or alpine fieldstone) instead of hedges.
+    stone_wall_pct: u64,
+    stone_color: [u8; 3],
 }
 
 fn style(context: AdminRegionContext) -> Option<HedgeStyle> {
     use FoliageSeasonClass::{DeciduousYellow, EvergreenBroadleaf, EvergreenNeedle};
-    let (probability, height_m, width_m, color, season) = match context.country_name {
-        "United Kingdom" | "Ireland" | "Guernsey" | "Jersey" | "Isle of Man" => {
-            (68, 2.0, 1.6, [73, 105, 57], DeciduousYellow)
-        }
-        "France"
-            if [
-                "Côtes-d'Armor",
-                "Finistère",
-                "Ille-et-Vilaine",
-                "Morbihan",
-                "Calvados",
-                "Manche",
-                "Orne",
-                "Mayenne",
-                "Sarthe",
-                "Vendée",
-                "Deux-Sèvres",
-                "Loire-Atlantique",
-                "Maine-et-Loire",
-                "Creuse",
-                "Haute-Vienne",
-            ]
-            .contains(&context.name) =>
-        {
-            (72, 2.35, 1.9, [77, 109, 62], DeciduousYellow)
-        }
-        "France"
-            if [
-                "Var",
-                "Vaucluse",
-                "Bouches-du-Rhône",
-                "Gard",
-                "Hérault",
-                "Aude",
-            ]
-            .contains(&context.name) =>
-        {
-            (16, 1.45, 1.15, [92, 110, 72], EvergreenBroadleaf)
-        }
-        "France" | "Belgium" | "Netherlands" | "Luxembourg" => {
-            (24, 1.8, 1.45, [80, 112, 62], DeciduousYellow)
-        }
-        "Germany" | "Austria" | "Switzerland" | "Denmark" => {
-            (18, 1.8, 1.45, [77, 108, 61], DeciduousYellow)
-        }
-        "Italy" | "Spain" | "Portugal" | "Greece" => {
-            (10, 1.4, 1.1, [91, 111, 72], EvergreenBroadleaf)
-        }
-        "New Zealand" => (28, 2.8, 1.5, [66, 97, 64], EvergreenNeedle),
-        "Japan" => (12, 1.5, 1.25, [63, 107, 65], EvergreenBroadleaf),
-        _ => return None,
-    };
+    let (probability, height_m, width_m, color, season, stone_wall_pct, stone_color) =
+        match context.country_name {
+            "United Kingdom" | "Ireland" | "Guernsey" | "Jersey" | "Isle of Man" => (
+                84,
+                2.15,
+                1.65,
+                [66, 88, 50],
+                DeciduousYellow,
+                42,
+                [176, 162, 134],
+            ),
+            "France"
+                if [
+                    "Côtes-d'Armor",
+                    "Finistère",
+                    "Ille-et-Vilaine",
+                    "Morbihan",
+                    "Calvados",
+                    "Manche",
+                    "Orne",
+                    "Mayenne",
+                    "Sarthe",
+                    "Vendée",
+                    "Deux-Sèvres",
+                    "Loire-Atlantique",
+                    "Maine-et-Loire",
+                    "Creuse",
+                    "Haute-Vienne",
+                ]
+                .contains(&context.name) =>
+            {
+                (
+                    86,
+                    2.35,
+                    1.95,
+                    [68, 92, 52],
+                    DeciduousYellow,
+                    0,
+                    [168, 158, 138],
+                )
+            }
+            "France"
+                if [
+                    "Var",
+                    "Vaucluse",
+                    "Bouches-du-Rhône",
+                    "Gard",
+                    "Hérault",
+                    "Aude",
+                ]
+                .contains(&context.name) =>
+            {
+                (
+                    36,
+                    1.55,
+                    1.20,
+                    [82, 95, 62],
+                    EvergreenBroadleaf,
+                    35,
+                    [178, 166, 142],
+                )
+            }
+            "France" | "Belgium" | "Netherlands" | "Luxembourg" => (
+                42,
+                1.85,
+                1.50,
+                [70, 94, 54],
+                DeciduousYellow,
+                14,
+                [168, 158, 138],
+            ),
+            "Switzerland" | "Austria" => (
+                58,
+                1.65,
+                1.35,
+                [62, 86, 49],
+                DeciduousYellow,
+                32,
+                [154, 150, 140],
+            ),
+            "Germany" | "Denmark" => (
+                38,
+                1.85,
+                1.50,
+                [68, 92, 53],
+                DeciduousYellow,
+                12,
+                [160, 154, 140],
+            ),
+            "Italy" => (
+                56,
+                1.55,
+                1.25,
+                [76, 92, 58],
+                EvergreenBroadleaf,
+                38,
+                [178, 160, 130],
+            ),
+            "Spain" | "Portugal" | "Greece" => (
+                34,
+                1.45,
+                1.15,
+                [80, 94, 60],
+                EvergreenBroadleaf,
+                34,
+                [180, 168, 142],
+            ),
+            "New Zealand" => (
+                38,
+                2.8,
+                1.5,
+                [58, 84, 54],
+                EvergreenNeedle,
+                0,
+                [150, 148, 142],
+            ),
+            "Japan" => (
+                24,
+                1.5,
+                1.25,
+                [56, 90, 56],
+                EvergreenBroadleaf,
+                15,
+                [146, 144, 138],
+            ),
+            _ => return None,
+        };
     Some(HedgeStyle {
         probability,
         height_m,
         width_m,
         color,
         season,
+        stone_wall_pct,
+        stone_color,
     })
 }
 
@@ -318,10 +399,11 @@ fn crown(
         season: style.season,
         motion: FoliageMotionClass::Stiff,
     });
-    let color = style
+    let color_top = style
         .color
         .map(|channel| (f64::from(channel) * (0.94 + variation * 0.12)).round() as u8);
-    let mut triangle = |a: DVec3, b: DVec3, c: DVec3| {
+    let color_base = color_top.map(|channel| (f64::from(channel) * 0.80).round() as u8);
+    let mut triangle = |a: DVec3, b: DVec3, c: DVec3, tint: [u8; 3]| {
         let normal = (b - a).cross(c - a).normalize().as_vec3();
         let packed =
             encode_surface_normal(2 | (3 << 3) | (u32::from(material) << 5), normal.to_array());
@@ -329,17 +411,141 @@ fn crown(
         mesh.vertices.extend([a, b, c].map(|point| SurfaceVertex {
             pos: point.to_array().map(|v| v as f32),
             face_ao: packed,
-            rgba: [color[0], color[1], color[2], 255],
+            rgba: [tint[0], tint[1], tint[2], 255],
         }));
         mesh.indices.extend([first, first + 1, first + 2]);
     };
     for i in 0..6 {
         let j = (i + 1) % 6;
-        triangle(bottom, rings[0][j], rings[0][i]);
-        triangle(rings[0][i], rings[0][j], rings[1][j]);
-        triangle(rings[0][i], rings[1][j], rings[1][i]);
-        triangle(rings[1][i], rings[1][j], top);
+        triangle(bottom, rings[0][j], rings[0][i], color_base);
+        triangle(rings[0][i], rings[0][j], rings[1][j], color_top);
+        triangle(rings[0][i], rings[1][j], rings[1][i], color_top);
+        triangle(rings[1][i], rings[1][j], top, color_top);
     }
+}
+
+/// Emits a battered 3D dry-stone field wall segment (10 triangles) along a
+/// countryside boundary using warm regional limestone/fieldstone shading.
+fn dry_stone_wall(
+    mesh: &mut MeshBuffers,
+    frame: &ChunkFrame,
+    root: DVec3,
+    along: DVec3,
+    up: DVec3,
+    style: HedgeStyle,
+    seed: u64,
+) {
+    let across = up.cross(along).normalize();
+    let variation = (hash(seed) & 255) as f64 / 255.0;
+    let half_len = SPACING_M * 0.54;
+    let height = 1.05 + variation * 0.25;
+    let base_half_w = 0.39 + variation * 0.05;
+    let top_half_w = 0.26 + variation * 0.04;
+    let to_local = |a, y, c| frame.ecef_to_local(root + along * a + up * y + across * c);
+
+    // 8 vertices of a battered trapezoid prism anchored slightly below grade.
+    let b0 = to_local(-half_len, -0.05, -base_half_w);
+    let b1 = to_local(half_len, -0.05, -base_half_w);
+    let b2 = to_local(half_len, -0.05, base_half_w);
+    let b3 = to_local(-half_len, -0.05, base_half_w);
+    let t0 = to_local(-half_len, height, -top_half_w);
+    let t1 = to_local(half_len, height, -top_half_w);
+    let t2 = to_local(half_len, height, top_half_w);
+    let t3 = to_local(-half_len, height, top_half_w);
+
+    let material = material::WEATHERED_LIMESTONE;
+    let stone_top = style.stone_color.map(|ch| {
+        (f64::from(ch) * (0.94 + variation * 0.12))
+            .round()
+            .min(255.0) as u8
+    });
+    let stone_side = stone_top.map(|ch| (f64::from(ch) * 0.88).round() as u8);
+
+    let mut quad = |a: DVec3, b: DVec3, c: DVec3, d: DVec3, tint: [u8; 3], face_id: u32| {
+        let normal = (b - a).cross(c - a).normalize().as_vec3();
+        let packed = encode_surface_normal(
+            face_id | (3 << 3) | (u32::from(material) << 5),
+            normal.to_array(),
+        );
+        let first = mesh.vertices.len() as u32;
+        mesh.vertices
+            .extend([a, b, c, d].map(|point| SurfaceVertex {
+                pos: point.to_array().map(|v| v as f32),
+                face_ao: packed,
+                rgba: [tint[0], tint[1], tint[2], 255],
+            }));
+        mesh.indices
+            .extend([first, first + 1, first + 2, first, first + 2, first + 3]);
+    };
+    // Coping top + two long battered sides + two end caps (10 triangles total).
+    quad(t0, t1, t2, t3, stone_top, 2);
+    quad(b0, b1, t1, t0, stone_side, 0);
+    quad(b2, b3, t3, t2, stone_side, 1);
+    quad(b3, b0, t0, t3, stone_side, 4);
+    quad(b1, b2, t2, t1, stone_side, 5);
+}
+
+/// Emits a low garden boundary wall (plaster with charcoal tile coping in Japan
+/// for authentic *tsukiji-bei*, or warm regional stone elsewhere).
+fn garden_boundary_wall(
+    mesh: &mut MeshBuffers,
+    frame: &ChunkFrame,
+    root: DVec3,
+    along: DVec3,
+    up: DVec3,
+    style: HedgeStyle,
+    japanese_plaster: bool,
+    seed: u64,
+) {
+    if !japanese_plaster {
+        dry_stone_wall(mesh, frame, root, along, up, style, seed);
+        return;
+    }
+    let across = up.cross(along).normalize();
+    let variation = (hash(seed) & 255) as f64 / 255.0;
+    let half_len = SPACING_M * 0.54;
+    let height = 0.96 + variation * 0.20;
+    let wall_hw = 0.24;
+    let cap_hw = 0.34;
+    let to_local = |a, y, c| frame.ecef_to_local(root + along * a + up * y + across * c);
+
+    let b0 = to_local(-half_len, -0.05, -wall_hw);
+    let b1 = to_local(half_len, -0.05, -wall_hw);
+    let b2 = to_local(half_len, -0.05, wall_hw);
+    let b3 = to_local(-half_len, -0.05, wall_hw);
+    let t0 = to_local(-half_len, height, -wall_hw);
+    let t1 = to_local(half_len, height, -wall_hw);
+    let t2 = to_local(half_len, height, wall_hw);
+    let t3 = to_local(-half_len, height, wall_hw);
+    let c0 = to_local(-half_len, height + 0.14, -cap_hw);
+    let c1 = to_local(half_len, height + 0.14, -cap_hw);
+    let c2 = to_local(half_len, height + 0.14, cap_hw);
+    let c3 = to_local(-half_len, height + 0.14, cap_hw);
+
+    let mut quad =
+        |a: DVec3, b: DVec3, c: DVec3, d: DVec3, material_id: u8, tint: [u8; 3], face_id: u32| {
+            let normal = (b - a).cross(c - a).normalize().as_vec3();
+            let packed = encode_surface_normal(
+                face_id | (3 << 3) | (u32::from(material_id) << 5),
+                normal.to_array(),
+            );
+            let first = mesh.vertices.len() as u32;
+            mesh.vertices
+                .extend([a, b, c, d].map(|point| SurfaceVertex {
+                    pos: point.to_array().map(|v| v as f32),
+                    face_ao: packed,
+                    rgba: [tint[0], tint[1], tint[2], 255],
+                }));
+            mesh.indices
+                .extend([first, first + 1, first + 2, first, first + 2, first + 3]);
+        };
+    let plaster_tint = [214, 208, 196];
+    let tile_tint = [62, 66, 72];
+    quad(b0, b1, t1, t0, material::PLASTER_WALL, plaster_tint, 0);
+    quad(b2, b3, t3, t2, material::PLASTER_WALL, plaster_tint, 1);
+    quad(b3, b0, t0, t3, material::PLASTER_WALL, plaster_tint, 4);
+    quad(b1, b2, t2, t1, material::PLASTER_WALL, plaster_tint, 5);
+    quad(c0, c1, c2, c3, material::TILE_ROOF, tile_tint, 2);
 }
 
 pub(crate) fn build(
@@ -363,7 +569,11 @@ pub(crate) fn build(
         .filter(|field| {
             matches!(
                 field.kind,
-                FloraRegionKind::Farmland | FloraRegionKind::Meadow
+                FloraRegionKind::Farmland
+                    | FloraRegionKind::Meadow
+                    | FloraRegionKind::Garden
+                    | FloraRegionKind::Orchard
+                    | FloraRegionKind::Vineyard
             )
         })
         .collect();
@@ -372,15 +582,18 @@ pub(crate) fn build(
         let location = crate::flora::field_context_location(
             field.location_rad.unwrap_or([origin.0, origin.1]),
         );
-        let Some(style) = AdminRegionAtlas::bundled()
-            .context_at(location[0], location[1])
-            .and_then(style)
-        else {
+        let region_ctx = AdminRegionAtlas::bundled().context_at(location[0], location[1]);
+        let Some(style) = region_ctx.and_then(style) else {
             continue;
         };
-        if hash(field.seed ^ 0x6865_6467_6573) % 100 >= style.probability {
+        let is_garden = field.kind == FloraRegionKind::Garden;
+        let is_japan = region_ctx.is_some_and(|ctx| ctx.country_name == "Japan");
+        if !is_garden && hash(field.seed ^ 0x6865_6467_6573) % 100 >= style.probability {
             continue;
         }
+        let is_stone_wall = is_garden
+            || (style.stone_wall_pct > 0
+                && hash(field.seed ^ 0x7374_6f6e_6577) % 100 < style.stone_wall_pct);
         let metric_scale = location[0].cos().max(0.1);
         for ring in &field.rings {
             for (&start, &end) in ring
@@ -424,22 +637,34 @@ pub(crate) fn build(
                         continue;
                     }
                     let col = &overlay.cols[z][x];
+                    let urban_blocked = !is_garden
+                        && matches!(
+                            col.ground,
+                            Some(GroundKind::Urban | GroundKind::RegionalUrban)
+                        );
                     if col.water
                         || col.ocean
                         || col.building.is_some()
                         || col.road.is_some()
+                        || urban_blocked
                         || matches!(
                             col.ground,
                             Some(
-                                GroundKind::Urban
-                                    | GroundKind::Paved
+                                GroundKind::Paved
                                     | GroundKind::Farmyard
-                                    | GroundKind::RegionalUrban
                                     | GroundKind::AirportArea
                                     | GroundKind::RunwayArea
                             )
                         )
-                        || physical_gap(point, pack, style.width_m * 0.5 + 1.2)
+                        || physical_gap(
+                            point,
+                            pack,
+                            if is_garden {
+                                0.55
+                            } else {
+                                style.width_m * 0.5 + 0.75
+                            },
+                        )
                         || exclusions
                             .iter()
                             .any(|ring| inside(columns, ring.iter().copied()))
@@ -483,17 +708,138 @@ pub(crate) fn build(
                     let direction = (b - a).normalize();
                     let east = DVec3::new(-lon.sin(), lon.cos(), 0.0);
                     let north = up.cross(east).normalize();
-                    crown(
-                        &mut mesh,
-                        frame,
-                        root,
-                        (east * direction.x + north * direction.y).normalize(),
-                        up,
-                        style,
-                        seed,
-                    );
-                    if mesh.indices.len() / (TRIANGLES_PER_CROWN * 3) >= MAX_CROWNS {
+                    let tangent = (east * direction.x + north * direction.y).normalize();
+                    if is_garden {
+                        garden_boundary_wall(
+                            &mut mesh, frame, root, tangent, up, style, is_japan, seed,
+                        );
+                    } else if is_stone_wall {
+                        dry_stone_wall(&mut mesh, frame, root, tangent, up, style, seed);
+                    } else {
+                        crown(&mut mesh, frame, root, tangent, up, style, seed);
+                    }
+                    if mesh.indices.len() / 3 + TRIANGLES_PER_CROWN
+                        > MAX_CROWNS * TRIANGLES_PER_CROWN
+                    {
                         break 'fields;
+                    }
+                }
+            }
+        }
+    }
+    // Village residential yard boundary walls along rural/village roads (Cotswolds
+    // limestone walls, Mediterranean stone terrace walls, Kyoto garden walls).
+    let settlement =
+        vearth_data::settlement::SettlementAtlas::bundled().class_at(origin.0, origin.1);
+    if matches!(
+        settlement,
+        vearth_data::settlement::SettlementClass::Village
+            | vearth_data::settlement::SettlementClass::Rural
+    ) && !pack.roads.is_empty()
+        && let Some(region_ctx) = AdminRegionAtlas::bundled().context_at(origin.0, origin.1)
+        && let Some(region_style) = style(region_ctx)
+        && region_style.stone_wall_pct > 0
+    {
+        let is_japan = region_ctx.country_name == "Japan";
+        let metric_scale = origin.0.cos().max(0.1);
+        'urban: for (kind, rings) in &pack.ground {
+            if *kind != GroundKind::Urban {
+                continue;
+            }
+            for ring in rings {
+                for (&start, &end) in ring
+                    .iter()
+                    .zip(ring.iter().cycle().skip(1))
+                    .take(ring.len())
+                {
+                    let a = DVec2::from_array(start.map(f64::from));
+                    let b = DVec2::from_array(end.map(f64::from));
+                    let (ma, mb) = (mercator(a, origin), mercator(b, origin));
+                    if tile_closure(ma, mb) || (a - b).length_squared() < 16.0 {
+                        continue;
+                    }
+                    let ca = DVec2::from_array(projection.to_cols(start).map(f64::from));
+                    let cb = DVec2::from_array(projection.to_cols(end).map(f64::from));
+                    let Some(interval) = clipped_interval(ca, cb) else {
+                        continue;
+                    };
+                    for slot in edge_slots(ma, mb, SPACING_M / metric_scale, interval) {
+                        if mesh.indices.len() / 3 + 12 > MAX_CROWNS * TRIANGLES_PER_CROWN {
+                            break 'urban;
+                        }
+                        let point = from_mercator(slot, origin);
+                        let near_road = pack.roads.iter().any(|r| {
+                            !r.is_bridge
+                                && r.pts.windows(2).any(|e| {
+                                    segment_distance_squared(
+                                        point,
+                                        DVec2::from_array(e[0].map(f64::from)),
+                                        DVec2::from_array(e[1].map(f64::from)),
+                                    ) <= 100.0
+                                })
+                        });
+                        if !near_road {
+                            continue;
+                        }
+                        let columns = DVec2::from_array(
+                            projection
+                                .to_cols(point.to_array().map(|v| v as f32))
+                                .map(f64::from),
+                        );
+                        if !(0.0..N as f64).contains(&columns.x)
+                            || !(0.0..N as f64).contains(&columns.y)
+                        {
+                            continue;
+                        }
+                        let (x, z) = (columns.x as usize, columns.y as usize);
+                        if !landmark_hits.is_empty()
+                            && landmark_hits[z * N + x]
+                                .iter()
+                                .any(|landmark| landmark.suppress.trees)
+                        {
+                            continue;
+                        }
+                        let col = &overlay.cols[z][x];
+                        if col.water
+                            || col.ocean
+                            || col.building.is_some()
+                            || col.road.is_some()
+                            || physical_gap(point, pack, 0.55)
+                            || exclusions
+                                .iter()
+                                .any(|r| inside(columns, r.iter().copied()))
+                        {
+                            continue;
+                        }
+                        let address = (
+                            (slot.x * metric_scale / 3.0).round() as i64,
+                            (slot.y * metric_scale / 3.0).round() as i64,
+                        );
+                        if !occupied.insert(address) {
+                            continue;
+                        }
+                        let seed = hash(address.0 as u64 ^ (address.1 as u64).rotate_left(29));
+                        if hash(seed ^ 0x6761_7465) % 19 == 0 {
+                            continue;
+                        }
+                        let (lat, lon) = latlon(point, origin);
+                        let root =
+                            ellipsoid::geodetic_to_ecef(lat, lon, height(terrain, columns) - 0.10);
+                        let up = ellipsoid::geodetic_normal(root);
+                        let direction = (b - a).normalize();
+                        let east = DVec3::new(-lon.sin(), lon.cos(), 0.0);
+                        let north = up.cross(east).normalize();
+                        let tangent = (east * direction.x + north * direction.y).normalize();
+                        garden_boundary_wall(
+                            &mut mesh,
+                            frame,
+                            root,
+                            tangent,
+                            up,
+                            region_style,
+                            is_japan,
+                            seed,
+                        );
                     }
                 }
             }
@@ -517,6 +863,13 @@ mod tests {
         assert!(bocage.probability > style(context("France", "Marne")).unwrap().probability);
         assert!(bocage.width_m > style(context("Spain", "Madrid")).unwrap().width_m);
         assert!(style(context("United States of America", "Iowa")).is_none());
+        // Cotswolds (UK), Tuscany (Italy), and Lauterbrunnen (Switzerland) support
+        // strong rural hedgerows and dry-stone field walls.
+        for country in ["United Kingdom", "Italy", "Switzerland"] {
+            let s = style(context(country, "Rural")).unwrap();
+            assert!(s.probability >= 50);
+            assert!(s.stone_wall_pct >= 30);
+        }
     }
 
     #[test]

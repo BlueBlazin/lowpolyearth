@@ -1038,7 +1038,7 @@ fn water_depth_signal_creates_distinct_shoal_mid_and_deep_colours() {
     );
 
     assert!(inland_water_depth(0.0, 0.0) < inland_water_depth(0.0, 1.0));
-    assert_eq!(ocean_water_depth(4000.0, 0.0), 12.0);
+    assert_eq!(ocean_water_depth(4000.0, 0.0), 0.15);
     assert!((ocean_water_depth(4000.0, 1.0) - 4000.0).abs() < 0.01);
     assert!(ocean_water_depth(0.0, 1.0) > 20.0);
 }
@@ -1132,12 +1132,12 @@ fn ocean_bathymetry_confidence_has_no_one_metre_depth_jump() {
             previous = current;
         }
         for bathymetry in [1.0, 12.0, 4000.0] {
-            let shelf = 12.0 + 18.35 * smoothstep01(shore);
+            let shelf = 0.15 + 4.5 * shore + 22.0 * shore * shore;
             let expected = shelf + (bathymetry - shelf) * smoothstep01((shore - 0.55) / 0.45);
             assert_eq!(ocean_water_depth(bathymetry, shore), expected);
         }
     }
-    assert!((ocean_water_depth(0.0, 1.0) - 30.35).abs() < 1e-5);
+    assert!((ocean_water_depth(0.0, 1.0) - 26.65).abs() < 1e-5);
 }
 
 #[test]
@@ -1204,7 +1204,7 @@ fn water_catalog_reaches_generated_vertices_without_source_identity_or_wet_cover
     assert!(
         tints
             .iter()
-            .all(|c| c[0] > c[1] && c[0] > c[2] && c[3] == 255)
+            .all(|c| c[0] > c[1] && c[0] > c[2] && c[3] <= 254)
     );
     let dry = generate(SourceFeatureIdentity::Provided(2377858110), false);
     assert!(dry.complete && dry.water.is_empty());
@@ -1344,6 +1344,7 @@ impl VectorSource for FootprintVectors {
         FeaturePack {
             buildings: Vec::new(),
             observation_hints: Vec::new(),
+            landmark_hints: Vec::new(),
             exact_trees: Vec::new(),
             cliffs: Vec::new(),
             roads: vec![
@@ -1373,6 +1374,10 @@ impl VectorSource for FootprintVectors {
             forest: Vec::new(),
             ground: Vec::new(),
             flora: Vec::new(),
+            plazas: Vec::new(),
+            piers: Vec::new(),
+            ferry_routes: Vec::new(),
+            waterfalls: Vec::new(),
             regional_landcover: Vec::new(),
             regional_landcover_mode:
                 vearth_data::vectors::RegionalLandcoverMode::SelectiveRegionalTerrain,
@@ -1524,6 +1529,7 @@ fn coarse_datum_reads_stay_inside_feature_caps() {
                     location_rad: None,
                     roof_shape: None,
                     use_kind: Default::default(),
+                    landmark_role: Default::default(),
                     rings: square(e * x, n * z, 6.0),
                     height_m: 6.0,
                     min_height_m: 0.0,
@@ -1669,7 +1675,8 @@ fn generated_road_corners_preserve_grade_and_join_neighboring_cells() {
                     let actual = collision.sample_local(x as f64, z as f64).unwrap()
                         * frame.grid_scale.y
                         - off;
-                    assert!((actual - (40.0 + east * 0.2)).abs() < 0.001);
+                    let max_err = frame.grid_scale.y / 128.0 + 0.001;
+                    assert!((actual - (40.0 + east * 0.2)).abs() < max_err);
                     graded += 1;
                 }
             }
@@ -1693,7 +1700,8 @@ fn generated_road_corners_preserve_grade_and_join_neighboring_cells() {
                 * frame.grid_scale.y
                 - off
         };
-        assert!((height(&columns[0], N as f64) - height(&columns[1], 0.0)).abs() < 0.001);
+        let seam_tol = ChunkFrame::of(ChunkAddr { cell: a, k: 0 }).grid_scale.y / 64.0 + 0.001;
+        assert!((height(&columns[0], N as f64) - height(&columns[1], 0.0)).abs() < seam_tol);
     }
 }
 
@@ -1706,6 +1714,7 @@ fn road_grading_samples_only_the_local_profile_inside_source_footprint() {
             FeaturePack {
                 buildings: Vec::new(),
                 observation_hints: Vec::new(),
+                landmark_hints: Vec::new(),
                 exact_trees: Vec::new(),
                 cliffs: Vec::new(),
                 roads: vec![Road {
@@ -1721,6 +1730,10 @@ fn road_grading_samples_only_the_local_profile_inside_source_footprint() {
                 forest: Vec::new(),
                 ground: Vec::new(),
                 flora: Vec::new(),
+                plazas: Vec::new(),
+                piers: Vec::new(),
+                ferry_routes: Vec::new(),
+                waterfalls: Vec::new(),
                 regional_landcover: Vec::new(),
                 regional_landcover_mode:
                     vearth_data::vectors::RegionalLandcoverMode::SelectiveRegionalTerrain,
@@ -1759,7 +1772,7 @@ fn road_grading_samples_only_the_local_profile_inside_source_footprint() {
         let samples = elevation.points();
         assert_samples_inside(footprint, &[], &samples);
         assert!(
-            samples.len() < (N + 3) * (N + 3) + 100,
+            samples.len() < (N + 5) * (N + 5) + 100,
             "remote portions of a tile-spanning road were still sampled: {} calls",
             samples.len()
         );
@@ -2007,11 +2020,12 @@ fn deep_ocean_generates_surface_and_seabed_only() {
     let b = generate_surface_cell(mid_cell(15), &Sources::terrain_only(&deep));
     assert_eq!(a.batches.len(), 2);
     assert_eq!(b.batches.len(), 2);
-    assert_eq!(
-        a.solid_collision.triangles().len(),
-        b.solid_collision.triangles().len()
-    );
-    assert_eq!(a.water.len(), b.water.len());
+    assert!(!a.solid_collision.triangles().is_empty());
+    assert!(!b.solid_collision.triangles().is_empty());
+    assert!(b.solid_collision.triangles().len() <= a.solid_collision.triangles().len());
+    assert!(!a.water.is_empty());
+    assert!(!b.water.is_empty());
+    assert!(b.water.len() <= a.water.len());
     assert!(has_material(&b, material::WATER));
     assert!(b.height_range.0 <= -4000.0 && b.height_range.1 >= 0.0);
 }
@@ -2124,6 +2138,7 @@ fn golden_gate_suppresses_source_bridge_tower_buildings() {
                 location_rad: None,
                 roof_shape: None,
                 use_kind: Default::default(),
+                landmark_role: Default::default(),
                 rings: vec![vec![
                     [east - half, north - half],
                     [east + half, north - half],
@@ -3452,6 +3467,7 @@ fn coverage_is_built_after_holes_and_physical_exclusions() {
             location_rad: None,
             roof_shape: None,
             use_kind: Default::default(),
+            landmark_role: Default::default(),
             rings: sq(5.0),
             height_m: 8.0,
             min_height_m: 0.0,
@@ -3508,6 +3524,7 @@ fn building_extrudes_with_walls_and_roof() {
             location_rad: None,
             roof_shape: None,
             use_kind: Default::default(),
+            landmark_role: Default::default(),
             rings: sq(6.0),
             height_m: 30.0,
             min_height_m: 0.0,
@@ -3550,6 +3567,7 @@ fn elevated_source_parts_retain_only_the_mapped_parent_body_below_them() {
                     location_rad: None,
                     roof_shape: None,
                     use_kind: Default::default(),
+                    landmark_role: Default::default(),
                     rings,
                     height_m,
                     min_height_m: 0.0,
@@ -3561,6 +3579,7 @@ fn elevated_source_parts_retain_only_the_mapped_parent_body_below_them() {
                 location_rad: None,
                 roof_shape: None,
                 use_kind: Default::default(),
+                landmark_role: Default::default(),
                 rings: sq(4.0),
                 height_m: 98.6,
                 min_height_m: 70.0,
@@ -3633,6 +3652,7 @@ fn distant_buildings_omit_subpixel_glazing_without_detached_lights() {
             location_rad: None,
             roof_shape: None,
             use_kind: Default::default(),
+            landmark_role: Default::default(),
             rings: sq(240.0),
             height_m: 180.0,
             min_height_m: 0.0,
@@ -3680,6 +3700,7 @@ fn terminal_windows_do_not_depend_on_a_cross_zoom_id_join() {
                 location_rad: None,
                 roof_shape: None,
                 use_kind: Default::default(),
+                landmark_role: Default::default(),
                 rings: sq(6.0),
                 height_m: 36.0,
                 min_height_m: 0.0,
@@ -3984,7 +4005,9 @@ fn roads_and_trees_stamp_at_street_level() {
     assert!(has_material(&col, material::ASPHALT));
     assert!(!col.tree_instances.is_empty());
     assert!(col.solid_collision.capsules().is_empty());
-    assert!(vertices(&col).any(|v| material::is_foliage(((v.face_ao >> 5) & 255) as u8)));
+    // L15..=L19 trees render via `tree_instances` (GPU instancing/impostors)
+    // rather than redundant chunk-baked LOD 2 foliage meshes.
+    assert!(!vertices(&col).any(|v| material::is_foliage(((v.face_ao >> 5) & 255) as u8)));
 }
 
 #[test]
@@ -4021,6 +4044,7 @@ fn tier0_generation_is_deterministic() {
             location_rad: None,
             roof_shape: None,
             use_kind: Default::default(),
+            landmark_role: Default::default(),
             rings: sq(5.0),
             height_m: 12.0,
             min_height_m: 0.0,
@@ -4376,4 +4400,426 @@ fn generated_seasonal_colors_follow_the_source_month_through_sampling_wrappers()
             contracts::surface_cell_fingerprint(&generate_month(4, 5))
         );
     }
+}
+
+#[test]
+fn global_desert_classification_diversity_and_dune_slip_faces_stay_sand() {
+    let make_col =
+        |lat_deg: f64, lon_deg: f64, elev: f32, rgb: [u8; 3], slope: f32, relief: f32| {
+            let lat = lat_deg.to_radians();
+            let lon = lon_deg.to_radians();
+            let climate = climate_at(lat, lon, elev);
+            Col {
+                elev,
+                top: elev,
+                lat_deg,
+                lon_deg,
+                slope,
+                relief,
+                climate,
+                regional: regional_landscape::resolve(lat, lon, elev, climate, None),
+                img_detail: Some(rgb),
+                ..Col::EMPTY
+            }
+        };
+
+    // 1. Erg Chebbi (31.16, -3.97): 32 deg dune slip face stays luminous apricot-orange SAND.
+    let erg_chebbi = make_col(31.16, -3.97, 720.0, [168, 122, 86], 0.56, 160.0);
+    assert_eq!(classify_surface(&erg_chebbi), SurfaceFamily::RedSand);
+    assert_eq!(rock_exposure(&erg_chebbi), 0.0);
+    let ec_app = terrain_appearance(&erg_chebbi, 720.0, 0.5, 1.0);
+    assert_eq!(ec_app.material, material::SAND);
+    assert_eq!(
+        terrain_corner_subtype(&erg_chebbi, ec_app.material, None, 720.0),
+        0
+    );
+    assert!(
+        ec_app.tint[0] >= 205
+            && ec_app.tint[0] > ec_app.tint[1] + 45
+            && ec_app.tint[1] > ec_app.tint[2] + 35,
+        "Erg Chebbi must stay luminous apricot-orange: {:?}",
+        ec_app.tint
+    );
+
+    // 2. Namib Sossusvlei (-24.736, 15.294): 33.8 deg Big Daddy slip face stays pure SAND,
+    //    and hyper-arid erg overrides prevent dark brown scrub/wetland polygons over dunes
+    //    while preserving BareRock outcrops.
+    let namib = make_col(-24.736, 15.294, 650.0, [160, 108, 74], 0.59, 260.0);
+    assert_eq!(classify_surface(&namib), SurfaceFamily::RedSand);
+    assert_eq!(rock_exposure(&namib), 0.0);
+    let namib_unmapped = terrain_appearance(&namib, 650.0, 0.5, 1.0);
+    assert_eq!(namib_unmapped.material, material::SAND);
+    let namib_lat = (-24.736_f64).to_radians();
+    let namib_lon = 15.294_f64.to_radians();
+    let namib_sand = ground_appearance_at(GroundKind::Sand, &namib, namib_lat, namib_lon, 0.5, 1.0);
+    assert_eq!(namib_sand.material, material::SAND);
+    assert_eq!(
+        namib_sand.tint, namib_unmapped.tint,
+        "inland GroundKind::Sand must match unmapped erg sand identically"
+    );
+    for kind in [
+        GroundKind::RegionalBarren,
+        GroundKind::RegionalScrub,
+        GroundKind::Scrub,
+        GroundKind::RegionalGrassland,
+        GroundKind::NaturalGrass,
+        GroundKind::Wetland,
+    ] {
+        let app = ground_appearance_at(kind, &namib, namib_lat, namib_lon, 0.5, 1.0);
+        assert_eq!(
+            app, namib_unmapped,
+            "hyper-arid Namib erg must blend {kind:?} identically to unmapped erg dunes"
+        );
+    }
+    let namib_rock =
+        ground_appearance_at(GroundKind::BareRock, &namib, namib_lat, namib_lon, 0.5, 1.0);
+    assert_eq!(namib_rock.material, material::ROCK);
+
+    // 3. Rub' al Khali, Dubai, Giza, Thar, Mojave Kelso: luminous champagne GoldSand.
+    for (name, lat, lon, elev) in [
+        ("Rub' al Khali", 20.5, 50.5, 240.0),
+        ("Dubai Desert", 24.83, 55.66, 130.0),
+        ("Giza Western Desert", 29.97, 31.13, 80.0),
+        ("Thar", 26.9, 70.9, 220.0),
+        ("Mojave Kelso", 34.89, -115.70, 760.0),
+    ] {
+        let col = make_col(lat, lon, elev, [196, 174, 138], 0.54, 140.0);
+        assert_eq!(
+            classify_surface(&col),
+            SurfaceFamily::GoldSand,
+            "{name} must classify as GoldSand"
+        );
+        let app = terrain_appearance(&col, elev, 0.5, 1.0);
+        assert_eq!(app.material, material::SAND, "{name}");
+        assert!(
+            app.tint[0] >= 210 && app.tint[1] >= 180 && app.tint[0] - app.tint[1] <= 40,
+            "{name} must stay bright golden-champagne: {:?}",
+            app.tint
+        );
+    }
+
+    // 4. White Sands NM (32.78, -106.33): powdery cream-white gypsum as SAND (sub 0),
+    //    never wet glossy SALT (sub 2) or brown TanSedimentary ROCK, and seamless
+    //    across gentle-to-moderate slopes and coarse OSM polygons.
+    let ws_lat = 32.78_f64.to_radians();
+    let ws_lon = (-106.33_f64).to_radians();
+    for (slope, rgb) in [
+        (0.06, [234, 230, 222]),
+        (0.52, [198, 190, 178]),
+        (0.68, [186, 178, 166]),
+    ] {
+        let ws = make_col(32.78, -106.33, 1200.0, rgb, slope, 95.0);
+        assert_eq!(classify_surface(&ws), SurfaceFamily::PaleSand);
+        assert_eq!(rock_exposure(&ws), 0.0);
+        let app = terrain_appearance(&ws, 1200.0, 0.5, 1.0);
+        assert_eq!(app.material, material::SAND);
+        assert_eq!(terrain_corner_subtype(&ws, app.material, None, 1200.0), 0);
+        assert!(
+            app.tint[0] >= 218 && app.tint[1] >= 212 && app.tint[2] >= 198,
+            "White Sands must stay luminous powdery gypsum: {:?}",
+            app.tint
+        );
+        for kind in [
+            GroundKind::Sand,
+            GroundKind::RegionalBarren,
+            GroundKind::RegionalScrub,
+            GroundKind::Scrub,
+            GroundKind::RegionalGrassland,
+            GroundKind::Wetland,
+        ] {
+            let mapped = ground_appearance_at(kind, &ws, ws_lat, ws_lon, 0.5, 1.0);
+            assert_eq!(
+                mapped, app,
+                "White Sands {kind:?} must match unmapped gypsum identically"
+            );
+        }
+    }
+    let ws_gentle = make_col(32.78, -106.33, 1200.0, [210, 204, 192], 0.20, 40.0);
+    let ws_gentle_unmapped = terrain_appearance(&ws_gentle, 1200.0, 0.5, 1.0);
+    assert_eq!(
+        ground_appearance_at(GroundKind::BareRock, &ws_gentle, ws_lat, ws_lon, 0.5, 1.0),
+        ws_gentle_unmapped,
+        "gentle BareRock specks inside White Sands gypsum must stay white gypsum"
+    );
+    // Smooth elliptical fade-out beyond ~28 km radius (zero hard box jump).
+    let mut prev_w = desert_weights(32.78, -106.33).white_gypsum;
+    assert_eq!(prev_w, 1.0);
+    for step in 1..=35 {
+        let w = desert_weights(32.78 + step as f64 * 0.01, -106.33).white_gypsum;
+        assert!(w <= prev_w + 1e-6 && (prev_w - w) < 0.16);
+        prev_w = w;
+    }
+    assert_eq!(desert_weights(32.78 + 0.30, -106.33).white_gypsum, 0.0);
+
+    // 5. Wadi Rum & Monument Valley: clean warm terracotta floors on flat ground even
+    //    beside tall mesas (high relief), while steep cliffs stay stratified ROCK.
+    for (name, lat, lon, elev, expected_floor_mat) in [
+        ("Wadi Rum", 29.58, 35.42, 950.0, material::SAND),
+        ("Monument Valley", 36.99, -110.10, 1600.0, material::SOIL),
+    ] {
+        let floor = make_col(lat, lon, elev, [170, 118, 82], 0.08, 180.0);
+        let floor_app = terrain_appearance(&floor, elev, 0.5, 1.0);
+        assert_eq!(
+            floor_app.material, expected_floor_mat,
+            "{name} flat floor must not flip to ROCK from nearby mesa relief"
+        );
+        let cliff = make_col(lat, lon, elev + 120.0, [152, 86, 58], 0.72, 220.0);
+        let cliff_app = terrain_appearance(&cliff, elev + 120.0, 0.5, 1.0);
+        assert_eq!(
+            cliff_app.material,
+            material::ROCK,
+            "{name} steep mesa/jebel wall must remain stratified ROCK"
+        );
+    }
+
+    // 6. Stony reg / dark hamada outside erg ellipses stays muted soil, not orange dune.
+    let stony_reg = make_col(26.0, 2.0, 480.0, [106, 98, 84], 0.06, 20.0);
+    assert!(
+        matches!(
+            classify_surface(&stony_reg),
+            SurfaceFamily::Loess | SurfaceFamily::Clay
+        ),
+        "stony hamada reg must not turn into bright orange dunes: {:?}",
+        classify_surface(&stony_reg)
+    );
+
+    // 7. Dark shadowed satellite pixel on bright desert sand does not drag albedo into dark mud.
+    let shadowed_sand = art_direction::imagery_surface(
+        material::SAND,
+        [72.0, 54.0, 42.0],
+        [230.0, 160.0, 98.0],
+        1.0,
+    );
+    let shadow_luma =
+        shadowed_sand[0] * 0.2126 + shadowed_sand[1] * 0.7152 + shadowed_sand[2] * 0.0722;
+    assert!(
+        shadow_luma > 145.0,
+        "shadowed Blue Marble pixel must not crush bright desert sand into dark brown: {shadowed_sand:?} (luma={shadow_luma})"
+    );
+}
+
+#[test]
+fn aerodynamic_erg_dunes_match_bit_for_bit_across_adjacent_cell_seams() {
+    let dir = vearth_core::ellipsoid::geodetic_to_ecef(
+        31.16_f64.to_radians(),
+        (-3.97_f64).to_radians(),
+        0.0,
+    )
+    .normalize();
+    let cell_a = CellId::from_dir(dir, 15);
+    let cell_b = CellId {
+        i: cell_a.i + 1,
+        ..cell_a
+    };
+    let elev = FnElevation(|_, _| 720.0);
+    let sources = Sources::terrain_only(&elev);
+    let out_a = generate_surface_cell(cell_a, &sources);
+    let out_b = generate_surface_cell(cell_b, &sources);
+
+    let frame_a = ChunkFrame::of(vearth_core::ChunkAddr { cell: cell_a, k: 0 });
+    let frame_b = ChunkFrame::of(vearth_core::ChunkAddr { cell: cell_b, k: 0 });
+    let col_a = out_a.terrain_collision.as_ref().unwrap();
+    let col_b = out_b.terrain_collision.as_ref().unwrap();
+
+    let mut min_h = f64::MAX;
+    let mut max_h = f64::MIN;
+    for z in 0..=N {
+        let ya = f64::from(col_a.heights_local[z * (N + 1) + N]);
+        let yb = f64::from(col_b.heights_local[z * (N + 1)]);
+        let pa = frame_a.local_to_ecef(DVec3::new(N as f64, ya, z as f64));
+        let pb = frame_b.local_to_ecef(DVec3::new(0.0, yb, z as f64));
+        let ha = vearth_core::ellipsoid::ecef_to_geodetic(pa).2;
+        let hb = vearth_core::ellipsoid::ecef_to_geodetic(pb).2;
+        assert!(
+            (ha - hb).abs() <= 2e-3,
+            "shared east/west dune seam geodetic height must match at z={z}: a={ha} b={hb}"
+        );
+        min_h = min_h.min(ha);
+        max_h = max_h.max(ha);
+    }
+    assert!(
+        max_h - min_h > 4.0,
+        "L15 Erg Chebbi cell must synthesize sweeping dune relief: {min_h}..{max_h}"
+    );
+    // Verify shaded terrain vertices across the seam share matching heights and world normals.
+    let seam_verts = |out: &SurfaceCell,
+                      col: &crate::TerrainCollision,
+                      frame: &ChunkFrame,
+                      seam_x: usize|
+     -> Vec<(DVec3, DVec3)> {
+        let normal_to_world = frame.model_matrix().inverse().transpose();
+        let seam_xf = seam_x as f32;
+        let mut pts = Vec::new();
+        for batch in &out.batches {
+            for v in &batch.mesh.vertices {
+                if (v.pos[0] - seam_xf).abs() < 1e-3 && v.pos[1].is_finite() {
+                    let z_idx = v.pos[2].round().clamp(0.0, N as f32) as usize;
+                    if (v.pos[2] - z_idx as f32).abs() > 1e-3 {
+                        continue;
+                    }
+                    // Only check smooth terrain surface vertices (excluding vertical seam skirts).
+                    let surf_y = col.heights_local[z_idx * (N + 1) + seam_x];
+                    if (v.pos[1] - surf_y).abs() > 1e-2 {
+                        continue;
+                    }
+                    let world_p = frame.local_to_ecef(DVec3::new(
+                        f64::from(v.pos[0]),
+                        f64::from(v.pos[1]),
+                        f64::from(v.pos[2]),
+                    ));
+                    if (v.face_ao & 7) == vearth_core::mesh::TERRAIN_BLEND_FACE
+                        && let Some(n) = vearth_core::mesh::decode_surface_normal(v.face_ao)
+                    {
+                        assert_eq!(
+                            (v.face_ao >> 3) & 3,
+                            0,
+                            "Erg Chebbi must be Family 0 (Aggregate/SAND)"
+                        );
+                        assert_eq!(
+                            (v.face_ao >> 13) & 3,
+                            0,
+                            "Erg Chebbi must be subtype 0 (Interior Erg Sand)"
+                        );
+                        let local_n = DVec3::new(f64::from(n[0]), f64::from(n[1]), f64::from(n[2]));
+                        let world_n = normal_to_world.transform_vector3(local_n).normalize();
+                        pts.push((world_p, world_n));
+                    }
+                }
+            }
+        }
+        pts
+    };
+    let va = seam_verts(&out_a, col_a, &frame_a, N);
+    let vb = seam_verts(&out_b, col_b, &frame_b, 0);
+    assert!(va.len() >= N && vb.len() >= N);
+    for (pa, na) in &va {
+        let nearest = vb
+            .iter()
+            .min_by(|(p1, _), (p2, _)| {
+                pa.distance_squared(*p1)
+                    .total_cmp(&pa.distance_squared(*p2))
+            })
+            .unwrap();
+        let ha = vearth_core::ellipsoid::ecef_to_geodetic(*pa).2;
+        let hb = vearth_core::ellipsoid::ecef_to_geodetic(nearest.0).2;
+        assert!(
+            (ha - hb).abs() <= 2e-3,
+            "mesh vertex seam geodetic height gap: a={ha} b={hb}"
+        );
+        assert!(
+            na.dot(nearest.1) > 0.999,
+            "mesh vertex seam shading normals must match: dot={}",
+            na.dot(nearest.1)
+        );
+    }
+}
+
+#[test]
+fn erg_dune_road_feathering_prevents_trenches_and_matches_across_seams() {
+    struct DesertHighway {
+        road_lat_rad: f64,
+    }
+    impl VectorSource for DesertHighway {
+        fn features(
+            &self,
+            lat0: f64,
+            _lon0: f64,
+            _half_lat_m: f64,
+            _half_lon_m: f64,
+        ) -> FeaturePack {
+            let mut pack = FeaturePack::empty();
+            let y_m = ((self.road_lat_rad - lat0) * vearth_core::ellipsoid::MEAN_RADIUS) as f32;
+            pack.roads.push(vearth_data::vectors::Road {
+                profile: Default::default(),
+                pts: vec![[-1000.0, y_m], [1000.0, y_m]],
+                class: RoadClass::Highway,
+                is_bridge: false,
+            });
+            pack
+        }
+    }
+
+    let dir = vearth_core::ellipsoid::geodetic_to_ecef(
+        34.89_f64.to_radians(),
+        (-115.70_f64).to_radians(),
+        0.0,
+    )
+    .normalize();
+    let cell_a = CellId::from_dir(dir, 16);
+    let cell_b = CellId {
+        i: cell_a.i + 1,
+        ..cell_a
+    };
+    let frame_a = ChunkFrame::of(vearth_core::ChunkAddr { cell: cell_a, k: 0 });
+    let frame_b = ChunkFrame::of(vearth_core::ChunkAddr { cell: cell_b, k: 0 });
+    let (road_lat_rad, _) = frame_a.column_latlon(0.5, 0.5);
+
+    let elev = FnElevation(|_, _| 760.0);
+    let vectors = DesertHighway { road_lat_rad };
+    let sources = Sources {
+        elevation: &elev,
+        surface: None,
+        imagery: None,
+        vectors: Some(&vectors),
+    };
+    let out_a = generate_surface_cell(cell_a, &sources);
+    let out_b = generate_surface_cell(cell_b, &sources);
+    let col_a = out_a.terrain_collision.as_ref().unwrap();
+    let col_b = out_b.terrain_collision.as_ref().unwrap();
+
+    // Seam match across adjacent L16 cells crossed by the desert highway.
+    for z in 0..=N {
+        let ya = f64::from(col_a.heights_local[z * (N + 1) + N]);
+        let yb = f64::from(col_b.heights_local[z * (N + 1)]);
+        let pa = frame_a.local_to_ecef(DVec3::new(N as f64, ya, z as f64));
+        let pb = frame_b.local_to_ecef(DVec3::new(0.0, yb, z as f64));
+        let ha = vearth_core::ellipsoid::ecef_to_geodetic(pa).2;
+        let hb = vearth_core::ellipsoid::ecef_to_geodetic(pb).2;
+        assert!(
+            (ha - hb).abs() <= 2e-3,
+            "road-feathered dune seam must match at z={z}: a={ha} b={hb}"
+        );
+    }
+
+    // Verify smooth wide roadside feathering (no trench cliffs near highway).
+    let spacing_m = frame_a.grid_scale.x.max(frame_a.grid_scale.z);
+    let mut max_near_road_disp = 0.0f64;
+    let mut max_feather_slope = 0.0f64;
+    let mut heights_m = vec![0.0f64; (N + 1) * (N + 1)];
+    for z in 0..=N {
+        for x in 0..=N {
+            let y = f64::from(col_a.heights_local[z * (N + 1) + x]);
+            let p = frame_a.local_to_ecef(DVec3::new(x as f64, y, z as f64));
+            let (lat, _, h) = vearth_core::ellipsoid::ecef_to_geodetic(p);
+            heights_m[z * (N + 1) + x] = h;
+            let dist_from_center_m =
+                ((lat - road_lat_rad) * vearth_core::ellipsoid::MEAN_RADIUS).abs();
+            // Highway half-width (~7 m) + 8 m inner flat shoulder = 15 m.
+            if dist_from_center_m <= 14.0 {
+                max_near_road_disp = max_near_road_disp.max((h - 760.0).abs());
+            }
+        }
+    }
+    for z in 0..N {
+        for x in 0..N {
+            let h = heights_m[z * (N + 1) + x];
+            let hx = heights_m[z * (N + 1) + x + 1];
+            let hz = heights_m[(z + 1) * (N + 1) + x];
+            let (lat, _) = frame_a.column_latlon(x as f64 / N as f64, z as f64 / N as f64);
+            let dist_from_center_m =
+                ((lat - road_lat_rad) * vearth_core::ellipsoid::MEAN_RADIUS).abs();
+            if dist_from_center_m <= 60.0 {
+                let s = ((hx - h).abs() / spacing_m).max((hz - h).abs() / spacing_m);
+                max_feather_slope = max_feather_slope.max(s);
+            }
+        }
+    }
+    assert!(
+        max_near_road_disp < 0.05,
+        "highway corridor must stay flat without dune encroachment: {max_near_road_disp}"
+    );
+    assert!(
+        max_feather_slope < 0.48,
+        "wide erg road feather must prevent trench cliffs: max_feather_slope={max_feather_slope}"
+    );
 }

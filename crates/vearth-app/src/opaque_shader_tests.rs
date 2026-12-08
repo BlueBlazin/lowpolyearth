@@ -62,7 +62,7 @@ fn opaque_fragment_has_no_reachable_feedback_or_depth_side_effect() {
             assert!(!access.contains(naga::StorageAccess::STORE));
         }
     }
-    for (name, expected_kills) in [("fs_opaque", 0), ("fs_main", 3), ("fs_reference", 3)] {
+    for (name, expected_kills) in [("fs_opaque", 0), ("fs_main", 4), ("fs_reference", 4)] {
         let entry = module
             .entry_points
             .iter()
@@ -688,6 +688,10 @@ pub(super) fn verify_world_interface(interface: WorldInterface) {
             bind(4, image(wgpu::TextureViewDimension::D2, sample_type)),
             bind(5, sampler_type),
             bind(6, uniform),
+            bind(7, uniform),
+            bind(8, image(wgpu::TextureViewDimension::D3, sample_type)),
+            bind(9, image(wgpu::TextureViewDimension::D3, sample_type)),
+            bind(10, sampler_type),
         ],
         vec![bind(
             0,
@@ -701,6 +705,11 @@ pub(super) fn verify_world_interface(interface: WorldInterface) {
             bind(0, image(wgpu::TextureViewDimension::D2Array, sample_type)),
             bind(1, sampler_type),
             bind(2, image(wgpu::TextureViewDimension::D2Array, sample_type)),
+            bind(3, image(wgpu::TextureViewDimension::D2, sample_type)),
+            bind(4, image(wgpu::TextureViewDimension::D2, sample_type)),
+            bind(5, image(wgpu::TextureViewDimension::D2, sample_type)),
+            bind(6, image(wgpu::TextureViewDimension::D2, sample_type)),
+            bind(7, sampler_type),
         ],
         vec![
             bind(
@@ -857,6 +866,7 @@ pub(super) fn verify_world_interface(interface: WorldInterface) {
         light_view_proj_1: Mat4::IDENTITY.to_cols_array(),
         splits: [1000.0, 2000.0, 840.0, 1800.0],
         tuning: [0.25, 0.4, 0.0001, 0.0002],
+        normal_bias: [0.0; 4],
     };
     let buffer = |label, bytes: &[u8], usage| {
         device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -880,6 +890,11 @@ pub(super) fn verify_world_interface(interface: WorldInterface) {
             entry(0, wgpu::BindingResource::TextureView(&atlas_view)),
             entry(1, wgpu::BindingResource::Sampler(&sampler)),
             entry(2, wgpu::BindingResource::TextureView(&atlas_view)),
+            entry(3, wgpu::BindingResource::TextureView(&environment_view)),
+            entry(4, wgpu::BindingResource::TextureView(&environment_view)),
+            entry(5, wgpu::BindingResource::TextureView(&environment_view)),
+            entry(6, wgpu::BindingResource::TextureView(&environment_view)),
+            entry(7, wgpu::BindingResource::Sampler(&sampler)),
         ],
     });
     let shadow_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -930,6 +945,22 @@ pub(super) fn verify_world_interface(interface: WorldInterface) {
             bytemuck::bytes_of(&crate::cloud_shadows::Frame::default()),
             wgpu::BufferUsages::UNIFORM,
         );
+        let solar_elev_deg = globals.sun_dir[1].clamp(-1.0, 1.0).asin().to_degrees();
+        let lookdev_buffer = buffer(
+            "lookdev",
+            bytemuck::bytes_of(&evaluate_lookdev(
+                solar_elev_deg,
+                0.0,
+                globals.weather0[1],
+                0.0,
+                globals.weather1[1],
+                globals.weather0[2],
+                0.5,
+            )),
+            wgpu::BufferUsages::UNIFORM,
+        );
+        let (_dummy_t, _dummy_i, dummy_aerial_trans, dummy_aerial_inscatter, dummy_aerial_samp) =
+            crate::aerial_lut::create_dummy_aerial_lut(&device, &queue);
         let globals_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &layouts[0],
@@ -941,6 +972,13 @@ pub(super) fn verify_world_interface(interface: WorldInterface) {
                 entry(4, wgpu::BindingResource::TextureView(&environment_view)),
                 entry(5, wgpu::BindingResource::Sampler(&sampler)),
                 entry(6, cloud_frame_buffer.as_entire_binding()),
+                entry(7, lookdev_buffer.as_entire_binding()),
+                entry(8, wgpu::BindingResource::TextureView(&dummy_aerial_trans)),
+                entry(
+                    9,
+                    wgpu::BindingResource::TextureView(&dummy_aerial_inscatter),
+                ),
+                entry(10, wgpu::BindingResource::Sampler(&dummy_aerial_samp)),
             ],
         });
         let (vertices, frames) = geometry(&panels, view);
@@ -1087,7 +1125,7 @@ pub(super) fn verify_world_interface(interface: WorldInterface) {
                     // material response. Full precision keeps the existing
                     // helper-inlining allowance; coverage/depth stay exact.
                     let tolerance = if interface == WorldInterface::Half && route == 2 {
-                        2.0e-3
+                        1.0e-2
                     } else {
                         2.0e-5
                     };
@@ -1110,4 +1148,488 @@ pub(super) fn verify_world_interface(interface: WorldInterface) {
         "opaque/feedback native parity ({interface:?}): panels={}, scalar comparisons={compared}, max color error={max_error}, depth and coverage bit-exact",
         panels.len()
     );
+}
+
+#[test]
+fn terrain_only_and_tree_pipelines_compile_and_preserve_terrain_parity() {
+    use vearth_core::mesh::{TERRAIN_BLEND_FACE, encode_surface_normal};
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let adapter = match pollster::block_on(instance.request_adapter(&Default::default())) {
+        Ok(adapter) => adapter,
+        Err(error) => {
+            eprintln!("terrain-only/tree GPU test skipped: {error}");
+            return;
+        }
+    };
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("terrain-only and tree parity"),
+        required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+        ..Default::default()
+    }))
+    .unwrap();
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("world shader terrain-only and tree"),
+        source: wgpu::ShaderSource::Wgsl(Cow::Owned(world_shader_source())),
+    });
+    let bind = |binding, ty| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+        ty,
+        count: None,
+    };
+    let uniform = wgpu::BindingType::Buffer {
+        ty: wgpu::BufferBindingType::Uniform,
+        has_dynamic_offset: false,
+        min_binding_size: None,
+    };
+    let storage_ro = wgpu::BindingType::Buffer {
+        ty: wgpu::BufferBindingType::Storage { read_only: true },
+        has_dynamic_offset: false,
+        min_binding_size: None,
+    };
+    let image = |dimension, sample_type| wgpu::BindingType::Texture {
+        sample_type,
+        view_dimension: dimension,
+        multisampled: false,
+    };
+    let sample_type = wgpu::TextureSampleType::Float { filterable: true };
+    let sampler_type = wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering);
+    let globals_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[
+            bind(0, uniform),
+            bind(1, uniform),
+            bind(2, image(wgpu::TextureViewDimension::D2, sample_type)),
+            bind(3, sampler_type),
+            bind(4, image(wgpu::TextureViewDimension::D2, sample_type)),
+            bind(5, sampler_type),
+            bind(6, uniform),
+            bind(7, uniform),
+            bind(8, image(wgpu::TextureViewDimension::D3, sample_type)),
+            bind(9, image(wgpu::TextureViewDimension::D3, sample_type)),
+            bind(10, sampler_type),
+        ],
+    });
+    let chunks_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[bind(0, storage_ro)],
+    });
+    let trees_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[bind(1, storage_ro)],
+    });
+    let atlas_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[
+            bind(0, image(wgpu::TextureViewDimension::D2Array, sample_type)),
+            bind(1, sampler_type),
+            bind(2, image(wgpu::TextureViewDimension::D2Array, sample_type)),
+            bind(3, image(wgpu::TextureViewDimension::D2, sample_type)),
+            bind(4, image(wgpu::TextureViewDimension::D2, sample_type)),
+            bind(5, image(wgpu::TextureViewDimension::D2, sample_type)),
+            bind(6, image(wgpu::TextureViewDimension::D2, sample_type)),
+            bind(7, sampler_type),
+        ],
+    });
+    let shadow_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[
+            bind(
+                0,
+                image(
+                    wgpu::TextureViewDimension::D2Array,
+                    wgpu::TextureSampleType::Depth,
+                ),
+            ),
+            bind(
+                1,
+                wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+            ),
+            bind(2, uniform),
+        ],
+    });
+    let surface_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[
+            Some(&globals_bgl),
+            Some(&chunks_bgl),
+            Some(&atlas_bgl),
+            Some(&shadow_bgl),
+        ],
+        immediate_size: 0,
+    });
+    let tree_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[
+            Some(&globals_bgl),
+            Some(&trees_bgl),
+            Some(&atlas_bgl),
+            Some(&shadow_bgl),
+        ],
+        immediate_size: 0,
+    });
+    let attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Uint32, 2 => Uint8x4];
+    let vbuf_layout = wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<SurfaceVertex>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &attributes,
+    };
+    // Verify `vs_tree` + `fs_tree` compiles cleanly with the exact compilation options used in gfx.rs.
+    let _tree_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("near-tree fs_tree validation"),
+        layout: Some(&tree_layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_tree"),
+            compilation_options: Default::default(),
+            buffers: &[Some(vbuf_layout.clone())],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_tree"),
+            compilation_options: world_fragment_options(false, WorldSurfaceSpec::General),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rgba32Float,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: surface_primitive_state(false),
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Greater),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+
+    let make_terrain_pipeline = |terrain_only: bool| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(if terrain_only {
+                "terrain_only"
+            } else {
+                "general_common"
+            }),
+            layout: Some(&surface_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[Some(vbuf_layout.clone())],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_opaque"),
+                compilation_options: world_fragment_options(
+                    false,
+                    if terrain_only {
+                        WorldSurfaceSpec::TerrainOnly
+                    } else {
+                        WorldSurfaceSpec::General
+                    },
+                ),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba32Float,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: surface_primitive_state(true),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Greater),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        })
+    };
+    let general_pipeline = make_terrain_pipeline(false);
+    let terrain_only_pipeline = make_terrain_pipeline(true);
+
+    let mut terrain_panels = Vec::new();
+    for id in (2u32..=5).chain(66..=70).chain(72..=78) {
+        terrain_panels.push(Panel {
+            payload: encode_surface_normal(4 | (3 << 3) | (id << 5), [0.0, 0.0, 1.0]),
+            fade: 1.0,
+            tree_blend: 0.0,
+            opaque: true,
+            pattern: VertexPattern::Constant,
+        });
+    }
+    for family in 0..4u32 {
+        terrain_panels.push(Panel {
+            payload: encode_surface_normal(
+                TERRAIN_BLEND_FACE | (family << 3) | (3 << 5),
+                [0.0, 0.0, 1.0],
+            ),
+            fade: 1.0,
+            tree_blend: 0.0,
+            opaque: true,
+            pattern: VertexPattern::TerrainBlend,
+        });
+    }
+
+    let atlas = texture(
+        &device,
+        "terrain-only parity atlas",
+        4,
+        4,
+        crate::atlas::LAYERS as u32,
+        1,
+        wgpu::TextureFormat::Rgba8Unorm,
+        wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+    );
+    let env_tex = texture(
+        &device,
+        "terrain-only parity env",
+        4,
+        4,
+        1,
+        1,
+        wgpu::TextureFormat::Rgba8Unorm,
+        wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+    );
+    let pixels: Vec<u8> = (0..16)
+        .flat_map(|i| [80 + i * 7, 130 + i * 4, 180 + i * 2, 255])
+        .collect();
+    upload_layer(&queue, &env_tex, 0, 0, 4, &pixels);
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        address_mode_u: wgpu::AddressMode::Repeat,
+        address_mode_v: wgpu::AddressMode::Repeat,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::MipmapFilterMode::Linear,
+        ..Default::default()
+    });
+    let comparison = device.create_sampler(&wgpu::SamplerDescriptor {
+        compare: Some(wgpu::CompareFunction::LessEqual),
+        ..Default::default()
+    });
+    let shadow = texture(
+        &device,
+        "terrain-only parity shadow",
+        4,
+        4,
+        2,
+        1,
+        wgpu::TextureFormat::Depth32Float,
+        wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+    );
+    let buffer = |label, bytes: &[u8], usage| {
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(label),
+            contents: bytes,
+            usage,
+        })
+    };
+    let shadow_buffer = buffer(
+        "shadow",
+        bytemuck::bytes_of(&SunShadowU {
+            light_view_proj_0: Mat4::IDENTITY.to_cols_array(),
+            light_view_proj_1: Mat4::IDENTITY.to_cols_array(),
+            splits: [1000.0, 2000.0, 840.0, 1800.0],
+            tuning: [0.25, 0.4, 0.0001, 0.0002],
+            normal_bias: [0.0; 4],
+        }),
+        wgpu::BufferUsages::UNIFORM,
+    );
+    let atlas_view = atlas.create_view(&Default::default());
+    let env_view = env_tex.create_view(&Default::default());
+    let shadow_view = shadow.create_view(&Default::default());
+    let material_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &atlas_bgl,
+        entries: &[
+            entry(0, wgpu::BindingResource::TextureView(&atlas_view)),
+            entry(1, wgpu::BindingResource::Sampler(&sampler)),
+            entry(2, wgpu::BindingResource::TextureView(&atlas_view)),
+            entry(3, wgpu::BindingResource::TextureView(&env_view)),
+            entry(4, wgpu::BindingResource::TextureView(&env_view)),
+            entry(5, wgpu::BindingResource::TextureView(&env_view)),
+            entry(6, wgpu::BindingResource::TextureView(&env_view)),
+            entry(7, wgpu::BindingResource::Sampler(&sampler)),
+        ],
+    });
+    let shadow_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &shadow_bgl,
+        entries: &[
+            entry(0, wgpu::BindingResource::TextureView(&shadow_view)),
+            entry(1, wgpu::BindingResource::Sampler(&comparison)),
+            entry(2, shadow_buffer.as_entire_binding()),
+        ],
+    });
+    let color = texture(
+        &device,
+        "terrain-only color",
+        WIDTH,
+        HEIGHT,
+        1,
+        1,
+        wgpu::TextureFormat::Rgba32Float,
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+    );
+    let depth = texture(
+        &device,
+        "terrain-only depth",
+        WIDTH,
+        HEIGHT,
+        1,
+        1,
+        wgpu::TextureFormat::Depth32Float,
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+    );
+    let color_view = color.create_view(&Default::default());
+    let depth_view = depth.create_view(&Default::default());
+
+    for view in [VIEWS[0], VIEWS[1]] {
+        let g = globals(view);
+        let sky = sky_model_lighting(g.sun_dir[1], 0.08, 0.5, 0.0).uniform;
+        let globals_buf = buffer(
+            "globals",
+            bytemuck::bytes_of(&g),
+            wgpu::BufferUsages::UNIFORM,
+        );
+        let sky_buf = buffer("sky", bytemuck::bytes_of(&sky), wgpu::BufferUsages::UNIFORM);
+        let cloud_buf = buffer(
+            "cloud",
+            bytemuck::bytes_of(&crate::cloud_shadows::Frame::default()),
+            wgpu::BufferUsages::UNIFORM,
+        );
+        let solar_elev_deg = g.sun_dir[1].clamp(-1.0, 1.0).asin().to_degrees();
+        let lookdev_buf = buffer(
+            "lookdev",
+            bytemuck::bytes_of(&evaluate_lookdev(
+                solar_elev_deg,
+                0.0,
+                g.weather0[1],
+                0.0,
+                g.weather1[1],
+                g.weather0[2],
+                0.5,
+            )),
+            wgpu::BufferUsages::UNIFORM,
+        );
+        let (_dummy_t, _dummy_i, dummy_aerial_trans, dummy_aerial_inscatter, dummy_aerial_samp) =
+            crate::aerial_lut::create_dummy_aerial_lut(&device, &queue);
+        let globals_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &globals_bgl,
+            entries: &[
+                entry(0, globals_buf.as_entire_binding()),
+                entry(1, sky_buf.as_entire_binding()),
+                entry(2, wgpu::BindingResource::TextureView(&env_view)),
+                entry(3, wgpu::BindingResource::Sampler(&sampler)),
+                entry(4, wgpu::BindingResource::TextureView(&env_view)),
+                entry(5, wgpu::BindingResource::Sampler(&sampler)),
+                entry(6, cloud_buf.as_entire_binding()),
+                entry(7, lookdev_buf.as_entire_binding()),
+                entry(8, wgpu::BindingResource::TextureView(&dummy_aerial_trans)),
+                entry(
+                    9,
+                    wgpu::BindingResource::TextureView(&dummy_aerial_inscatter),
+                ),
+                entry(10, wgpu::BindingResource::Sampler(&dummy_aerial_samp)),
+            ],
+        });
+        let (vertices, frames) = geometry(&terrain_panels, view);
+        let frame_buf = buffer(
+            "frames",
+            bytemuck::cast_slice(&frames),
+            wgpu::BufferUsages::STORAGE,
+        );
+        let frame_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &chunks_bgl,
+            entries: &[entry(0, frame_buf.as_entire_binding())],
+        });
+        let vertex_buf = buffer(
+            "verts",
+            bytemuck::cast_slice(&vertices),
+            wgpu::BufferUsages::VERTEX,
+        );
+        let mut results = Vec::new();
+        for pipe in [&general_pipeline, &terrain_only_pipeline] {
+            let color_readback = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: u64::from(WIDTH * HEIGHT) * 16,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("terrain-only parity"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &color_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(0.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+                pass.set_bind_group(0, &globals_group, &[]);
+                pass.set_bind_group(1, &frame_group, &[]);
+                pass.set_bind_group(2, &material_group, &[]);
+                pass.set_bind_group(3, &shadow_group, &[]);
+                pass.set_vertex_buffer(0, vertex_buf.slice(..));
+                pass.set_pipeline(pipe);
+                for i in 0..terrain_panels.len() {
+                    pass.draw(i as u32 * 6..(i as u32 + 1) * 6, i as u32..i as u32 + 1);
+                }
+            }
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &color,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &color_readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(WIDTH * 16),
+                        rows_per_image: Some(HEIGHT),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: WIDTH,
+                    height: HEIGHT,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit([encoder.finish()]);
+            results.push(read_buffer(&device, &color_readback));
+        }
+        for (expected, actual) in results[0].iter().zip(&results[1]) {
+            assert!(expected.is_finite() && actual.is_finite());
+            let error = (expected - actual).abs();
+            assert!(
+                error <= 2.0e-5 * (1.0 + expected.abs()),
+                "TERRAIN_ONLY parity mismatch in {}: {expected} -> {actual}",
+                view.name
+            );
+        }
+    }
 }

@@ -26,5 +26,6 @@ fn cloud_sunlight(position: vec3<f32>, local_detail: f32, fallback: f32) -> f32 
         return fallback;
     }
     let column = cloud_sunlight_column(position);
-    return mix(fallback, column.x, column.y * local_detail);
+    let direct = cloud_shadow_direct_transmittance(column.x);
+    return mix(fallback, direct, column.y * local_detail);
 }

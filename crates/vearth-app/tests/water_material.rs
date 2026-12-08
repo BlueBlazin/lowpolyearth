@@ -411,13 +411,16 @@ fn sunset_palette_preserves_day_zenith_night_and_orbit() {
     let results = fixture.run(&sky(elevation, 2.0), &cases);
     for result in &results {
         let grade = rgb(result.palette);
-        assert!(grade.is_finite() && grade.min_element() >= 0.35 && grade.max_element() <= 1.101);
+        assert!(grade.is_finite() && grade.min_element() >= 0.35 && grade.max_element() <= 1.35);
     }
     assert!(results[1].palette[0] > results[0].palette[0]);
     assert!(results[1].palette[2] < results[0].palette[2]);
-    for result in &results[2..] {
-        assert_eq!(rgb(result.palette), Vec3::ONE);
+    // High-sun day, night, zenith, and orbital views stay ungraded; the
+    // anti-solar low twilight horizon cools into Nordic slate-blue (B > R).
+    for index in [2, 3, 4, 6] {
+        assert_eq!(rgb(results[index].palette), Vec3::ONE);
     }
+    assert!(results[5].palette[2] > results[5].palette[0]);
 }
 
 #[test]

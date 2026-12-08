@@ -52,6 +52,8 @@ pub struct BuildingDesign {
     pub roof_material: u8,
     pub wall_variant: u8,
     pub roof_variant: u8,
+    /// High-rise facade panel variant (`0` standard, `2` diagrid, `3` recessed balcony / brise-soleil).
+    pub facade_variant: u8,
     /// Authored finish variation, independent of nationality or income.
     pub weathering: u8,
     pub inferred_roof: RoofShape,
@@ -75,6 +77,7 @@ impl Default for BuildingDesign {
             roof_material: material::ROOF,
             wall_variant: 0,
             roof_variant: 0,
+            facade_variant: 0,
             weathering: 24,
             inferred_roof: RoofShape::Flat,
         }
@@ -383,6 +386,7 @@ mod tests {
             kind: BuildingKind::Building,
             roof_shape: None,
             use_kind: BuildingUse::Residential,
+            landmark_role: Default::default(),
         }
     }
 

@@ -1,6 +1,8 @@
 //! Continuous visible structures derived from the canonical collision profile.
 
-use super::{BridgeKind, Profile, build_profile, closest_path_hit, interpolate};
+#[cfg(test)]
+use super::build_profile;
+use super::{BridgeKind, Profile, build_profile_with_step, closest_path_hit, interpolate};
 use crate::{
     N, SurfaceAppearance,
     building_surface::{source_polygon_boundary, source_polygon_cells},
@@ -16,6 +18,9 @@ use vearth_data::{
     bridge_pack::{BridgeMaterial, BridgeStructure, CanonicalBridge},
     vectors::{FeaturePack, Rings, RoadClass},
 };
+
+#[path = "bridge_surface/typology.rs"]
+mod typology;
 
 fn road_appearance(class: RoadClass, jitter: f32, scale: f32) -> SurfaceAppearance {
     let color = crate::road_appearance(class, jitter, scale);
@@ -56,7 +61,15 @@ pub(crate) fn generate(
     exclusions: &[Vec<DVec2>],
     elev_en: &dyn Fn(f64, f64) -> f32,
 ) -> Option<BridgeGeometry> {
-    generate_with_detail(frame, pack, exclusions, elev_en, 8.0, true)
+    let level = frame.addr.cell.level;
+    generate_with_detail(
+        frame,
+        pack,
+        exclusions,
+        elev_en,
+        super::bridge_step_m(level),
+        level >= 15,
+    )
 }
 
 fn generate_with_detail(
@@ -67,12 +80,14 @@ fn generate_with_detail(
     step_m: f64,
     ornament: bool,
 ) -> Option<BridgeGeometry> {
-    if frame.addr.cell.level < super::BRIDGE_MIN_LEVEL
+    let level = frame.addr.cell.level;
+    if level < super::BRIDGE_MIN_LEVEL
         || ((!pack.bridge_authority || pack.bridges.is_empty())
             && !super::fallback::has_source(pack))
     {
         return None;
     }
+    let sample_pitch_m = frame.grid_scale.x.max(frame.grid_scale.z);
     let (lat, lon) = frame.column_latlon(0.5, 0.5);
     let projection = GridProj::of(frame, lat, lon);
     let canonical_ground = |east: f64, north: f64| {
@@ -88,7 +103,16 @@ fn generate_with_detail(
     let mut bridges = pack
         .bridges
         .iter()
-        .filter(|_| pack.bridge_authority)
+        .filter(|bridge| {
+            pack.bridge_authority
+                && super::include_bridge_at_level(
+                    level,
+                    sample_pitch_m,
+                    f64::from(bridge.deck_width_m.max(bridge.road_width_m)),
+                    bridge.class,
+                    super::canonical_is_major_crossing(bridge),
+                )
+        })
         .collect::<Vec<_>>();
     bridges.sort_by_key(|bridge| bridge.id);
     bridges.dedup_by_key(|bridge| bridge.id);
@@ -99,7 +123,8 @@ fn generate_with_detail(
             complete = false;
             continue;
         }
-        let Some(profile) = build_profile(bridge, &projection, &canonical_ground) else {
+        let Some(profile) = build_profile_with_step(bridge, &projection, &canonical_ground, step_m)
+        else {
             complete = false;
             continue;
         };
@@ -141,10 +166,34 @@ fn generate_with_detail(
             }
         }
     }
-    let (fallback, fallback_complete) = super::fallback::patches(frame, pack, elev_en);
+    let has_eligible_fallback = pack.roads.iter().any(|road| {
+        road.is_bridge
+            && road.pts.len() >= 2
+            && super::include_bridge_at_level(
+                level,
+                sample_pitch_m,
+                f64::from(road.width_m()),
+                road.class,
+                false,
+            )
+    });
+    let (fallback, fallback_crossings, fallback_complete) = if has_eligible_fallback {
+        super::fallback::patches_and_crossings(frame, pack, elev_en)
+    } else {
+        (Vec::new(), Vec::new(), true)
+    };
     complete &= fallback_complete;
     let mut edges = std::collections::BTreeMap::new();
     for patch in &fallback {
+        if !super::include_bridge_at_level(
+            level,
+            sample_pitch_m,
+            f64::from(patch.class.width_m()),
+            patch.class,
+            false,
+        ) {
+            continue;
+        }
         let surface = if patch.class == RoadClass::Rail {
             support_appearance(0.5, 1.0)
         } else {
@@ -187,7 +236,7 @@ fn generate_with_detail(
         emitter.failed = false;
     }
     crate::built_surface::compact_mesh(&mut emitter.mesh);
-    let budget = crate::built_surface::BRIDGE_BASE_BUDGET_BYTES;
+    let budget = crate::built_surface::bridge_budget_bytes(level);
     if ornament && crate::built_surface::mesh_bytes(&emitter.mesh) > budget {
         return generate_with_detail(frame, pack, exclusions, elev_en, 128.0, false);
     }
@@ -196,6 +245,9 @@ fn generate_with_detail(
     // thousands of obstacle triangles to the streamed collider.
     let collision = crate::collision::triangles_from_mesh(&emitter.mesh, frame);
     for (bridge, profile) in &models {
+        if !ornament && profile.kind != BridgeKind::Suspension {
+            continue;
+        }
         let model = Model {
             source: bridge,
             profile,
@@ -218,6 +270,30 @@ fn generate_with_detail(
             .mesh
             .indices
             .extend(detail.mesh.indices.into_iter().map(|i| i + offset));
+    }
+    if ornament {
+        for crossing in &fallback_crossings {
+            let mut detail = Emitter::new(frame, &projection, exclusions);
+            if typology::emit_fallback_structure(crossing, &mut detail, elev_en).is_none() {
+                continue;
+            }
+            if detail.mesh.indices.is_empty() {
+                continue;
+            }
+            crate::built_surface::compact_mesh(&mut detail.mesh);
+            if crate::built_surface::mesh_bytes(&emitter.mesh)
+                + crate::built_surface::mesh_bytes(&detail.mesh)
+                > budget
+            {
+                continue;
+            }
+            let offset = emitter.mesh.vertices.len() as u32;
+            emitter.mesh.vertices.extend(detail.mesh.vertices);
+            emitter
+                .mesh
+                .indices
+                .extend(detail.mesh.indices.into_iter().map(|i| i + offset));
+        }
     }
     if emitter.mesh.indices.is_empty() && complete {
         return None;
@@ -592,117 +668,38 @@ fn structure(
     elev_en: &dyn Fn(f64, f64) -> f32,
 ) -> Option<()> {
     let profile = model.profile;
+    // TiedArch retains its overhead arch rib + hangers; all other bridge
+    // families route through the shared 3D typology emitter.
+    if profile.tagged_structure != BridgeStructure::TiedArch {
+        return typology::emit_catalog_structure(model, emitter, elev_en);
+    }
     let span = profile.water_end - profile.water_start;
     let side = (profile.deck_width * 0.5 - 0.25).max(0.25);
-    let concrete = model.structure_appearance(true);
     let steel = model.structure_appearance(false);
-    if profile.kind == BridgeKind::Arch && profile.tagged_structure != BridgeStructure::TiedArch {
-        return lower_arch(model, emitter, elev_en);
-    }
-    if matches!(profile.kind, BridgeKind::Beam | BridgeKind::Truss) {
-        let spans = (span / 42.0).ceil().max(1.0) as usize;
-        for index in 1..spans {
-            let s = profile.water_start + span * index as f64 / spans as f64;
-            let top = model.height(s) - model.thickness();
-            let diameter = (span / spans as f64 / 22.0).clamp(0.85, 2.5);
-            for offset in [-profile.deck_width * 0.18, profile.deck_width * 0.18] {
-                let p = model.point(s, offset, top);
-                let ground = f64::from(elev_en(p.x, p.z)) - 0.5;
-                emitter.beam(
-                    DVec3::new(p.x, ground, p.z),
-                    p,
-                    diameter,
-                    diameter,
-                    concrete,
-                );
-            }
+    let spacing = (span / 14.0).clamp(8.0, 25.0);
+    let stations = model.stations(
+        profile.water_start,
+        profile.water_end,
+        (span / 64.0).clamp(2.0, 8.0),
+    );
+    for pair in stations.windows(2) {
+        let bands =
+            [pair[0], pair[1]].map(|s| super::upper_band(profile, s, model.height(s) as f32));
+        if bands
+            .iter()
+            .any(|(lo, hi)| !lo.is_finite() || !hi.is_finite())
+        {
+            continue;
+        }
+        let radius = f64::from(bands[0].1 - bands[0].0);
+        for lateral in [-side, side] {
             emitter.beam(
-                model.point(s, -side * 0.72, top - 0.35),
-                model.point(s, side * 0.72, top - 0.35),
-                1.4,
-                0.7,
-                concrete,
+                model.point(pair[0], lateral, f64::from(bands[0].0 + bands[0].1) * 0.5),
+                model.point(pair[1], lateral, f64::from(bands[1].0 + bands[1].1) * 0.5),
+                radius,
+                radius,
+                steel,
             );
-        }
-    }
-    if profile.kind == BridgeKind::Beam {
-        return (!emitter.failed).then_some(());
-    }
-    let cable_stayed = profile.tagged_structure == BridgeStructure::CableStayed;
-    let tower_fractions = if cable_stayed {
-        [0.32, 0.68]
-    } else {
-        [0.2, 0.8]
-    };
-    if profile.kind == BridgeKind::Suspension {
-        for fraction in tower_fractions {
-            let s = profile.water_start + span * fraction;
-            let h = model.height(s);
-            let top = f64::from(super::suspension_top(profile, h as f32));
-            let diameter = (span / 250.0).clamp(1.1, 3.5);
-            for offset in [-side, side] {
-                let p = model.point(s, offset, top);
-                let ground = f64::from(elev_en(p.x, p.z)) - 0.5;
-                emitter.beam(
-                    DVec3::new(p.x, ground, p.z),
-                    p,
-                    diameter,
-                    diameter,
-                    concrete,
-                );
-            }
-            for cross_height in [top - 0.5, h + (top - h) * 0.6] {
-                emitter.beam(
-                    model.point(s, -side, cross_height),
-                    model.point(s, side, cross_height),
-                    diameter,
-                    diameter * 0.7,
-                    concrete,
-                );
-            }
-        }
-    }
-    let spacing = match profile.kind {
-        BridgeKind::Beam => unreachable!(),
-        BridgeKind::Arch => (span / 14.0).clamp(8.0, 25.0),
-        BridgeKind::Truss => (span / 16.0).clamp(6.0, 18.0),
-        BridgeKind::Suspension => (span / 24.0).clamp(8.0, 30.0),
-    };
-    if !cable_stayed {
-        let mut stations = model.stations(
-            profile.water_start,
-            profile.water_end,
-            (span / 64.0).clamp(2.0, 8.0),
-        );
-        if profile.kind == BridgeKind::Suspension {
-            stations.extend(tower_fractions.map(|f| profile.water_start + span * f));
-            stations.sort_by(f64::total_cmp);
-            stations.dedup_by(|a, b| (*a - *b).abs() < EPS);
-        }
-        for pair in stations.windows(2) {
-            let bands =
-                [pair[0], pair[1]].map(|s| super::upper_band(profile, s, model.height(s) as f32));
-            if bands
-                .iter()
-                .any(|(lo, hi)| !lo.is_finite() || !hi.is_finite())
-            {
-                continue;
-            }
-            let radius = match profile.kind {
-                BridgeKind::Arch => f64::from(bands[0].1 - bands[0].0),
-                BridgeKind::Truss => 0.4,
-                BridgeKind::Suspension => (span / 2000.0).clamp(0.16, 0.48),
-                BridgeKind::Beam => unreachable!(),
-            };
-            for lateral in [-side, side] {
-                emitter.beam(
-                    model.point(pair[0], lateral, f64::from(bands[0].0 + bands[0].1) * 0.5),
-                    model.point(pair[1], lateral, f64::from(bands[1].0 + bands[1].1) * 0.5),
-                    radius,
-                    radius,
-                    steel,
-                );
-            }
         }
     }
     let count = (span / spacing).ceil() as usize;
@@ -710,96 +707,17 @@ fn structure(
         let s = (profile.water_start + index as f64 * spacing).min(profile.water_end);
         let h = model.height(s);
         let (lo, hi) = super::upper_band(profile, s, h as f32);
-        for lateral in [-side, side] {
-            if cable_stayed {
-                let fraction = if s < profile.water_start + span * 0.5 {
-                    tower_fractions[0]
-                } else {
-                    tower_fractions[1]
-                };
-                let tower = profile.water_start + span * fraction;
-                let top = f64::from(super::suspension_top(profile, model.height(tower) as f32));
-                emitter.beam(
-                    model.point(s, lateral, h + 0.5),
-                    model.point(tower, lateral, top - 0.5),
-                    0.12,
-                    0.12,
-                    steel,
-                );
-            } else if lo.is_finite() && hi.is_finite() {
-                let width = if profile.kind == BridgeKind::Suspension {
-                    0.11
-                } else {
-                    0.28
-                };
+        if lo.is_finite() && hi.is_finite() {
+            for lateral in [-side, side] {
                 emitter.beam(
                     model.point(s, lateral, h + 0.5),
                     model.point(s, lateral, f64::from(lo + hi) * 0.5),
-                    width,
-                    width,
+                    0.28,
+                    0.28,
                     steel,
                 );
-                if profile.kind == BridgeKind::Truss && index < count {
-                    let next = (s + spacing).min(profile.water_end);
-                    let next_h = model.height(next);
-                    let (_, next_top) = super::upper_band(profile, next, next_h as f32);
-                    emitter.beam(
-                        model.point(s, lateral, h + 0.45),
-                        model.point(next, lateral, f64::from(next_top) - 0.6),
-                        0.32,
-                        0.32,
-                        steel,
-                    );
-                }
             }
         }
-    }
-    (!emitter.failed).then_some(())
-}
-
-fn lower_arch(
-    model: &Model<'_>,
-    emitter: &mut Emitter<'_>,
-    elev_en: &dyn Fn(f64, f64) -> f32,
-) -> Option<()> {
-    let profile = model.profile;
-    let count = super::arch_spans(profile);
-    let bay = (profile.water_end - profile.water_start) / count as f64;
-    let voxel = model.structure_appearance(true);
-    for arch in 0..count {
-        let start = profile.water_start + bay * arch as f64;
-        for step in 0..16 {
-            let stations = [
-                start + bay * step as f64 / 16.0,
-                start + bay * (step + 1) as f64 / 16.0,
-            ];
-            let rings = stations.map(|s| {
-                let (low, high) = super::upper_band(profile, s, model.height(s) as f32);
-                let (left, right) = model.deck_edges(s);
-                [
-                    model.point(s, left, f64::from(low)),
-                    model.point(s, right, f64::from(low)),
-                    model.point(s, right, f64::from(high)),
-                    model.point(s, left, f64::from(high)),
-                ]
-            });
-            emitter.prism(rings, voxel);
-        }
-    }
-    for index in 0..=count {
-        let s = profile.water_start + bay * index as f64;
-        let point = model.center(s);
-        let ground = f64::from(elev_en(point.x, point.y)) - 0.5;
-        let top = model.height(s) - model.thickness();
-        let (left, right) = model.deck_edges(s);
-        let width = (bay * 0.075).clamp(1.2, 2.5);
-        emitter.beam(
-            model.point(s, left, (top + ground) * 0.5),
-            model.point(s, right, (top + ground) * 0.5),
-            width,
-            (top - ground).max(0.5),
-            voxel,
-        );
     }
     (!emitter.failed).then_some(())
 }
@@ -1235,5 +1153,95 @@ mod tests {
                     .complete
             );
         }
+    }
+
+    #[test]
+    fn uncatalogued_european_bridge_emits_3d_masonry_structure_after_deck_collision() {
+        use vearth_data::vectors::Road;
+        let frame = frame(16, 48.8578, 2.3419); // Paris Seine
+        let mut pack = FeaturePack::empty();
+        pack.roads.push(Road {
+            profile: Default::default(),
+            pts: vec![[-26.0, 0.0], [26.0, 0.0]],
+            class: RoadClass::Medium,
+            is_bridge: true,
+        });
+        pack.roads.push(Road {
+            profile: Default::default(),
+            pts: vec![[-60.0, 0.0], [-26.0, 0.0]],
+            class: RoadClass::Medium,
+            is_bridge: false,
+        });
+        pack.roads.push(Road {
+            profile: Default::default(),
+            pts: vec![[26.0, 0.0], [60.0, 0.0]],
+            class: RoadClass::Medium,
+            is_bridge: false,
+        });
+        let surface = generate(&frame, &pack, &[], &|_, _| 25.0).unwrap();
+        assert!(surface.complete);
+        let total_tris = surface.mesh.indices.len() / 3;
+        assert!(
+            total_tris > surface.collision.len(),
+            "uncatalogued bridge must append 3D visual structure after deck-only collision ({total_tris} vs {})",
+            surface.collision.len()
+        );
+        assert!(
+            surface.mesh.vertices.iter().any(|v| {
+                let m = ((v.face_ao >> 5) & 255) as u8;
+                m == material::WEATHERED_LIMESTONE || m == material::STONE_SLAB
+            }),
+            "Paris Seine bridge should emit historic masonry arch stone/voussoir materials"
+        );
+    }
+
+    #[test]
+    fn coarse_bridge_lod_disables_ornament_below_l15_and_skips_narrow_viaducts_below_l14() {
+        use vearth_data::vectors::Road;
+
+        assert_eq!(super::super::bridge_step_m(11), 64.0);
+        assert_eq!(super::super::bridge_step_m(12), 32.0);
+        assert_eq!(super::super::bridge_step_m(13), 16.0);
+        assert_eq!(super::super::bridge_step_m(14), 12.0);
+        assert_eq!(super::super::bridge_step_m(15), 8.0);
+
+        // At L14, an uncatalogued bridge emits its deck without 3D fallback ornament.
+        let frame14 = frame(14, 48.8578, 2.3419);
+        let mut pack = FeaturePack::empty();
+        pack.roads.push(Road {
+            profile: Default::default(),
+            pts: vec![[-80.0, 0.0], [80.0, 0.0]],
+            class: RoadClass::Major,
+            is_bridge: true,
+        });
+        let surface14 = generate(&frame14, &pack, &[], &|_, _| 25.0).unwrap();
+        assert!(surface14.complete);
+        assert!(
+            !surface14.mesh.indices.is_empty(),
+            "L14 major bridge should retain its deck"
+        );
+        assert_eq!(
+            surface14.mesh.indices.len() / 3,
+            surface14.collision.len(),
+            "L14 fallback bridge must skip sub-pixel 3D ornament"
+        );
+
+        // At L12, a narrow footbridge is skipped while a major highway bridge is kept.
+        let frame12 = frame(12, 48.8578, 2.3419);
+        let mut narrow_pack = FeaturePack::empty();
+        narrow_pack.roads.push(Road {
+            profile: Default::default(),
+            pts: vec![[-80.0, 0.0], [80.0, 0.0]],
+            class: RoadClass::Path,
+            is_bridge: true,
+        });
+        assert!(
+            generate(&frame12, &narrow_pack, &[], &|_, _| 25.0).is_none(),
+            "L12 narrow footbridge should be skipped"
+        );
+        assert!(
+            generate(&frame12, &pack, &[], &|_, _| 25.0).is_some(),
+            "L12 major bridge should be kept"
+        );
     }
 }

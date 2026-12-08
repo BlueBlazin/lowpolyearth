@@ -175,6 +175,13 @@ impl Gpu {
             wgpu::TextureUsages::TEXTURE_BINDING,
         );
         let atlas_view = atlas.create_view(&Default::default());
+        let tex_2d = texture(
+            &device,
+            wgpu::TextureFormat::Rgba8Unorm,
+            1,
+            wgpu::TextureUsages::TEXTURE_BINDING,
+        );
+        let tex_2d_view = tex_2d.create_view(&Default::default());
         let sampler = device.create_sampler(&Default::default());
         let materials = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
@@ -183,6 +190,10 @@ impl Gpu {
                 entry(0, wgpu::BindingResource::TextureView(&atlas_view)),
                 entry(1, wgpu::BindingResource::Sampler(&sampler)),
                 entry(2, wgpu::BindingResource::TextureView(&atlas_view)),
+                entry(3, wgpu::BindingResource::TextureView(&tex_2d_view)),
+                entry(4, wgpu::BindingResource::TextureView(&tex_2d_view)),
+                entry(6, wgpu::BindingResource::TextureView(&tex_2d_view)),
+                entry(7, wgpu::BindingResource::Sampler(&sampler)),
             ],
         });
         let shadow = texture(
@@ -203,6 +214,7 @@ impl Gpu {
                 light_view_proj_1: Mat4::IDENTITY.to_cols_array(),
                 splits: [1000.0, 2000.0, 840.0, 1800.0],
                 tuning: [0.25, 0.0, 0.0, 0.0],
+                normal_bias: [0.0; 4],
             }),
             wgpu::BufferUsages::UNIFORM,
         );
@@ -245,6 +257,22 @@ impl Gpu {
             bytemuck::bytes_of(&crate::cloud_shadows::Frame::default()),
             wgpu::BufferUsages::UNIFORM,
         );
+        let solar_elev_deg = globals.sun_dir[1].clamp(-1.0, 1.0).asin().to_degrees();
+        let lookdev_buffer = buffer(
+            device,
+            bytemuck::bytes_of(&evaluate_lookdev(
+                solar_elev_deg,
+                0.0,
+                globals.weather0[1],
+                0.0,
+                globals.weather1[1],
+                globals.weather0[2],
+                0.5,
+            )),
+            wgpu::BufferUsages::UNIFORM,
+        );
+        let (_aerial_t, _aerial_i, aerial_trans_view, aerial_inscatter_view, aerial_samp) =
+            crate::aerial_lut::create_dummy_aerial_lut(device, &self.queue);
         let global_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &self.pipeline.get_bind_group_layout(0),
@@ -255,6 +283,13 @@ impl Gpu {
                 entry(4, wgpu::BindingResource::TextureView(&self.environment)),
                 entry(5, wgpu::BindingResource::Sampler(&self.sampler)),
                 entry(6, cloud_buffer.as_entire_binding()),
+                entry(7, lookdev_buffer.as_entire_binding()),
+                entry(8, wgpu::BindingResource::TextureView(&aerial_trans_view)),
+                entry(
+                    9,
+                    wgpu::BindingResource::TextureView(&aerial_inscatter_view),
+                ),
+                entry(10, wgpu::BindingResource::Sampler(&aerial_samp)),
             ],
         });
         let panel_groups: Vec<_> = panels
@@ -531,4 +566,114 @@ fn city_light_emission_shares_atmospheric_extinction_and_opaque_depth() {
     assert_eq!(gpu.render(g(), &[far, near]), only_near);
     assert_eq!(only_near.1, 0.6);
     assert_eq!(only_wall.1, 0.8);
+}
+
+#[test]
+fn city_light_variants_and_pulsing_beacons_emit_and_respect_daylight_rules() {
+    let Some(gpu) = Gpu::new() else {
+        return;
+    };
+    let variant_panel = |mat_id: u8, variant: u32, rgb_bytes: [u8; 3]| Panel {
+        color: [
+            f32::from(rgb_bytes[0]),
+            f32::from(rgb_bytes[1]),
+            f32::from(rgb_bytes[2]),
+            f32::from(mat_id),
+        ],
+        geometry: [20.0, 0.6, (variant << 13) as f32, 0.0],
+    };
+
+    // Variant 1: Giant LED Media Billboard emits in daylight AND much brighter at night.
+    let billboard = variant_panel(94, 1, [255, 48, 120]);
+    let mut g_day_on = globals(true, true, 12.0, 50_000.0);
+    g_day_on.material_origin = [2.4, 2.0, 0.0, 1.0];
+    let mut g_day_off = globals(true, false, 12.0, 50_000.0);
+    g_day_off.material_origin = g_day_on.material_origin;
+    let mut g_night_on = globals(false, true, 12.0, 50_000.0);
+    g_night_on.material_origin = g_day_on.material_origin;
+    let mut g_night_off = globals(false, false, 12.0, 50_000.0);
+    g_night_off.material_origin = g_day_on.material_origin;
+    let bb_day_emit =
+        rgb(gpu.render(g_day_on, &[billboard]).0) - rgb(gpu.render(g_day_off, &[billboard]).0);
+    let bb_night_emit =
+        rgb(gpu.render(g_night_on, &[billboard]).0) - rgb(gpu.render(g_night_off, &[billboard]).0);
+    assert!(
+        bb_day_emit.max_element() > 0.25,
+        "LED billboard should shine even in daylight: {bb_day_emit:?}"
+    );
+    assert!(
+        bb_night_emit.max_element() > bb_day_emit.max_element() * 2.0,
+        "LED billboard should ramp to higher HDR at night: day={bb_day_emit:?}, night={bb_night_emit:?}"
+    );
+
+    // Variant 2: East-Asian Neon Blade Sign blazes at night (> 1.0 HDR) with subtle day glow.
+    let neon = variant_panel(94, 2, [255, 36, 92]);
+    let mut neon_g_night = globals(false, true, 5.0, 50_000.0);
+    // Sample directly on the vertical outer neon tube border (wall_u / 1.6 fract ~= 0.075).
+    neon_g_night.material_origin = [0.12, 1.2, 0.0, 1.0];
+    let mut neon_g_night_off = neon_g_night;
+    neon_g_night_off.viewport[3] = 0.0;
+    let neon_night_emit =
+        rgb(gpu.render(neon_g_night, &[neon]).0) - rgb(gpu.render(neon_g_night_off, &[neon]).0);
+    assert!(
+        neon_night_emit.max_element() > 1.5,
+        "neon blade sign tube should emit high HDR at night: {neon_night_emit:?}"
+    );
+
+    // Variant 3: Architectural Crown LED Light Show has zero glare by day and strong HDR at night.
+    let crown = variant_panel(94, 3, [40, 210, 255]);
+    let mut crown_g_day_on = globals(true, true, 10.0, 50_000.0);
+    crown_g_day_on.material_origin = [0.05, 0.05, 0.0, 1.0];
+    let mut crown_g_day_off = crown_g_day_on;
+    crown_g_day_off.viewport[3] = 0.0;
+    assert_eq!(
+        gpu.render(crown_g_day_on, &[crown]),
+        gpu.render(crown_g_day_off, &[crown]),
+        "crown LED light show must have zero glare in full daylight"
+    );
+    let mut crown_g_night = globals(false, true, 10.0, 50_000.0);
+    crown_g_night.material_origin = crown_g_day_on.material_origin;
+    let mut crown_g_night_off = crown_g_night;
+    crown_g_night_off.viewport[3] = 0.0;
+    let crown_night_emit =
+        rgb(gpu.render(crown_g_night, &[crown]).0) - rgb(gpu.render(crown_g_night_off, &[crown]).0);
+    assert!(
+        crown_night_emit.max_element() > 1.5,
+        "crown LED light show should emit bright HDR at night: {crown_night_emit:?}"
+    );
+
+    // AVIATION_BEACON (71): zero daytime emission and time-pulsing red HDR at night.
+    let beacon = variant_panel(71, 0, [210, 24, 18]);
+    assert_eq!(
+        gpu.render(globals(true, true, 0.0, 50_000.0), &[beacon]),
+        gpu.render(globals(true, false, 0.0, 50_000.0), &[beacon]),
+        "aviation beacon must not emit in daylight"
+    );
+    let mut min_r = f32::MAX;
+    let mut max_r = 0.0_f32;
+    for step in 0..8 {
+        let t = step as f32 * 0.35;
+        let on = rgb(gpu.render(globals(false, true, t, 50_000.0), &[beacon]).0);
+        let off = rgb(gpu.render(globals(false, false, t, 50_000.0), &[beacon]).0);
+        let emit_r = (on - off).x;
+        min_r = min_r.min(emit_r);
+        max_r = max_r.max(emit_r);
+    }
+    assert!(
+        max_r > 2.5 && max_r > min_r * 2.0,
+        "aviation beacon should pulse over time into crisp crimson HDR: min={min_r}, max={max_r}"
+    );
+
+    // LIT_WINDOW (18) variant 1 = illuminated retail storefront glows vibrantly (> 1.0 HDR) at night.
+    let storefront = variant_panel(18, 1, [160, 150, 130]);
+    let mut sf_night_on = globals(false, true, 0.0, 50_000.0);
+    sf_night_on.material_origin = [0.9, 1.5, 0.0, 1.0];
+    let mut sf_night_off = sf_night_on;
+    sf_night_off.viewport[3] = 0.0;
+    let sf_emit = rgb(gpu.render(sf_night_on, &[storefront]).0)
+        - rgb(gpu.render(sf_night_off, &[storefront]).0);
+    assert!(
+        sf_emit.max_element() > 1.0,
+        "retail storefront should glow > 1.0 HDR at night: {sf_emit:?}"
+    );
 }

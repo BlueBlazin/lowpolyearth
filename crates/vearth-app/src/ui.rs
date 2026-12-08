@@ -1188,14 +1188,12 @@ fn show_settings_contents(
         );
         changed |= settings_toggle(ui, &mut next.color_grading, "Color grading").changed();
         changed |= settings_toggle(ui, &mut next.filmic_saturation, "Filmic saturation").changed();
-        changed |= settings_combo(
-            ui,
-            "render resolution setting",
-            "Render resolution",
-            &mut next.render_resolution,
-            crate::settings::RenderResolutionPreference::ALL,
-            crate::settings::RenderResolutionPreference::label,
-        );
+        ui.horizontal(|ui| {
+            ui.label("Render resolution");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(egui::RichText::new(next.render_resolution.label()).weak());
+            });
+        });
         changed |= settings_combo(
             ui,
             "weather quality setting",
@@ -1267,7 +1265,7 @@ fn show_settings_contents(
     }
 
     if selected_tab == 4 {
-        ui.label("Save a 4K image and scene recipe to Pictures/Low Poly Earth.");
+        ui.label("Save a 1080p image and scene recipe to Pictures/Low Poly Earth.");
         ui.label("The recipe includes the scene's geographic position.");
         if ui
             .add_enabled(!photo.busy(), egui::Button::new("Save photo"))

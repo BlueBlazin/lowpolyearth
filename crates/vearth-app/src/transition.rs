@@ -105,12 +105,21 @@ impl CoverageIndex {
     }
 }
 
+fn env_crossfade_enabled() -> bool {
+    std::env::var("VEARTH_LOD_CROSSFADE")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
 /// Stateful, coverage-safe conversion from successive drawable cuts to
 /// signed renderer fades.
 pub struct LodTransitions {
     duration_s: f32,
+    atomic_covered_swaps: bool,
     entries: HashMap<CellKey, Entry>,
     remove_scratch: Vec<CellKey>,
+    prev_coverage_scratch: CoverageIndex,
+    next_coverage_scratch: CoverageIndex,
     target_epoch: u64,
     // Stable obsolete cells still need an advance to begin outgoing. This
     // flag therefore includes target membership, not just active phases.
@@ -123,12 +132,25 @@ pub struct LodTransitions {
 }
 
 impl LodTransitions {
+    /// Construct a transition tracker. Defaults to atomic covered swaps
+    /// (`fade = 1.0`, zero screen-door discard) unless `VEARTH_LOD_CROSSFADE=1`
+    /// is set in the environment.
     pub fn new(duration_s: f32) -> Self {
+        Self::with_crossfade(duration_s, env_crossfade_enabled())
+    }
+
+    /// Construct a transition tracker with explicit crossfade mode (`true` for
+    /// legacy complementary dither crossfade, `false` for zero-discard atomic
+    /// covered swaps).
+    pub fn with_crossfade(duration_s: f32, enabled: bool) -> Self {
         assert!(duration_s.is_finite() && duration_s > 0.0);
         LodTransitions {
             duration_s,
+            atomic_covered_swaps: !enabled,
             entries: HashMap::new(),
             remove_scratch: Vec::new(),
+            prev_coverage_scratch: CoverageIndex::default(),
+            next_coverage_scratch: CoverageIndex::default(),
             target_epoch: 1,
             settled: true,
             #[cfg(test)]
@@ -139,12 +161,26 @@ impl LodTransitions {
         }
     }
 
-    /// Construct an already-covered initial cut. Useful for app startup and
-    /// tests; later retargets use normal dither transitions.
+    /// Construct an already-covered initial cut using the default swap mode.
     pub fn with_opaque(duration_s: f32, cells: &[CellId]) -> Self {
         let mut transitions = Self::new(duration_s);
         transitions.reset_opaque(cells);
         transitions
+    }
+
+    /// Construct an already-covered initial cut with explicit crossfade mode.
+    pub fn with_opaque_crossfade(duration_s: f32, cells: &[CellId], enabled: bool) -> Self {
+        let mut transitions = Self::with_crossfade(duration_s, enabled);
+        transitions.reset_opaque(cells);
+        transitions
+    }
+
+    pub fn atomic_covered_swaps(&self) -> bool {
+        self.atomic_covered_swaps
+    }
+
+    pub fn set_atomic_covered_swaps(&mut self, enabled: bool) {
+        self.atomic_covered_swaps = enabled;
     }
 
     pub fn reset_opaque(&mut self, cells: &[CellId]) {
@@ -192,6 +228,76 @@ impl LodTransitions {
         }
         let previous_epoch = self.target_epoch;
         let next_epoch = previous_epoch + 1;
+
+        if self.atomic_covered_swaps {
+            self.prev_coverage_scratch.rebuild(
+                self.entries
+                    .iter()
+                    .filter(|(_, entry)| entry.alpha > 0.0)
+                    .map(|(&key, _)| key.cell()),
+            );
+
+            for &cell in cells {
+                let key = CellKey::from(cell);
+                if let Some(entry) = self.entries.get_mut(&key) {
+                    if entry.target_epoch == next_epoch {
+                        continue;
+                    }
+                    entry.alpha = 1.0;
+                    entry.phase = TransitionPhase::Stable;
+                    entry.target_epoch = next_epoch;
+                    continue;
+                }
+
+                let (alpha, phase) = if self.prev_coverage_scratch.fully_covers(cell) {
+                    (1.0, TransitionPhase::Stable)
+                } else {
+                    let raw_alpha = initial_alpha(cell);
+                    let alpha = if raw_alpha.is_finite() {
+                        raw_alpha.clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    let phase = if alpha >= 1.0 {
+                        TransitionPhase::Stable
+                    } else {
+                        self.started += 1;
+                        TransitionPhase::Incoming
+                    };
+                    (alpha, phase)
+                };
+                self.entries.insert(
+                    key,
+                    Entry {
+                        alpha,
+                        phase,
+                        target_epoch: next_epoch,
+                    },
+                );
+            }
+
+            // Drop superseded obsolete cells only when their entire footprint is
+            // covered by opaque Stable cells in the new cut, guaranteeing zero
+            // holes while eliminating parent+child overlap and screen-door discard.
+            self.next_coverage_scratch.rebuild(
+                self.entries
+                    .iter()
+                    .filter(|(_, entry)| {
+                        entry.target_epoch == next_epoch && entry.phase == TransitionPhase::Stable
+                    })
+                    .map(|(&key, _)| key.cell()),
+            );
+            self.entries.retain(|key, entry| {
+                entry.target_epoch == next_epoch
+                    || !self.next_coverage_scratch.fully_covers(key.cell())
+            });
+
+            self.settled = self.entries.values().all(|entry| {
+                entry.phase == TransitionPhase::Stable && entry.target_epoch == next_epoch
+            });
+            self.target_epoch = next_epoch;
+            return;
+        }
 
         for &cell in cells {
             let key = CellKey::from(cell);
@@ -791,7 +897,7 @@ mod tests {
         let mut nested = children[0].children().to_vec();
         nested.extend_from_slice(&children[1..]);
         let cuts = [vec![parent], children.to_vec(), nested, Vec::new()];
-        let mut actual = LodTransitions::new(0.3);
+        let mut actual = LodTransitions::with_crossfade(0.3, true);
         let mut reference = ReferenceTransitions::new(0.3);
         let mut previous = None;
         let mut state = 0x9b05_688c_2b3e_6c1fu64;
@@ -845,7 +951,7 @@ mod tests {
     #[test]
     fn settled_fast_path_preserves_obsolete_opaque_endpoint_and_resets() {
         let target = cell(1, 9, 100, 200);
-        let mut transitions = LodTransitions::new(1.0);
+        let mut transitions = LodTransitions::with_crossfade(1.0, true);
         transitions.retarget(&[target], |_| 0.0);
         transitions.advance(0.5);
         transitions.retarget(&[], |_| unreachable!());
@@ -903,7 +1009,7 @@ mod tests {
             }
         };
 
-        let mut actual = LodTransitions::new(0.75);
+        let mut actual = LodTransitions::with_crossfade(0.75, true);
         let mut reference = ReferenceTransitions::new(0.75);
         let mut state = 0xa54f_f53a_5f1d_36f1u64;
         for _ in 0..10_000 {
@@ -931,7 +1037,7 @@ mod tests {
         let parent = cell(0, 8, 10, 20);
         let child = parent.children()[0];
         let stale = parent.children()[1];
-        let mut transitions = LodTransitions::with_opaque(1.0, &[parent, child]);
+        let mut transitions = LodTransitions::with_opaque_crossfade(1.0, &[parent, child], true);
         transitions.entries.insert(
             CellKey::from(stale),
             Entry {
@@ -1098,7 +1204,7 @@ mod tests {
             }
             hash_set_samples.push(started.elapsed());
 
-            let mut actual = LodTransitions::with_opaque(0.3, &cuts[0]);
+            let mut actual = LodTransitions::with_opaque_crossfade(0.3, &cuts[0], true);
             let started = Instant::now();
             for step in 0..64 {
                 actual.retarget(black_box(&cuts[step % cuts.len()]), |_| 0.0);
@@ -1129,7 +1235,7 @@ mod tests {
         };
         let children = parent.children();
         let samples = samples(parent);
-        let mut transitions = LodTransitions::with_opaque(1.0, &[parent]);
+        let mut transitions = LodTransitions::with_opaque_crossfade(1.0, &[parent], true);
 
         transitions.retarget(&children, |_| 0.0);
         transitions.advance(0.25);
@@ -1154,7 +1260,7 @@ mod tests {
         let children = parent.children();
         let grandchildren = children[0].children();
         let samples = samples(parent);
-        let mut transitions = LodTransitions::with_opaque(1.0, &[parent]);
+        let mut transitions = LodTransitions::with_opaque_crossfade(1.0, &[parent], true);
 
         transitions.retarget(&children, |_| 0.0);
         transitions.advance(0.25);
@@ -1241,5 +1347,78 @@ mod tests {
             transitions.draws(),
             vec![TransitionDraw { cell, fade: 1.0 }]
         );
+    }
+
+    #[test]
+    fn atomic_covered_swaps_refine_and_coarsen_without_discard_overlap_or_holes() {
+        let parent = cell(0, 10, 100, 200);
+        let children = parent.children();
+        let grandchildren = children[0].children();
+        let samples = samples(parent);
+        let mut transitions = LodTransitions::with_opaque_crossfade(0.3, &[parent], false);
+        assert!(transitions.atomic_covered_swaps());
+
+        // Refine: parent -> 4 children swaps atomically at fade = 1.0.
+        transitions.retarget(&children, |_| 0.0);
+        assert_eq!(transitions.phase(parent), None);
+        assert_eq!(transitions.stats().active, 0);
+        assert!(transitions.settled);
+        let draws = transitions.draws();
+        assert_eq!(draws.len(), 4);
+        for d in &draws {
+            assert_eq!(d.fade, 1.0);
+        }
+        assert_full_coverage(&transitions, &samples);
+
+        // Multi-level refinement: c0 -> 4 grandchildren, keeping c1..c3.
+        let mut nested = grandchildren.to_vec();
+        nested.extend_from_slice(&children[1..]);
+        transitions.retarget(&nested, |_| 0.0);
+        assert_eq!(transitions.phase(children[0]), None);
+        assert_eq!(transitions.stats().active, 0);
+        assert!(transitions.settled);
+        let draws = transitions.draws();
+        assert_eq!(draws.len(), 7);
+        assert!(draws.iter().all(|d| d.fade == 1.0));
+        assert_full_coverage(&transitions, &samples);
+
+        // Coarsen: mixed descendants -> single parent drops all 7 descendants immediately.
+        transitions.retarget(&[parent], |_| 0.0);
+        assert_eq!(
+            transitions.draws(),
+            vec![TransitionDraw {
+                cell: parent,
+                fade: 1.0
+            }]
+        );
+        assert_eq!(transitions.stats().active, 0);
+        assert!(transitions.settled);
+        assert_full_coverage(&transitions, &samples);
+    }
+
+    #[test]
+    fn atomic_covered_swaps_preserve_backdrop_on_partial_cover_and_drop_once_complete() {
+        let parent = cell(0, 10, 100, 200);
+        let children = parent.children();
+        let samples = samples(parent);
+        let mut transitions = LodTransitions::with_opaque_crossfade(1.0, &[parent], false);
+
+        // Partial cut (3 of 4 children): must NOT drop parent yet so quadrant 3 has no hole.
+        transitions.retarget(&children[..3], |_| 0.0);
+        assert_eq!(transitions.phase(parent), Some(TransitionPhase::Stable));
+        for &c in &children[..3] {
+            assert_eq!(transitions.phase(c), Some(TransitionPhase::Stable));
+            assert_eq!(transitions.alpha(c), Some(1.0));
+        }
+        transitions.advance(0.25);
+        assert_eq!(transitions.phase(parent), Some(TransitionPhase::Outgoing));
+
+        // Once the 4th child arrives, it enters opaque Stable and parent drops immediately.
+        transitions.retarget(&children, |_| 0.0);
+        assert_eq!(transitions.phase(parent), None);
+        assert_eq!(transitions.stats().active, 0);
+        assert!(transitions.settled);
+        assert!(transitions.draws().iter().all(|d| d.fade == 1.0));
+        assert_full_coverage(&transitions, &samples);
     }
 }

@@ -49,7 +49,7 @@ profiles! {
     Steppe: Temperate, [96,118,85], [147,156,106], [140,147,109], [173,151,111], [3,2,-1], 0.53;
     EastAsian: Temperate, [68,104,78], [116,146,86], [108,132,90], [150,132,99], [1,1,0], 0.51;
     Eucalypt: Evergreen, [81,111,96], [141,150,106], [127,142,118], [170,151,116], [3,1,0], 0.55;
-    Mallee: WinterRain, [103,120,94], [152,153,110], [141,147,117], [176,153,117], [5,2,-2], 0.55;
+    Mallee: WinterRain, [103,120,94], [152,153,110], [141,147,117], [176,153,117], [2,1,-1], 0.55;
     Spinifex: Dry, [115,125,88], [163,154,99], [155,147,102], [184,156,110], [8,0,-3], 0.57;
     Tussock: Cool, [78,109,88], [151,155,108], [135,141,108], [172,148,111], [1,1,2], 0.57;
 }
@@ -155,7 +155,7 @@ rules! {
     "Queensland wet tropics": HumidTropical, -17.0,146.0,4.0,3.0, TropicalMoist;
     "Eastern eucalypt woodland": Eucalypt, -30.0,151.0,9.0,6.0, Mild;
     "Southeastern eucalypt woodland": Eucalypt, -36.0,145.0,5.0,8.0, Mild;
-    "Southwestern scrub": Mallee, -32.0,118.0,5.0,6.0, Mild;
+    "Southwestern scrub": Mallee, -31.5,117.5,5.5,6.0, Mild;
     "Australian red interior": Spinifex, -24.0,130.0,9.0,14.0, Dry;
     "Tasmanian cool forest": Atlantic, -42.0,146.0,3.0,4.0, Moist;
     "New Zealand eastern tussock": Tussock, -44.0,170.5,4.0,3.5, Mild;

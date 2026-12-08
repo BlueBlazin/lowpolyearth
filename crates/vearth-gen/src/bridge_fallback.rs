@@ -19,6 +19,121 @@ pub(super) struct Patch {
     pub appearance: crate::SurfaceAppearance,
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct FallbackStation {
+    pub s: f64,
+    pub deck_y: f64,
+    pub ground_y: f64,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct FallbackCrossing {
+    pub points: Vec<DVec2>,
+    pub cumulative: Vec<f64>,
+    pub stations: Vec<FallbackStation>,
+    pub class: RoadClass,
+    pub width_m: f64,
+    pub seed: u64,
+    pub span_start: f64,
+    pub span_end: f64,
+    /// Longest contiguous arclength along the crossing that lies inside `pack.water`.
+    /// Zero for dry-land rail viaducts and urban overpasses.
+    pub water_span_m: f64,
+    pub water_start: Option<f64>,
+    pub water_end: Option<f64>,
+    pub water_banks_bounded: bool,
+    pub has_start_ramp: bool,
+    pub has_end_ramp: bool,
+    pub mercator_phase_m: f64,
+}
+
+fn point_in_rings(p: DVec2, rings: &vearth_data::vectors::Rings) -> bool {
+    let mut inside = false;
+    for ring in rings {
+        if ring.len() < 3 {
+            continue;
+        }
+        let mut prev = *ring.last().unwrap();
+        for &cur in ring {
+            let ay = f64::from(prev[1]);
+            let by = f64::from(cur[1]);
+            if (ay > p.y) != (by > p.y) {
+                let ax = f64::from(prev[0]);
+                let bx = f64::from(cur[0]);
+                let x_hit = ax + (p.y - ay) * (bx - ax) / (by - ay);
+                if p.x < x_hit {
+                    inside = !inside;
+                }
+            }
+            prev = cur;
+        }
+    }
+    inside
+}
+
+fn water_run_along_crossing(
+    center_pts: &[DVec2],
+    cumulative: &[f64],
+    stations: &[FallbackStation],
+    water_polys: &[(DVec2, DVec2, &vearth_data::vectors::Rings)],
+) -> (f64, Option<f64>, Option<f64>, bool) {
+    if water_polys.is_empty() || stations.len() < 2 {
+        return (0.0, None, None, false);
+    }
+    let total_len = *cumulative.last().unwrap_or(&0.0);
+    let mut best_len = 0.0f64;
+    let mut best_range: Option<(f64, f64)> = None;
+    let mut run_start: Option<f64> = None;
+    let mut prev_s = 0.0f64;
+
+    for st in stations {
+        let idx = cumulative
+            .partition_point(|&v| v <= st.s)
+            .saturating_sub(1)
+            .min(center_pts.len() - 2);
+        let lo_s = cumulative[idx];
+        let hi_s = cumulative[idx + 1];
+        let t = if hi_s > lo_s + EPS {
+            ((st.s - lo_s) / (hi_s - lo_s)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let en = center_pts[idx].lerp(center_pts[idx + 1], t);
+        let in_water = water_polys.iter().any(|&(min_b, max_b, rings)| {
+            en.x >= min_b.x
+                && en.x <= max_b.x
+                && en.y >= min_b.y
+                && en.y <= max_b.y
+                && point_in_rings(en, rings)
+        });
+        if in_water {
+            if run_start.is_none() {
+                run_start = Some(st.s);
+            }
+        } else if let Some(rs) = run_start.take() {
+            let run_len = prev_s - rs;
+            if run_len > best_len {
+                best_len = run_len;
+                best_range = Some((rs, prev_s));
+            }
+        }
+        prev_s = st.s;
+    }
+    if let Some(rs) = run_start {
+        let run_len = prev_s - rs;
+        if run_len > best_len {
+            best_len = run_len;
+            best_range = Some((rs, prev_s));
+        }
+    }
+    if let Some((ws, we)) = best_range {
+        let bounded = ws > 1.0 && we < total_len - 1.0;
+        (best_len, Some(ws), Some(we), bounded)
+    } else {
+        (0.0, None, None, false)
+    }
+}
+
 pub(super) fn has_source(pack: &FeaturePack) -> bool {
     pack.roads
         .iter()
@@ -49,11 +164,21 @@ fn clip(poly: &[DVec2], a: DVec2, b: DVec2) -> Vec<DVec2> {
     out
 }
 
+#[cfg(test)]
 pub(super) fn patches(
     frame: &ChunkFrame,
     pack: &FeaturePack,
     elev: &dyn Fn(f64, f64) -> f32,
 ) -> (Vec<Patch>, bool) {
+    let (patches, _, complete) = patches_with_cliff_cap::<true>(frame, pack, elev);
+    (patches, complete)
+}
+
+pub(super) fn patches_and_crossings(
+    frame: &ChunkFrame,
+    pack: &FeaturePack,
+    elev: &dyn Fn(f64, f64) -> f32,
+) -> (Vec<Patch>, Vec<FallbackCrossing>, bool) {
     patches_with_cliff_cap::<true>(frame, pack, elev)
 }
 
@@ -61,10 +186,28 @@ fn patches_with_cliff_cap<const CLIFF_CAP: bool>(
     frame: &ChunkFrame,
     pack: &FeaturePack,
     elev: &dyn Fn(f64, f64) -> f32,
-) -> (Vec<Patch>, bool) {
+) -> (Vec<Patch>, Vec<FallbackCrossing>, bool) {
     if !pack.roads.iter().any(|road| road.is_bridge) {
-        return (Vec::new(), true);
+        return (Vec::new(), Vec::new(), true);
     }
+    let water_polys: Vec<(DVec2, DVec2, &vearth_data::vectors::Rings)> = pack
+        .water
+        .iter()
+        .filter_map(|w| {
+            let mut min_b = DVec2::splat(f64::INFINITY);
+            let mut max_b = DVec2::splat(f64::NEG_INFINITY);
+            let mut any = false;
+            for ring in &w.rings {
+                for &pt in ring {
+                    let p = point(pt);
+                    min_b = min_b.min(p);
+                    max_b = max_b.max(p);
+                    any = true;
+                }
+            }
+            any.then_some((min_b, max_b, &w.rings))
+        })
+        .collect();
     let projection = GridProj::of(
         frame,
         frame.column_latlon(0.5, 0.5).0,
@@ -128,6 +271,7 @@ fn patches_with_cliff_cap<const CLIFF_CAP: bool>(
     let mut ground = BTreeMap::<(i64, i64), f64>::new();
     let mut owned = BTreeMap::<(i64, i64, usize), Vec<Vec<DVec2>>>::new();
     let mut output = Vec::new();
+    let mut crossings = Vec::new();
     let mut complete = true;
     let mut seen = HashSet::new();
     let mut bridges: Vec<_> = source
@@ -217,6 +361,170 @@ fn patches_with_cliff_cap<const CLIFF_CAP: bool>(
         }
         if lo.x > hi.x || lo.y > hi.y {
             continue;
+        }
+        // Build canonical centerline + station profile for 3D structural emission.
+        let mut center_pts = points.clone();
+        if let (Some(&first), Some(&last)) = (center_pts.first(), center_pts.last()) {
+            let q0 = to_grid(first);
+            let q1 = to_grid(last);
+            if (q1.x, q1.y) < (q0.x, q0.y) {
+                center_pts.reverse();
+            }
+        }
+        let mut cumulative = Vec::with_capacity(center_pts.len());
+        cumulative.push(0.0);
+        for seg in center_pts.windows(2) {
+            cumulative.push(cumulative.last().copied().unwrap() + seg[0].distance(seg[1]));
+        }
+        let total_len = *cumulative.last().unwrap_or(&0.0);
+        let mut sample_ground = |en: DVec2| -> f64 {
+            let q = to_grid(en);
+            let gx = q.x.floor() as i64;
+            let gy = q.y.floor() as i64;
+            let fx = (q.x - gx as f64).clamp(0.0, 1.0);
+            let fy = (q.y - gy as f64).clamp(0.0, 1.0);
+            let mut corner = |dx: i64, dy: i64| {
+                let p = DVec2::new((gx + dx) as f64, (gy + dy) as f64);
+                *ground
+                    .entry(((p.x as i64).rem_euclid(count as i64), p.y as i64))
+                    .or_insert_with(|| {
+                        let e = from_grid(p);
+                        f64::from(elev(e.x, e.y))
+                    })
+            };
+            let h00 = corner(0, 0);
+            let h10 = corner(1, 0);
+            let h11 = corner(1, 1);
+            let h01 = corner(0, 1);
+            let raw = if fy <= fx {
+                h00 + (h10 - h00) * fx + (h11 - h10) * fy
+            } else {
+                h00 + (h11 - h01) * fx + (h01 - h00) * fy
+            };
+            if CLIFF_CAP {
+                let corrected =
+                    crate::landmarks::corrected_bridge_ground(q.y * angle, q.x * angle, raw as f32);
+                if corrected == raw as f32 {
+                    raw
+                } else {
+                    f64::from(corrected)
+                }
+            } else {
+                raw
+            }
+        };
+        if total_len >= 4.0 {
+            let mut station_s = Vec::new();
+            for seg_idx in 0..center_pts.len() - 1 {
+                let s0 = cumulative[seg_idx];
+                let s1 = cumulative[seg_idx + 1];
+                let seg_len = s1 - s0;
+                let steps = (seg_len / 4.0).ceil().max(1.0) as usize;
+                for k in 0..steps {
+                    station_s.push(s0 + seg_len * k as f64 / steps as f64);
+                }
+            }
+            station_s.push(total_len);
+            let mut stations = Vec::with_capacity(station_s.len());
+            let mut stations_valid = true;
+            for &s in &station_s {
+                let idx = cumulative
+                    .partition_point(|&v| v <= s)
+                    .saturating_sub(1)
+                    .min(center_pts.len() - 2);
+                let lo_s = cumulative[idx];
+                let hi_s = cumulative[idx + 1];
+                let t = if hi_s > lo_s + EPS {
+                    ((s - lo_s) / (hi_s - lo_s)).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let en = center_pts[idx].lerp(center_pts[idx + 1], t);
+                let base = sample_ground(en);
+                let raw_ground = f64::from(elev(en.x, en.y));
+                if !base.is_finite() || !raw_ground.is_finite() {
+                    stations_valid = false;
+                    break;
+                }
+                let distance = ramp_ends
+                    .iter()
+                    .map(|e| en.distance(*e))
+                    .fold(f64::INFINITY, f64::min);
+                let weight = (distance / 48.0).clamp(0.0, 1.0);
+                let deck_y = base + CLEARANCE_M * weight;
+                stations.push(FallbackStation {
+                    s,
+                    deck_y,
+                    ground_y: raw_ground,
+                });
+            }
+            if stations_valid && stations.len() >= 2 {
+                let first_en = center_pts[0];
+                let last_en = *center_pts.last().unwrap();
+                let has_start_ramp = ramp_ends.iter().any(|e| e.distance_squared(first_en) < 4.5);
+                let has_end_ramp = ramp_ends.iter().any(|e| e.distance_squared(last_en) < 4.5);
+                let (span_start, span_end) = if total_len <= 48.0 {
+                    (0.0, total_len)
+                } else {
+                    let first_clear = stations
+                        .iter()
+                        .find(|st| st.deck_y - st.ground_y > 1.2)
+                        .map(|st| st.s)
+                        .unwrap_or(0.0)
+                        .min(total_len * 0.25);
+                    let last_clear = stations
+                        .iter()
+                        .rev()
+                        .find(|st| st.deck_y - st.ground_y > 1.2)
+                        .map(|st| st.s)
+                        .unwrap_or(total_len)
+                        .max(total_len * 0.75);
+                    if last_clear - first_clear >= 4.0 {
+                        (first_clear, last_clear)
+                    } else {
+                        (0.0, total_len)
+                    }
+                };
+                // Compute global Mercator arclength phase for seam-invariant pier spacing.
+                let dir0 = (center_pts[1] - center_pts[0]).normalize_or_zero();
+                let lat0 = (lat + first_en.y / MEAN_RADIUS)
+                    .clamp(-std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2);
+                let lon0 = lon + first_en.x / (MEAN_RADIUS * lat.cos().abs().max(1.0e-6));
+                let m0 = DVec2::new(
+                    lon0 * 6_378_137.0,
+                    (std::f64::consts::FRAC_PI_4 + lat0 * 0.5).tan().ln() * 6_378_137.0,
+                );
+                let metric_scale = lat.cos().abs().max(0.1);
+                let mercator_phase_m = m0.dot(dir0) * metric_scale;
+                let seed = if road.profile.seed != 0 {
+                    road.profile.seed
+                } else {
+                    let q0 = to_grid(first_en);
+                    let q1 = to_grid(last_en);
+                    ((q0.x * 10.0).round() as i64 as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                        ^ ((q0.y * 10.0).round() as i64 as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+                        ^ ((q1.x * 10.0).round() as i64 as u64)
+                };
+                let (water_span_m, water_start, water_end, water_banks_bounded) =
+                    water_run_along_crossing(&center_pts, &cumulative, &stations, &water_polys);
+                crossings.push(FallbackCrossing {
+                    points: center_pts,
+                    cumulative,
+                    stations,
+                    class: road.class,
+                    width_m: f64::from(road.width_m()),
+                    seed,
+                    span_start,
+                    span_end,
+                    water_span_m,
+                    water_start,
+                    water_end,
+                    water_banks_bounded,
+                    has_start_ramp,
+                    has_end_ramp,
+                    mercator_phase_m,
+                });
+            }
         }
         for y in (lo.y.floor() as i64)..=(hi.y.floor() as i64) {
             for x in (lo.x.floor() as i64)..=(hi.x.floor() as i64) {
@@ -368,7 +676,7 @@ fn patches_with_cliff_cap<const CLIFF_CAP: bool>(
             .map(|p| projection.to_cols([p.x as f32, p.z as f32]));
         (0..2).all(|axis| p.iter().any(|p| p[axis] >= 0.0) && p.iter().any(|p| p[axis] <= N as f32))
     });
-    (output, complete)
+    (output, crossings, complete)
 }
 
 #[cfg(test)]
@@ -411,7 +719,8 @@ mod tests {
         for level in [13, 17, 19] {
             let frame = frame(level);
             let terrain = |e: f64, n: f64| (22.75 + e * 0.017 + n * 0.023) as f32;
-            let (plain, plain_complete) = patches_with_cliff_cap::<false>(&frame, &pack, &terrain);
+            let (plain, _, plain_complete) =
+                patches_with_cliff_cap::<false>(&frame, &pack, &terrain);
             let (actual, complete) = patches(&frame, &pack, &terrain);
             assert!(plain_complete && complete && !plain.is_empty());
             assert_eq!(actual.len(), plain.len());

@@ -3592,7 +3592,7 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "vearth-app"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "bytemuck",
  "crc32fast",
@@ -3634,7 +3634,7 @@ dependencies = [
 
 [[package]]
 name = "vearth-core"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "bytemuck",
  "glam",
@@ -3642,7 +3642,7 @@ dependencies = [
 
 [[package]]
 name = "vearth-data"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "flate2",
  "image-webp",
@@ -3668,7 +3668,7 @@ dependencies = [
 
 [[package]]
 name = "vearth-gen"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "flate2",
  "glam",
@@ -3683,7 +3683,7 @@ dependencies = [
 
 [[package]]
 name = "vearth-platform"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "flate2",
  "futures-channel",
@@ -3699,7 +3699,7 @@ dependencies = [
 
 [[package]]
 name = "vearth-prep"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "env_logger",
  "image",
@@ -3711,7 +3711,7 @@ dependencies = [
 
 [[package]]
 name = "vearth-web"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "egui",
  "js-sys",

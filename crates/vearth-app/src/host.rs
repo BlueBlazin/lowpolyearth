@@ -5,81 +5,31 @@
 //! resize and input events in, and this type posts page-level requests
 //! (cursor visibility, title) back out.
 
+#[cfg(target_arch = "wasm32")]
+use crate::gfx::{ENGINE_RENDER_HEIGHT, ENGINE_RENDER_WIDTH};
 use crate::input::PhysicalSize;
 
-/// Natively the app renders below the display's resolution when the render
-/// resolution setting caps the pixels per point: sizes, scale factor and
-/// cursor positions are reported in render pixels, and the system scales the
-/// drawable up to the window, as a browser does with a smaller canvas. egui
-/// receives winit's events unchanged and converts them to points itself.
+/// Natively the swapchain and egui run at the window's true physical Retina
+/// resolution while internal 3D rendering scales cleanly via TAAU.
 #[cfg(not(target_arch = "wasm32"))]
 pub struct Window {
     inner: std::sync::Arc<winit::window::Window>,
-    /// `f64` bits of the largest render pixels per point; 0 is uncapped.
-    max_pixel_ratio: std::sync::atomic::AtomicU64,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Window {
     pub fn new(inner: std::sync::Arc<winit::window::Window>) -> Self {
-        Self {
-            inner,
-            max_pixel_ratio: std::sync::atomic::AtomicU64::new(0),
-        }
+        Self { inner }
     }
 
-    /// Caps the pixels per point the app renders at; true when that changed
-    /// the render size, which the caller then applies.
-    pub fn set_max_pixel_ratio(&self, cap: Option<f64>) -> bool {
-        let before = self.render_scale();
-        self.max_pixel_ratio.store(
-            cap.unwrap_or(0.0).to_bits(),
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        self.render_scale() != before
+    /// Retained for compatibility; internal scale is managed by the renderer.
+    pub fn set_max_pixel_ratio(&self, _cap: Option<f64>) -> bool {
+        false
     }
 
-    /// Render pixels per window pixel, at most 1.
-    fn render_scale(&self) -> f64 {
-        let cap = f64::from_bits(
-            self.max_pixel_ratio
-                .load(std::sync::atomic::Ordering::Relaxed),
-        );
-        if cap > 0.0 {
-            (cap / self.inner.scale_factor()).min(1.0)
-        } else {
-            1.0
-        }
-    }
-
-    /// `event` with window pixels converted to render pixels.
+    /// Window events pass through in native physical display coordinates.
     pub fn to_render(&self, event: crate::input::WindowEvent) -> crate::input::WindowEvent {
-        use crate::input::{MouseScrollDelta, PhysicalPosition, WindowEvent};
-        let scale = self.render_scale();
-        let position = |p: PhysicalPosition<f64>| PhysicalPosition {
-            x: p.x * scale,
-            y: p.y * scale,
-        };
-        match event {
-            WindowEvent::Resized(size) => WindowEvent::Resized(self.scaled(size, scale)),
-            WindowEvent::ScaleFactorChanged { .. } => WindowEvent::ScaleFactorChanged {
-                scale_factor: self.scale_factor(),
-            },
-            WindowEvent::CursorMoved { position: p } => WindowEvent::CursorMoved {
-                position: position(p),
-            },
-            WindowEvent::MouseWheel {
-                delta: MouseScrollDelta::PixelDelta(p),
-            } => WindowEvent::MouseWheel {
-                delta: MouseScrollDelta::PixelDelta(position(p)),
-            },
-            event => event,
-        }
-    }
-
-    fn scaled(&self, size: PhysicalSize<u32>, scale: f64) -> PhysicalSize<u32> {
-        let side = |pixels: u32| (f64::from(pixels) * scale).round() as u32;
-        PhysicalSize::new(side(size.width), side(size.height))
+        event
     }
 
     pub fn winit(&self) -> &winit::window::Window {
@@ -102,18 +52,15 @@ impl Window {
         self.inner.set_title(title);
     }
 
-    /// The render size in pixels.
+    /// True physical window size in display pixels.
     pub fn inner_size(&self) -> PhysicalSize<u32> {
         let size = self.inner.inner_size();
-        self.scaled(
-            PhysicalSize::new(size.width, size.height),
-            self.render_scale(),
-        )
+        PhysicalSize::new(size.width.max(1), size.height.max(1))
     }
 
-    /// Render pixels per point.
+    /// Native display pixels per logical point for crisp Retina egui rendering.
     pub fn scale_factor(&self) -> f64 {
-        self.inner.scale_factor() * self.render_scale()
+        self.inner.scale_factor().clamp(0.5, 4.0)
     }
 
     pub fn focus_window(&self) {
@@ -141,10 +88,13 @@ mod web {
     }
 
     impl Window {
-        pub fn new(canvas: web_sys::OffscreenCanvas, size: PhysicalSize<u32>, scale: f64) -> Self {
+        pub fn new(canvas: web_sys::OffscreenCanvas, _size: PhysicalSize<u32>, scale: f64) -> Self {
             Self {
                 canvas,
-                size: Cell::new(size),
+                size: Cell::new(PhysicalSize::new(
+                    super::ENGINE_RENDER_WIDTH,
+                    super::ENGINE_RENDER_HEIGHT,
+                )),
                 scale_factor: Cell::new(scale),
                 redraw_requested: Cell::new(true),
                 cursor_visible: Cell::new(None),
@@ -156,10 +106,12 @@ mod web {
             &self.canvas
         }
 
-        /// Records a new size from the page; the next surface configure
-        /// resizes the canvas backing store.
-        pub fn set_size(&self, size: PhysicalSize<u32>, scale_factor: f64) {
-            self.size.set(size);
+        /// Locks render size to 1920×1080 while updating the page scale factor.
+        pub fn set_size(&self, _size: PhysicalSize<u32>, scale_factor: f64) {
+            self.size.set(PhysicalSize::new(
+                super::ENGINE_RENDER_WIDTH,
+                super::ENGINE_RENDER_HEIGHT,
+            ));
             self.scale_factor.set(scale_factor);
         }
 

@@ -35,6 +35,7 @@ fn main() {
                 kind: BuildingKind::Building,
                 roof_shape: None,
                 use_kind,
+                landmark_role: Default::default(),
             };
             let shape = TallBuildingShape {
                 area_m2: area,

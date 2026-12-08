@@ -39,7 +39,8 @@ const CLOUD_BODY_SCALE_M: f32 = 5200.0;
 const CLOUD_DETAIL_SCALE_M: f32 = 325.0;
 const CLOUD_DETAIL_MEAN: f32 = 0.476;
 // Body-field displacement per unit of centred detail at the stratiform scale.
-const CLOUD_DETAIL_RELIEF: f32 = 0.3;
+// Convective cumulus amplifies this slightly for crisp cauliflower lobes.
+const CLOUD_DETAIL_RELIEF: f32 = 0.36;
 // Clustering reads the B channel from mip 2 (about 10 km texels, a
 // cache-resident 16^3 level). Its median there maps to the neutral 0.5;
 // gfx.rs tests check the median against the generated volume.
@@ -47,11 +48,11 @@ const CLOUD_CLUSTER_SCALE_M: f32 = 41600.0;
 const CLOUD_CLUSTER_LOD: f32 = 2.0;
 const CLOUD_CLUSTER_MEDIAN: f32 = 0.427;
 
-/// Water-content multiplier from the weather's cloud optical depth, which
-/// already includes rain. Deep, wet decks block far more light, so their
-/// bases turn grey through extinction rather than an artistic tint.
+/// Water-content multiplier from the weather's cloud optical depth.
+/// Capped at 1.75x so thick overcast decks retain luminous sculptural relief
+/// instead of collapsing into flat charcoal soot.
 fn cloud_common_water(optical_depth: f32) -> f32 {
-    return mix(1.0, 3.0, smoothstep(2.5, 9.0, optical_depth));
+    return mix(1.0, 1.75, smoothstep(2.5, 9.0, optical_depth));
 }
 
 fn cloud_common_wind(up: vec3<f32>, wind_enu: vec3<f32>) -> vec3<f32> {
@@ -182,14 +183,15 @@ fn cloud_common_sample_clustered(relative_ecef: vec3<f32>, context: CloudContext
     // probes cannot alias it.
     // Centring the ramp's visible part on the coverage contour must still
     // leave a zero field empty, or overcast would lose its level base.
-    let ramp = max(0.05 + min(lod * 0.04, 0.20), min(footprint_m * 2.1 / scale_m, 0.25));
+    let base_ramp = mix(0.042, 0.032, smoothstep(0.12, 0.72, convection));
+    let ramp = max(base_ramp + min(lod * 0.045, 0.21), min(footprint_m * 2.1 / scale_m, 0.25));
     let threshold = max(cloud_common_coverage_threshold(coverage) - 0.3 * ramp, 0.01);
-    // Edge detail moves the surface by up to about 150 m rather than
+    // Edge detail moves the surface by up to about 200 m rather than
     // thinning a soft rim: inverse Worley pulls cell centres in under the
-    // base (wisps) and pushes them out above it (rounded lobes). Clamping to
-    // the channel's central range bounds the band that fetches.
-    let relief = CLOUD_DETAIL_RELIEF;
-    let reach = relief * 0.22;
+    // base (wisps) and pushes them out above it (sculpted rounded lobes).
+    // Clamping to the channel's central range bounds the band that fetches.
+    let relief = mix(CLOUD_DETAIL_RELIEF, 0.48, smoothstep(0.10, 0.68, convection));
+    let reach = relief * 0.26;
     if field + reach <= threshold {
         return empty;
     }
@@ -202,8 +204,8 @@ fn cloud_common_sample_clustered(relative_ecef: vec3<f32>, context: CloudContext
                 context, CLOUD_DETAIL_SCALE_M, detail_lod, shape_tex, shape_sampler).a;
             detail = mix(fetched, CLOUD_DETAIL_MEAN, smoothstep(2.0, 3.0, detail_lod));
         }
-        let billowy = smoothstep(0.08, 0.25, local_height) * 2.0 - 1.0;
-        field += clamp(detail - CLOUD_DETAIL_MEAN, -0.22, 0.22) * billowy * relief;
+        let billowy = smoothstep(0.06, 0.22, local_height) * 2.0 - 1.0;
+        field += clamp(detail - CLOUD_DETAIL_MEAN, -0.26, 0.26) * billowy * relief;
     }
     let density = clamp((field - threshold) / ramp, 0.0, 1.0);
     return CloudSample(density * smoothstep(0.001, 0.045, context.coverage) * context.water,
@@ -253,34 +255,115 @@ fn cloud_common_near_light_optical_depth(relative_ecef: vec3<f32>, context: Clou
     light_context.quality = 0.0;
     let density = cloud_common_sample_clustered(relative_ecef + sun_dir * distance_m,
         light_context, 0.0, cluster, shape_tex, shape_sampler).density;
-    return cloud_common_optical_density(origin_density) * distance_m * 0.5
-        + cloud_common_optical_density(density) * distance_m * 2.5;
+    return cloud_common_optical_density(origin_density) * distance_m * 0.65
+        + cloud_common_optical_density(density) * distance_m * 3.05;
+}
+
+fn cloud_common_hg(cos_theta: f32, asymmetry: f32) -> f32 {
+    let g2 = asymmetry * asymmetry;
+    let denominator = max(1.0 + g2 - 2.0 * asymmetry * clamp(cos_theta, -1.0, 1.0), 0.02);
+    return (1.0 - g2) / (denominator * sqrt(denominator));
 }
 
 fn cloud_common_phase(cos_theta: f32, light_visibility: f32,
         segment_transmittance: f32) -> f32 {
-    // Transmittance-dependent HG approximates multiple scattering: dense
-    // interiors scatter broadly; exposed backlit boundaries form a silver rim.
+    // Dual-lobe Henyey-Greenstein: dense interiors scatter broadly with gentle
+    // back-scatter lift on sun-facing cumulus walls; exposed backlit rims form
+    // a crisp forward-scattered silver lining.
     let exposed = clamp(light_visibility * segment_transmittance, 0.0, 1.0);
-    let asymmetry = mix(-0.15, 0.78, smoothstep(0.08, 0.98, exposed));
-    let denominator = max(1.0 + asymmetry * asymmetry
-        - 2.0 * asymmetry * clamp(cos_theta, -1.0, 1.0), 0.025);
-    let phase = (1.0 - asymmetry * asymmetry)
-        / (denominator * sqrt(denominator));
-    return min(phase * mix(2.16, 1.0, exposed), 4.5);
+    let rim_gate = smoothstep(0.08, 0.95, exposed);
+    let forward_peak = cloud_common_hg(cos_theta, mix(0.42, 0.84, rim_gate));
+    let broad_lobe = cloud_common_hg(cos_theta, mix(-0.18, 0.26, rim_gate));
+    let phase = mix(broad_lobe * 1.15, forward_peak * 0.62 + broad_lobe * 0.42, rim_gate);
+    return min(phase, 4.5);
 }
 
 fn cloud_common_lighting(cos_theta: f32, density: f32, height_fraction: f32,
         light_visibility: f32, segment_transmittance: f32,
         direct_sun: vec3<f32>, ambient: vec3<f32>) -> vec3<f32> {
-    let visibility = clamp(light_visibility, 0.0, 1.0);
-    let phase = cloud_common_phase(cos_theta, visibility, segment_transmittance);
-    let powder = 1.0 - exp(-max(density, 0.0) * 3.5);
-    let sky_access = mix(0.38, 1.0, smoothstep(0.02, 0.90, height_fraction));
-    let indirect = ambient * sky_access * (0.64 + 0.36 * sqrt(visibility));
-    let direct = direct_sun * (visibility * phase * 0.52
-        + pow(visibility, 0.45) * powder * 0.28);
-    return indirect + direct;
+    // 3-octave hierarchical Beer-powder multi-scattering: keeps sunlit cumulus
+    // billows radiant snowy-white with crisp cauliflower relief while shadowed
+    // bellies retain clean sky-tinted cool blue-grey fill.
+    let v1 = clamp(light_visibility, 0.0, 1.0);
+    let height_lift = smoothstep(0.02, 0.78, height_fraction);
+    let oct1 = pow(max(v1, 0.0001), 0.42);
+    let oct2 = pow(max(v1, 0.0001), 0.18);
+    let multi_scatter = v1 * 0.54 + oct1 * 0.34 + oct2 * (0.06 + 0.10 * height_lift);
+
+    // Beer-powder relief carves soft sculptural crevices on sun-facing billows
+    // while keeping backlit edges translucent and sunlit faces luminous white.
+    let powder = 1.0 - exp(-max(density, 0.0) * 3.4);
+    let powder_sculpt = mix(0.76 + 0.24 * powder, 1.0, smoothstep(0.18, 0.85, cos_theta));
+    let lit_factor = clamp(
+        multi_scatter * (0.36 + 0.68 * height_lift) * powder_sculpt,
+        0.0,
+        1.0,
+    );
+
+    // Vertical + density ambient occlusion sculpts shadowed bellies and shifts
+    // occluded cloud bases toward clean sky-tinted cool blue-grey fill.
+    let belly_ao = mix(0.60, 1.08, smoothstep(0.0, 0.75, height_fraction))
+        * mix(1.08, 0.84, smoothstep(0.15, 0.90, density));
+    let deep_shade_mask = (1.0 - smoothstep(0.04, 0.56, v1)) * (1.0 - height_lift * 0.72);
+    let cool_belly_tint = mix(vec3<f32>(1.0), vec3<f32>(0.76, 0.88, 1.14), deep_shade_mask);
+    let shaded_ambient = ambient * belly_ao * cool_belly_tint;
+
+    var col = mix(shaded_ambient, direct_sun, lit_factor);
+
+    // Detect low-sun twilight/sunset warmth from direct_sun's spectral ratio.
+    // Strictly 0 at midday (white sun) and 0 at night (direct_sun ~ 0).
+    let sun_r = max(direct_sun.r, 0.001);
+    let sunset_warmth = smoothstep(1.32, 2.35, sun_r / max(direct_sun.b, 0.001))
+        * smoothstep(0.04, 0.25, sun_r);
+
+    // Crisp radiant sunlit crown highlight on directly illuminated upper billow tops.
+    let crown_crest = smoothstep(0.32, 0.92, v1)
+        * smoothstep(0.24, 0.86, height_fraction)
+        * powder
+        * 0.34;
+    col += direct_sun * crown_crest;
+
+    if sunset_warmth > 0.005 {
+        // Low-angle Rayleigh-reddened sunlight illuminates clouds from underneath:
+        // shift vertical bias toward glowing coral-vermilion undersides and thin
+        // frayed wisps while keeping dense upper cloud backs cool slate-indigo.
+        let under_belly = 1.0 - smoothstep(0.05, 0.72, height_fraction);
+        let wisp_glow = smoothstep(0.04, 0.45, density)
+            * (1.0 - smoothstep(0.55, 0.98, density) * 0.45);
+        let forward_graze = 0.14 + 0.86 * smoothstep(-0.20, 0.78, cos_theta);
+        let under_vis = mix(0.10, 1.0, v1 * 0.55 + oct1 * 0.45);
+        let underlit_col = direct_sun * vec3<f32>(1.30, 0.76, 0.40);
+        let under_weight = clamp(
+            sunset_warmth * under_belly * wisp_glow * forward_graze * under_vis,
+            0.0,
+            1.0,
+        );
+        let upper_back = smoothstep(0.32, 0.92, height_fraction)
+            * (1.0 - smoothstep(0.18, 0.85, v1))
+            * smoothstep(0.22, 0.82, density);
+        let twilight_back = ambient * vec3<f32>(0.74, 0.72, 1.18);
+        col = mix(col, twilight_back, sunset_warmth * upper_back * 0.52);
+        col = mix(col, underlit_col * 0.92, under_weight * 0.62)
+            + underlit_col * (under_weight * 0.68);
+    }
+
+    // Dual-band forward-scattered silver-lining rim: fiery golden-coral at low
+    // sun and crisp silver-white at midday.
+    let phase = cloud_common_phase(cos_theta, v1, segment_transmittance);
+    let forward_mu = max(cos_theta, 0.0);
+    let rim_exposure = clamp(
+        pow(max(v1, 0.0001), 0.65) * smoothstep(0.10, 0.92, segment_transmittance),
+        0.0,
+        1.0,
+    );
+    let silver_strength = min(
+        (pow(forward_mu, 5.0) * 0.22 + pow(forward_mu, 16.0) * (0.40 + 0.22 * phase)) * rim_exposure,
+        1.65,
+    );
+    let sun_peak = max(direct_sun.r, max(direct_sun.g, direct_sun.b));
+    let rim_tint = mix(direct_sun, vec3<f32>(sun_peak), mix(0.16, 0.02, sunset_warmth));
+    col += rim_tint * silver_strength;
+    return col;
 }
 
 fn cloud_common_scene_distance(surface: vec4<f32>) -> f32 {
@@ -407,7 +490,14 @@ fn cloud_common_far_sample(origin: vec3<f32>, direction: vec3<f32>, context: Clo
         let density = cloud_common_sample_filtered(position, far_context, footprint,
             shape_tex, shape_sampler).density;
         let range_weight = smoothstep(range * 0.74, range, distance);
-        let optical = cloud_common_optical_density(density) * min(step, 8000.0) * range_weight;
+        // Broken far-field decks (`coverage < 0.65`) resolve to their mean field
+        // density at grazing 10..20 km footprints; scale optical depth by
+        // coverage and cap step path so 35% broken clouds do not form an opaque
+        // solid wall along the horizon while overcast decks remain continuous.
+        let broken_cov_scale = mix(context.coverage, 1.0, smoothstep(0.60, 0.92, context.coverage));
+        let grazing_fade = smoothstep(0.035, 0.12, grazing);
+        let eff_step = min(step, mix(2400.0, 5200.0, grazing_fade));
+        let optical = cloud_common_optical_density(density) * eff_step * range_weight * broken_cov_scale;
         optical_depth += optical;
         density_sum += density * optical;
         weighted_distance += distance * optical;

@@ -41,6 +41,10 @@ use vearth_gen::vegetation::TreeProfileId;
 use vearth_platform::time::Instant;
 use wgpu::util::DeviceExt;
 
+/// Sole render resolution of the engine (1080p).
+pub const ENGINE_RENDER_WIDTH: u32 = 1920;
+pub const ENGINE_RENDER_HEIGHT: u32 = 1080;
+
 mod shadow_receiver {
     use super::{SUN_SHADOW_RESOLUTION, SunShadowCascade};
     use glam::{DMat4, DVec2, DVec3};
@@ -356,7 +360,7 @@ const MAX_LIGHT_DRAWS: usize = MAX_DRAWS;
 const MAX_TREE_DRAWS: usize = 8192;
 const SUN_SHADOW_CASCADES: usize = 2;
 const SUN_SHADOW_RESOLUTION: u32 = 1536;
-const SUN_SHADOW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth16Unorm;
+const SUN_SHADOW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// Keep the light-space snapping origin regional. A rotating directional-light
 /// basis applied to absolute ECEF coordinates would otherwise turn the Earth's
 /// radius into metres of snap-phase motion per rendered frame at 1x time.
@@ -364,11 +368,10 @@ const SUN_SHADOW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth16Unorm
 /// Refresh after a quarter-texel projected change so the existing 2x2 PCF
 /// footprint advances in bounded sub-filter steps rather than frame cadence.
 const SUN_SHADOW_PROJECTION_UPDATE_TEXELS: f64 = 0.25;
-/// Depth16Unorm is linear for the orthographic shadow projection. Half of one
-/// stored depth level is the corresponding representable-change threshold.
+/// Representable depth-change cadence hysteresis for shadow-cascade refresh.
 const SUN_SHADOW_DEPTH_UPDATE_UNITS: f64 = 0.5;
 const SUN_SHADOW_DEPTH_LEVELS: f64 = u16::MAX as f64;
-const SUN_SHADOW_TEXEL_BYTES: u64 = 2;
+const SUN_SHADOW_TEXEL_BYTES: u64 = 4;
 const SUN_SHADOW_WORKING_SET_BYTES: u64 = SUN_SHADOW_RESOLUTION as u64
     * SUN_SHADOW_RESOLUTION as u64
     * SUN_SHADOW_CASCADES as u64
@@ -413,9 +416,15 @@ const STAGING_BELT_CHUNK_BYTES: u64 = 1024 * 1024;
 /// into one terrain mesh and cannot be hidden independently.
 const NEAR_TREE_FADE_INNER_M: f64 = 280.0;
 const NEAR_TREE_FADE_OUTER_M: f64 = 360.0;
-const AURORA_SEGMENTS: u32 = 1024;
-const AURORA_CURTAINS: u32 = 12;
-const GPU_QUERY_COUNT: u32 = 12;
+/// 8-view GPU tree impostors replace chunk-baked LOD 2 tree blobs from the
+/// 3D near-tree transition band all the way out across distant mountainsides.
+const IMPOSTOR_TREE_INNER_M: f64 = 3_800.0;
+const IMPOSTOR_TREE_OUTER_M: f64 = 4_600.0;
+const IMPOSTOR_MIN_SCREEN_PX: f64 = 2.0;
+const AURORA_SEGMENTS: u32 = 2048;
+const AURORA_CURTAINS: u32 = 20;
+const GPU_TIMING_PAIR_COUNT: usize = 17;
+const GPU_QUERY_COUNT: u32 = (GPU_TIMING_PAIR_COUNT * 2) as u32;
 const GPU_QUERY_BYTES: u64 = GPU_QUERY_COUNT as u64 * wgpu::QUERY_SIZE as u64;
 const GPU_TIMING_RING_SIZE: usize = 3;
 const ATMO_LUT_WIDTH: u32 = 256;
@@ -450,18 +459,57 @@ const TIMING_PENDING: u8 = 1;
 const TIMING_READY: u8 = 2;
 const TIMING_FAILED: u8 = 3;
 
-const SHADOW_BEGIN_QUERY: u32 = 0;
-const SHADOW_END_QUERY: u32 = 1;
-const WORLD_BEGIN_QUERY: u32 = 2;
-const WORLD_END_QUERY: u32 = 3;
-const ATMOSPHERE_BEGIN_QUERY: u32 = 4;
-const ATMOSPHERE_END_QUERY: u32 = 5;
-const CLOUD_BEGIN_QUERY: u32 = 6;
-const CLOUD_END_QUERY: u32 = 7;
-const PRECIPITATION_BEGIN_QUERY: u32 = 8;
-const PRECIPITATION_END_QUERY: u32 = 9;
-const TONEMAP_BEGIN_QUERY: u32 = 10;
-const TONEMAP_END_QUERY: u32 = 11;
+const SHADOW_PAIR: usize = 0;
+const SHADOW_BEGIN_QUERY: u32 = (SHADOW_PAIR * 2) as u32;
+const SHADOW_END_QUERY: u32 = SHADOW_BEGIN_QUERY + 1;
+const PLANAR_REFL_PAIR: usize = 1;
+const PLANAR_REFL_BEGIN_QUERY: u32 = (PLANAR_REFL_PAIR * 2) as u32;
+const PLANAR_REFL_END_QUERY: u32 = PLANAR_REFL_BEGIN_QUERY + 1;
+const WORLD_PAIR: usize = 2;
+const WORLD_BEGIN_QUERY: u32 = (WORLD_PAIR * 2) as u32;
+const WORLD_END_QUERY: u32 = WORLD_BEGIN_QUERY + 1;
+const ATMOSPHERE_PAIR: usize = 3;
+const ATMOSPHERE_BEGIN_QUERY: u32 = (ATMOSPHERE_PAIR * 2) as u32;
+const ATMOSPHERE_END_QUERY: u32 = ATMOSPHERE_BEGIN_QUERY + 1;
+const GTAO_PAIR: usize = 4;
+const GTAO_BEGIN_QUERY: u32 = (GTAO_PAIR * 2) as u32;
+const GTAO_END_QUERY: u32 = GTAO_BEGIN_QUERY + 1;
+const WATER_PREP_PAIR: usize = 5;
+const WATER_PREP_BEGIN_QUERY: u32 = (WATER_PREP_PAIR * 2) as u32;
+const WATER_PREP_END_QUERY: u32 = WATER_PREP_BEGIN_QUERY + 1;
+const CLOUD_MARCH_PAIR: usize = 6;
+const CLOUD_MARCH_BEGIN_QUERY: u32 = (CLOUD_MARCH_PAIR * 2) as u32;
+const CLOUD_MARCH_END_QUERY: u32 = CLOUD_MARCH_BEGIN_QUERY + 1;
+const WATER_PAIR: usize = 7;
+const WATER_BEGIN_QUERY: u32 = (WATER_PAIR * 2) as u32;
+const WATER_END_QUERY: u32 = WATER_BEGIN_QUERY + 1;
+const WATERFALL_PAIR: usize = 8;
+const WATERFALL_BEGIN_QUERY: u32 = (WATERFALL_PAIR * 2) as u32;
+const WATERFALL_END_QUERY: u32 = WATERFALL_BEGIN_QUERY + 1;
+const CLOUD_COMPOSITE_PAIR: usize = 9;
+const CLOUD_COMPOSITE_BEGIN_QUERY: u32 = (CLOUD_COMPOSITE_PAIR * 2) as u32;
+const CLOUD_COMPOSITE_END_QUERY: u32 = CLOUD_COMPOSITE_BEGIN_QUERY + 1;
+const PRECIPITATION_PAIR: usize = 10;
+const PRECIPITATION_BEGIN_QUERY: u32 = (PRECIPITATION_PAIR * 2) as u32;
+const PRECIPITATION_END_QUERY: u32 = PRECIPITATION_BEGIN_QUERY + 1;
+const VOLUMETRIC_PAIR: usize = 11;
+const VOLUMETRIC_BEGIN_QUERY: u32 = (VOLUMETRIC_PAIR * 2) as u32;
+const VOLUMETRIC_END_QUERY: u32 = VOLUMETRIC_BEGIN_QUERY + 1;
+const TAA_PAIR: usize = 12;
+const TAA_BEGIN_QUERY: u32 = (TAA_PAIR * 2) as u32;
+const TAA_END_QUERY: u32 = TAA_BEGIN_QUERY + 1;
+const BLOOM_PAIR: usize = 13;
+const BLOOM_BEGIN_QUERY: u32 = (BLOOM_PAIR * 2) as u32;
+const BLOOM_END_QUERY: u32 = BLOOM_BEGIN_QUERY + 1;
+const TONEMAP_PAIR: usize = 14;
+const TONEMAP_BEGIN_QUERY: u32 = (TONEMAP_PAIR * 2) as u32;
+const TONEMAP_END_QUERY: u32 = TONEMAP_BEGIN_QUERY + 1;
+const SKY_ENV_PAIR: usize = 15;
+const SKY_ENV_BEGIN_QUERY: u32 = (SKY_ENV_PAIR * 2) as u32;
+const SKY_ENV_END_QUERY: u32 = SKY_ENV_BEGIN_QUERY + 1;
+const DEPTH_RESOLVE_PAIR: usize = 16;
+const DEPTH_RESOLVE_BEGIN_QUERY: u32 = (DEPTH_RESOLVE_PAIR * 2) as u32;
+const DEPTH_RESOLVE_END_QUERY: u32 = DEPTH_RESOLVE_BEGIN_QUERY + 1;
 
 /// Compact clear-sky lookup prepared once at startup. This is intentionally
 /// smooth and bounded: solar discs, halos and twilight colours are not encoded
@@ -884,25 +932,41 @@ pub(crate) fn sunset_sky_grade_cpu(
         solar_sine,
     ) * (1.0
         - smoothstep_f32(
-            2.0_f32.to_radians().sin(),
-            10.0_f32.to_radians().sin(),
+            3.0_f32.to_radians().sin(),
+            14.0_f32.to_radians().sin(),
             solar_sine,
         ));
     let low_sky = 1.0
         - smoothstep_f32(
-            2.0_f32.to_radians().sin(),
-            20.0_f32.to_radians().sin(),
+            1.5_f32.to_radians().sin(),
+            22.0_f32.to_radians().sin(),
             view_sine.max(0.0),
         );
-    let sunward = smoothstep_f32(0.0, 0.95, cosine_gamma);
+    let sunward = smoothstep_f32(-0.15, 0.95, cosine_gamma);
     let surface = 1.0 - smoothstep_f32(8000.0, 24000.0, observer_height.max(0.0));
     let weather = 0.50
         + 0.30 * smoothstep_f32(0.025, 0.20, aerosol_optical_depth)
         + 0.20 * smoothstep_f32(0.45, 0.90, humidity);
     let amount = twilight * low_sky * sunward * surface * weather;
-    std::array::from_fn(|channel| {
-        radiance[channel] * (1.0 + ([1.10, 0.72, 0.36][channel] - 1.0) * amount)
-    })
+    let away = smoothstep_f32(-0.35, 0.85, -cosine_gamma) * low_sky * twilight * surface;
+    let mut graded: [f32; 3] = std::array::from_fn(|channel| {
+        let warm = 1.0 + ([1.28, 0.88, 0.72][channel] - 1.0) * amount;
+        let cool = 1.0 + ([0.86, 0.90, 1.28][channel] - 1.0) * (away * 0.78);
+        radiance[channel] * warm * cool
+    });
+    let band = low_sky * twilight * surface;
+    let luma = graded[0] * 0.2126 + graded[1] * 0.7152 + graded[2] * 0.0722;
+    let yellow_chroma = ((graded[0].min(graded[1]) - graded[2]) / luma.max(0.001)).clamp(0.0, 1.0);
+    let mix_t = band * (0.32 + 0.54 * yellow_chroma).clamp(0.0, 0.84);
+    for channel in 0..3 {
+        let twilight_tint =
+            [0.78, 0.88, 1.26][channel] * (1.0 - sunward) + [1.24, 0.88, 0.72][channel] * sunward;
+        let balanced = luma * twilight_tint;
+        graded[channel] = graded[channel] * (1.0 - mix_t) + balanced * mix_t;
+    }
+    let green_excess = (graded[1] - 0.5 * (graded[0] + graded[2])).max(0.0);
+    graded[1] -= green_excess * (0.72 * band);
+    graded
 }
 
 fn calibrated_sky_ambient(average: [f32; 3]) -> [f32; 3] {
@@ -971,6 +1035,581 @@ struct Globals {
     /// xyz = wrapped ECEF cloud advection in metres; w = cloud history
     /// sample cap for the current rate of appearance change.
     cloud_drift: [f32; 4],
+}
+
+/// Unified CPU-evaluated Look-Dev atmosphere, sky, aerial perspective, cloud,
+/// hemisphere lighting, and post-grade payload (15 `vec4<f32>` = 240 bytes),
+/// bound at `@group(0) @binding(7)`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct LookDevUniform {
+    pub sun_color_intensity: [f32; 4],
+    pub sky_zenith: [f32; 4],
+    pub sky_mid: [f32; 4],
+    pub sky_horizon_sun: [f32; 4],
+    pub sky_horizon_away: [f32; 4],
+    pub sky_glow: [f32; 4],
+    pub fog_sun: [f32; 4],
+    pub fog_away: [f32; 4],
+    pub hemi_sky: [f32; 4],
+    pub hemi_ground: [f32; 4],
+    pub bounce_color: [f32; 4],
+    pub cloud_lit: [f32; 4],
+    pub cloud_shade: [f32; 4],
+    pub grade_lift: [f32; 4],
+    pub grade_gain: [f32; 4],
+}
+
+#[inline]
+fn lookdev_srgb_ch(byte: u8) -> f32 {
+    let s = f32::from(byte) / 255.0;
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[inline]
+fn lookdev_hex(hex: u32) -> [f32; 3] {
+    [
+        lookdev_srgb_ch(((hex >> 16) & 0xff) as u8),
+        lookdev_srgb_ch(((hex >> 8) & 0xff) as u8),
+        lookdev_srgb_ch((hex & 0xff) as u8),
+    ]
+}
+
+#[inline]
+fn lookdev_lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}
+
+#[inline]
+fn lookdev_scale3(c: [f32; 3], s: f32) -> [f32; 3] {
+    [c[0] * s, c[1] * s, c[2] * s]
+}
+
+#[inline]
+fn lookdev_mul3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] * b[0], a[1] * b[1], a[2] * b[2]]
+}
+
+#[inline]
+fn lookdev_max3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])]
+}
+
+#[derive(Clone, Copy)]
+struct LookDevKeyframe {
+    elev_deg: f32,
+    sun_hex: u32,
+    sun_intensity: f32,
+    sun_visible: f32,
+    sky_zenith_hex: u32,
+    exposure: f32,
+    sky_mid_hex: u32,
+    glow_strength: f32,
+    sky_horizon_sun_hex: u32,
+    stars_strength: f32,
+    sky_horizon_away_hex: u32,
+    sky_glow_hex: u32,
+    fog_sun_hex: u32,
+    fog_density: f32,
+    fog_away_hex: u32,
+    valley_mist_density: f32,
+    hemi_sky_hex: u32,
+    hemi_scale: f32,
+    valley_mist_scale_h_m: f32,
+    hemi_ground_hex: u32,
+    ground_fill_ao: f32,
+    cloud_silver_strength: f32,
+    cloud_lit_hex: u32,
+    bloom_strength: f32,
+    cloud_shade_hex: u32,
+    contrast: f32,
+}
+
+const LOOKDEV_KEYFRAMES: [LookDevKeyframe; 6] = [
+    // 0: Night (-14 deg)
+    LookDevKeyframe {
+        elev_deg: -14.0,
+        sun_hex: 0x2a3e68,
+        sun_intensity: 0.0,
+        sun_visible: 0.0,
+        sky_zenith_hex: 0x050a18,
+        exposure: 1.45,
+        sky_mid_hex: 0x0a152c,
+        glow_strength: 0.0,
+        sky_horizon_sun_hex: 0x13213c,
+        stars_strength: 1.0,
+        sky_horizon_away_hex: 0x0d182e,
+        sky_glow_hex: 0x1a2846,
+        fog_sun_hex: 0x0c1528,
+        fog_density: 2.2e-5,
+        fog_away_hex: 0x091122,
+        valley_mist_density: 0.00018,
+        hemi_sky_hex: 0x1a2b4a,
+        hemi_scale: 0.38,
+        valley_mist_scale_h_m: 95.0,
+        hemi_ground_hex: 0x0e1420,
+        ground_fill_ao: 0.85,
+        cloud_silver_strength: 0.0,
+        cloud_lit_hex: 0x263452,
+        bloom_strength: 0.26,
+        cloud_shade_hex: 0x141d30,
+        contrast: 1.04,
+    },
+    // 1: Blue Hour (-3.5 deg)
+    LookDevKeyframe {
+        elev_deg: -3.5,
+        sun_hex: 0xff5a2c,
+        sun_intensity: 0.28,
+        sun_visible: 0.10,
+        sky_zenith_hex: 0x12224c,
+        exposure: 1.28,
+        sky_mid_hex: 0x384476,
+        glow_strength: 0.62,
+        sky_horizon_sun_hex: 0xf05c38,
+        stars_strength: 0.32,
+        sky_horizon_away_hex: 0x5a5078,
+        sky_glow_hex: 0xff5834,
+        fog_sun_hex: 0xc45848,
+        fog_density: 2.6e-5,
+        fog_away_hex: 0x4a466b,
+        valley_mist_density: 0.00032,
+        hemi_sky_hex: 0x4e5c8e,
+        hemi_scale: 0.44,
+        valley_mist_scale_h_m: 105.0,
+        hemi_ground_hex: 0x2a2c38,
+        ground_fill_ao: 0.82,
+        cloud_silver_strength: 0.48,
+        cloud_lit_hex: 0xff6642,
+        bloom_strength: 0.26,
+        cloud_shade_hex: 0x3a4366,
+        contrast: 1.07,
+    },
+    // 2: Sunset (1.8 deg)
+    LookDevKeyframe {
+        elev_deg: 1.8,
+        sun_hex: 0xff6c2c,
+        sun_intensity: 1.38,
+        sun_visible: 0.82,
+        sky_zenith_hex: 0x1f4280,
+        exposure: 1.10,
+        sky_mid_hex: 0x66749e,
+        glow_strength: 1.05,
+        sky_horizon_sun_hex: 0xff7a3c,
+        stars_strength: 0.0,
+        sky_horizon_away_hex: 0x9e7e9c,
+        sky_glow_hex: 0xff6a32,
+        fog_sun_hex: 0xf07e4c,
+        fog_density: 2.8e-5,
+        fog_away_hex: 0x847496,
+        valley_mist_density: 0.00042,
+        hemi_sky_hex: 0x7c8db8,
+        hemi_scale: 0.40,
+        valley_mist_scale_h_m: 115.0,
+        hemi_ground_hex: 0x5a4438,
+        ground_fill_ao: 0.80,
+        cloud_silver_strength: 0.95,
+        cloud_lit_hex: 0xff7c48,
+        bloom_strength: 0.28,
+        cloud_shade_hex: 0x4e567c,
+        contrast: 1.09,
+    },
+    // 3: Golden Hour (8.5 deg)
+    LookDevKeyframe {
+        elev_deg: 8.5,
+        sun_hex: 0xffa652,
+        sun_intensity: 2.02,
+        sun_visible: 1.0,
+        sky_zenith_hex: 0x28589c,
+        exposure: 0.98,
+        sky_mid_hex: 0x7c98be,
+        glow_strength: 0.82,
+        sky_horizon_sun_hex: 0xffb66c,
+        stars_strength: 0.0,
+        sky_horizon_away_hex: 0xbbaec8,
+        sky_glow_hex: 0xffa450,
+        fog_sun_hex: 0xeca86e,
+        fog_density: 2.1e-5,
+        fog_away_hex: 0x94a2be,
+        valley_mist_density: 0.00038,
+        hemi_sky_hex: 0x84a8d4,
+        hemi_scale: 0.38,
+        valley_mist_scale_h_m: 105.0,
+        hemi_ground_hex: 0x6e5a46,
+        ground_fill_ao: 0.80,
+        cloud_silver_strength: 0.82,
+        cloud_lit_hex: 0xffc888,
+        bloom_strength: 0.25,
+        cloud_shade_hex: 0x6b789c,
+        contrast: 1.08,
+    },
+    // 4: Crisp Morning / Afternoon (22 deg)
+    LookDevKeyframe {
+        elev_deg: 22.0,
+        sun_hex: 0xffe8c4,
+        sun_intensity: 2.48,
+        sun_visible: 1.0,
+        sky_zenith_hex: 0x1b52aa,
+        exposure: 0.95,
+        sky_mid_hex: 0x3b82d4,
+        glow_strength: 0.42,
+        sky_horizon_sun_hex: 0xd4d2c8,
+        stars_strength: 0.0,
+        sky_horizon_away_hex: 0x82b4e4,
+        sky_glow_hex: 0xffdca8,
+        fog_sun_hex: 0xb4c2d0,
+        fog_density: 1.15e-5,
+        fog_away_hex: 0x6a9ad0,
+        valley_mist_density: 0.00014,
+        hemi_sky_hex: 0x609ae4,
+        hemi_scale: 0.34,
+        valley_mist_scale_h_m: 90.0,
+        hemi_ground_hex: 0x4c545a,
+        ground_fill_ao: 0.78,
+        cloud_silver_strength: 0.64,
+        cloud_lit_hex: 0xfff8ee,
+        bloom_strength: 0.22,
+        cloud_shade_hex: 0x7e9ec8,
+        contrast: 1.10,
+    },
+    // 5: High Noon (55 deg)
+    LookDevKeyframe {
+        elev_deg: 55.0,
+        sun_hex: 0xfff9f0,
+        sun_intensity: 2.60,
+        sun_visible: 1.0,
+        sky_zenith_hex: 0x164ca6,
+        exposure: 0.93,
+        sky_mid_hex: 0x2c78d6,
+        glow_strength: 0.28,
+        sky_horizon_sun_hex: 0xa8ccf0,
+        stars_strength: 0.0,
+        sky_horizon_away_hex: 0x78b2e8,
+        sky_glow_hex: 0xfff4dc,
+        fog_sun_hex: 0x9ec2e4,
+        fog_density: 0.95e-5,
+        fog_away_hex: 0x6296d2,
+        valley_mist_density: 0.00009,
+        hemi_sky_hex: 0x5492e6,
+        hemi_scale: 0.35,
+        valley_mist_scale_h_m: 80.0,
+        hemi_ground_hex: 0x48525c,
+        ground_fill_ao: 0.78,
+        cloud_silver_strength: 0.52,
+        cloud_lit_hex: 0xffffff,
+        bloom_strength: 0.21,
+        cloud_shade_hex: 0x82a4d0,
+        contrast: 1.11,
+    },
+];
+
+pub(crate) fn evaluate_lookdev(
+    solar_elevation_deg: f32,
+    overcast: f32,
+    humidity: f32,
+    dust: f32,
+    snow_cover: f32,
+    visibility_m: f32,
+    dark_quality: f32,
+) -> LookDevUniform {
+    let elev = solar_elevation_deg.clamp(-90.0, 90.0);
+    let oc = overcast.clamp(0.0, 1.0);
+    let hum = humidity.clamp(0.0, 1.0);
+    let dust_c = dust.clamp(0.0, 1.0);
+    let snow = snow_cover.clamp(0.0, 1.0);
+    let vis = visibility_m.clamp(120.0, 250_000.0);
+    let dark_q = dark_quality.clamp(0.0, 1.0);
+
+    // Locate bracketing solar elevation keyframes and smoothstep-interpolate.
+    let (a, b, t) = if elev <= LOOKDEV_KEYFRAMES[0].elev_deg {
+        (LOOKDEV_KEYFRAMES[0], LOOKDEV_KEYFRAMES[0], 0.0)
+    } else if elev >= LOOKDEV_KEYFRAMES[LOOKDEV_KEYFRAMES.len() - 1].elev_deg {
+        let last = LOOKDEV_KEYFRAMES[LOOKDEV_KEYFRAMES.len() - 1];
+        (last, last, 0.0)
+    } else {
+        let mut idx = 0;
+        while idx + 2 < LOOKDEV_KEYFRAMES.len() && elev > LOOKDEV_KEYFRAMES[idx + 1].elev_deg {
+            idx += 1;
+        }
+        let ka = LOOKDEV_KEYFRAMES[idx];
+        let kb = LOOKDEV_KEYFRAMES[idx + 1];
+        let lin = ((elev - ka.elev_deg) / (kb.elev_deg - ka.elev_deg).max(1e-4)).clamp(0.0, 1.0);
+        let smooth = lin * lin * (3.0 - 2.0 * lin);
+        (ka, kb, smooth)
+    };
+    let lerp = |x: f32, y: f32| x + (y - x) * t;
+
+    let sun_rgb_base = lookdev_lerp3(
+        lookdev_scale3(lookdev_hex(a.sun_hex), a.sun_intensity),
+        lookdev_scale3(lookdev_hex(b.sun_hex), b.sun_intensity),
+        t,
+    );
+    let sun_visible = lerp(a.sun_visible, b.sun_visible);
+    let mut sky_zenith = lookdev_lerp3(
+        lookdev_hex(a.sky_zenith_hex),
+        lookdev_hex(b.sky_zenith_hex),
+        t,
+    );
+    let mut sky_mid = lookdev_lerp3(lookdev_hex(a.sky_mid_hex), lookdev_hex(b.sky_mid_hex), t);
+    let mut sky_horizon_sun = lookdev_lerp3(
+        lookdev_hex(a.sky_horizon_sun_hex),
+        lookdev_hex(b.sky_horizon_sun_hex),
+        t,
+    );
+    let mut sky_horizon_away = lookdev_lerp3(
+        lookdev_hex(a.sky_horizon_away_hex),
+        lookdev_hex(b.sky_horizon_away_hex),
+        t,
+    );
+    let mut sky_glow = lookdev_lerp3(lookdev_hex(a.sky_glow_hex), lookdev_hex(b.sky_glow_hex), t);
+    let mut fog_sun = lookdev_lerp3(lookdev_hex(a.fog_sun_hex), lookdev_hex(b.fog_sun_hex), t);
+    let mut fog_away = lookdev_lerp3(lookdev_hex(a.fog_away_hex), lookdev_hex(b.fog_away_hex), t);
+    let hemi_scale = lerp(a.hemi_scale, b.hemi_scale);
+    let mut hemi_sky = lookdev_scale3(
+        lookdev_lerp3(lookdev_hex(a.hemi_sky_hex), lookdev_hex(b.hemi_sky_hex), t),
+        hemi_scale,
+    );
+    let mut hemi_ground = lookdev_scale3(
+        lookdev_lerp3(
+            lookdev_hex(a.hemi_ground_hex),
+            lookdev_hex(b.hemi_ground_hex),
+            t,
+        ),
+        hemi_scale * 0.65,
+    );
+    let mut cloud_lit = lookdev_lerp3(
+        lookdev_hex(a.cloud_lit_hex),
+        lookdev_hex(b.cloud_lit_hex),
+        t,
+    );
+    let mut cloud_shade = lookdev_lerp3(
+        lookdev_hex(a.cloud_shade_hex),
+        lookdev_hex(b.cloud_shade_hex),
+        t,
+    );
+
+    let mut glow_strength = lerp(a.glow_strength, b.glow_strength);
+    let stars_strength = lerp(a.stars_strength, b.stars_strength) * (1.0 - oc * 0.85);
+    let mut fog_density = lerp(a.fog_density, b.fog_density);
+    let mut valley_mist_density = lerp(a.valley_mist_density, b.valley_mist_density);
+    let valley_mist_scale_h_m =
+        lerp(a.valley_mist_scale_h_m, b.valley_mist_scale_h_m).clamp(65.0, 135.0);
+    let ground_fill_ao = lerp(a.ground_fill_ao, b.ground_fill_ao);
+    let cloud_silver_strength =
+        lerp(a.cloud_silver_strength, b.cloud_silver_strength) * (1.0 - oc * 0.72);
+    let bloom_strength = lerp(a.bloom_strength, b.bloom_strength);
+    let contrast = lerp(a.contrast, b.contrast);
+
+    // Night adaptation adds at most +0.28 at pristine dark sites while keeping
+    // daylight/golden/sunset exposure completely free of any haze crush.
+    let night_w = 1.0 - smoothstep_f32(-10.0, 2.0, elev);
+    let mut exposure = lerp(a.exposure, b.exposure) + 0.28 * dark_q * night_w;
+    // Cap snow exposure dip at -7% so alpine snowfields keep highlight nuance
+    // without crushing shadowed forests.
+    exposure *= 1.0 - 0.07 * snow;
+
+    // Climate modulation: overcast vs arid/desert vs humid fjord/alpine basins.
+    let day_energy = smoothstep_f32(-6.0, 10.0, elev);
+    let arid =
+        (smoothstep_f32(0.46, 0.16, hum) + dust_c * 0.55).clamp(0.0, 1.0) * (1.0 - oc * 0.75);
+
+    // Direct sun: overcast softens to 0.36x (never 0.18x mud!).
+    let sun_color = lookdev_scale3(sun_rgb_base, 1.0 + (0.36 - 1.0) * oc);
+    let bounce_rgb = lookdev_scale3(sun_color, 0.055 * sun_visible);
+
+    // Overcast lifts cool sky fill (+25%) and shifts dome/haze toward luminous
+    // Nordic silver-blue while guaranteeing cloud undersides stay luminous.
+    hemi_sky = lookdev_scale3(hemi_sky, 1.0 + 0.25 * oc);
+    hemi_ground = lookdev_scale3(hemi_ground, 1.0 + 0.12 * oc);
+    let oc_lum = 0.08 + 0.92 * day_energy;
+    let oc_zenith = lookdev_scale3(lookdev_hex(0x7890aa), oc_lum);
+    let oc_mid = lookdev_scale3(lookdev_hex(0x8aa2ba), oc_lum);
+    let oc_horiz = lookdev_scale3(lookdev_hex(0x9ab0c4), oc_lum);
+    let oc_blend = oc * 0.78;
+    sky_zenith = lookdev_lerp3(sky_zenith, oc_zenith, oc_blend);
+    sky_mid = lookdev_lerp3(sky_mid, oc_mid, oc_blend);
+    sky_horizon_sun = lookdev_lerp3(sky_horizon_sun, oc_horiz, oc_blend);
+    sky_horizon_away = lookdev_lerp3(sky_horizon_away, oc_horiz, oc_blend);
+    fog_sun = lookdev_lerp3(fog_sun, oc_horiz, oc_blend);
+    fog_away = lookdev_lerp3(fog_away, oc_horiz, oc_blend);
+    sky_glow = lookdev_lerp3(sky_glow, oc_horiz, oc_blend);
+    glow_strength *= 1.0 - oc * 0.82;
+    let min_cloud_shade = lookdev_scale3(lookdev_hex(0x6c788e), oc_lum);
+    cloud_shade = lookdev_lerp3(
+        cloud_shade,
+        lookdev_max3(cloud_shade, min_cloud_shade),
+        oc * 0.85,
+    );
+    cloud_lit = lookdev_lerp3(
+        cloud_lit,
+        lookdev_scale3(lookdev_hex(0xd4dde8), oc_lum),
+        oc * 0.55,
+    );
+
+    // Arid / desert climates: crisp deep cobalt zenith, warm sandstone apricot
+    // sunward haze, warm sandstone ground bounce hemisphere, minimal valley mist (0.00008).
+    // Humid alpine/fjord basins: rich valley mist up to 0.00075.
+    let arid_day = arid * day_energy;
+    sky_zenith = lookdev_lerp3(
+        sky_zenith,
+        lookdev_mul3(sky_zenith, [0.84, 0.94, 1.12]),
+        arid_day * 0.55,
+    );
+    let sandstone_fog = lookdev_scale3(lookdev_hex(0xf0c89a), day_energy);
+    fog_sun = lookdev_lerp3(fog_sun, sandstone_fog, arid_day * 0.38);
+    let sandstone_ground = lookdev_scale3(lookdev_hex(0x9a6d48), hemi_scale * (1.0 + 0.12 * oc));
+    hemi_ground = lookdev_lerp3(hemi_ground, sandstone_ground, arid_day * 0.65);
+
+    // Humid basins build mist strongly above ~70% RH only when meteorological
+    // visibility supports fog/mist; crisp high-visibility air (e.g. 60–80 km
+    // clear winter days at 85% RH) stays transparent instead of saturating to
+    // dense valley fog.
+    let humid_basin = smoothstep_f32(0.68, 0.95, hum);
+    let humidity_mist_scale = 0.42 + 0.40 * hum + 2.35 * humid_basin;
+    let vis_mist_gate = 1.0 - smoothstep_f32(18_000.0, 60_000.0, vis) * 0.78;
+    let vis_mist_cap = ((3.912 / vis) * 2.8).clamp(0.00012, 0.00075);
+    valley_mist_density = (valley_mist_density * humidity_mist_scale * vis_mist_gate)
+        .min(vis_mist_cap)
+        .clamp(0.00008, 0.00075);
+    valley_mist_density = valley_mist_density + (0.00008 - valley_mist_density) * arid;
+
+    let vis_extra = (3.912 / vis - 1.6e-5).max(0.0);
+    fog_density = (fog_density * (0.72 + 0.48 * hum) + vis_extra * 0.08).clamp(0.85e-5, 4.0e-5);
+    let clear_day = smoothstep_f32(10.0, 26.0, elev) * (1.0 - oc * 0.72);
+    let sunset_glow = smoothstep_f32(-6.5, -1.5, elev)
+        * (1.0 - smoothstep_f32(9.0, 20.0, elev))
+        * (1.0 - oc * 0.65);
+    let grade_sat = 1.04 + 0.08 * (clear_day + sunset_glow).clamp(0.0, 1.0);
+    let base_grade_lift = lookdev_lerp3([0.002, 0.006, 0.014], [0.001, 0.004, 0.012], clear_day);
+    let grade_lift = lookdev_lerp3(base_grade_lift, [0.0035, 0.0022, 0.0012], arid_day);
+    let grade_gain = lookdev_lerp3([1.018, 1.000, 0.972], [1.006, 1.001, 0.994], clear_day);
+
+    LookDevUniform {
+        sun_color_intensity: [sun_color[0], sun_color[1], sun_color[2], sun_visible],
+        sky_zenith: [sky_zenith[0], sky_zenith[1], sky_zenith[2], exposure],
+        sky_mid: [sky_mid[0], sky_mid[1], sky_mid[2], glow_strength],
+        sky_horizon_sun: [
+            sky_horizon_sun[0],
+            sky_horizon_sun[1],
+            sky_horizon_sun[2],
+            stars_strength,
+        ],
+        sky_horizon_away: [
+            sky_horizon_away[0],
+            sky_horizon_away[1],
+            sky_horizon_away[2],
+            oc,
+        ],
+        sky_glow: [
+            sky_glow[0],
+            sky_glow[1],
+            sky_glow[2],
+            elev.to_radians().sin(),
+        ],
+        fog_sun: [fog_sun[0], fog_sun[1], fog_sun[2], fog_density],
+        fog_away: [fog_away[0], fog_away[1], fog_away[2], valley_mist_density],
+        hemi_sky: [hemi_sky[0], hemi_sky[1], hemi_sky[2], valley_mist_scale_h_m],
+        hemi_ground: [
+            hemi_ground[0],
+            hemi_ground[1],
+            hemi_ground[2],
+            ground_fill_ao,
+        ],
+        bounce_color: [
+            bounce_rgb[0],
+            bounce_rgb[1],
+            bounce_rgb[2],
+            cloud_silver_strength,
+        ],
+        cloud_lit: [cloud_lit[0], cloud_lit[1], cloud_lit[2], bloom_strength],
+        cloud_shade: [cloud_shade[0], cloud_shade[1], cloud_shade[2], contrast],
+        grade_lift: [grade_lift[0], grade_lift[1], grade_lift[2], grade_sat],
+        grade_gain: [grade_gain[0], grade_gain[1], grade_gain[2], 1.0],
+    }
+}
+
+/// Applies urban-smog and desert-dust/haboob optical modulation onto an
+/// evaluated `LookDevUniform`. Clean air (`aerosol <= 0.14`) returns untouched
+/// so baseline keyframes and unit tests remain bit-identical.
+pub(crate) fn apply_lookdev_aerosol(
+    ld: &mut LookDevUniform,
+    aerosol: f32,
+    dust_fraction: f32,
+    humidity: f32,
+    solar_elevation_deg: f32,
+) {
+    let aod = aerosol.clamp(0.0, 1.0);
+    if aod <= 0.14 {
+        return;
+    }
+    let dust_f = dust_fraction.clamp(0.0, 1.0);
+    let hum = humidity.clamp(0.0, 1.0);
+    let day = smoothstep_f32(-6.0, 12.0, solar_elevation_deg);
+    if day <= 0.001 {
+        return;
+    }
+    let smog = smoothstep_f32(0.14, 0.55, aod * (1.0 - dust_f * 0.72));
+    let dust = smoothstep_f32(0.10, 0.50, aod * dust_f * (1.0 - hum * 0.60));
+    let load = (smog + dust).clamp(0.0, 1.0) * day;
+    if load <= 0.001 {
+        return;
+    }
+    let dust_share = dust / (smog + dust).max(1e-4);
+
+    let zenith_target = lookdev_lerp3(
+        lookdev_scale3(lookdev_hex(0x6e7884), day),
+        lookdev_scale3(lookdev_hex(0x9a7852), day),
+        dust_share,
+    );
+    let mid_target = lookdev_lerp3(
+        lookdev_scale3(lookdev_hex(0x9e8b74), day),
+        lookdev_scale3(lookdev_hex(0xc48b52), day),
+        dust_share,
+    );
+    let horizon_sun_target = lookdev_lerp3(
+        lookdev_scale3(lookdev_hex(0xdca062), day),
+        lookdev_scale3(lookdev_hex(0xe89448), day),
+        dust_share,
+    );
+    let horizon_away_target = lookdev_lerp3(
+        lookdev_scale3(lookdev_hex(0xa89278), day),
+        lookdev_scale3(lookdev_hex(0xc2844c), day),
+        dust_share,
+    );
+    let glow_target = lookdev_lerp3(
+        lookdev_scale3(lookdev_hex(0xf0aa58), day),
+        lookdev_scale3(lookdev_hex(0xff9c44), day),
+        dust_share,
+    );
+
+    let z_blend = load * (0.28 + 0.24 * dust_share);
+    let m_blend = load * (0.34 + 0.26 * dust_share);
+    let h_blend = load * (0.42 + 0.28 * dust_share);
+    let blend_rgb = |slot: &mut [f32; 4], target: [f32; 3], w: f32| {
+        let out = lookdev_lerp3([slot[0], slot[1], slot[2]], target, w);
+        slot[0] = out[0];
+        slot[1] = out[1];
+        slot[2] = out[2];
+    };
+    blend_rgb(&mut ld.sky_zenith, zenith_target, z_blend);
+    blend_rgb(&mut ld.sky_mid, mid_target, m_blend);
+    blend_rgb(&mut ld.sky_horizon_sun, horizon_sun_target, h_blend);
+    blend_rgb(&mut ld.sky_horizon_away, horizon_away_target, h_blend);
+    blend_rgb(&mut ld.sky_glow, glow_target, h_blend * 0.85);
+
+    let sun_tint = lookdev_lerp3([1.0, 0.84, 0.64], [1.0, 0.74, 0.44], dust_share);
+    let sun_atten = 1.0 - load * (0.24 + 0.18 * dust_share);
+    for ch in 0..3 {
+        ld.sun_color_intensity[ch] *= (1.0 + (sun_tint[ch] - 1.0) * load * 0.65) * sun_atten;
+    }
+    ld.sky_mid[3] = (ld.sky_mid[3] + load * (0.32 + 0.24 * dust_share)).min(1.65);
 }
 
 /// Independently switchable renderer presentation choices. Neither changes
@@ -1088,6 +1727,9 @@ struct SunShadowU {
     light_view_proj_1: [f32; 16],
     splits: [f32; 4],
     tuning: [f32; 4],
+    /// `[texel0_m, texel1_m, inv_depth0, inv_depth1]` for per-cascade
+    /// normal-offset and depth-precision shadow bias.
+    normal_bias: [f32; 4],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1206,9 +1848,12 @@ fn build_sun_shadow_cascades(
     let up = forward.cross(right).normalize();
     let altitude = camera_altitude_m.max(0.0);
     // Concentrate the first map on visible object-scale contact shadows;
-    // the second map retains kilometre-scale terrain coverage.
+    // the second map reaches across broad valleys for long mountain ridges.
     let near_end = (600.0 + altitude * 0.2).clamp(600.0, 1_800.0);
-    let far_end = (6_000.0 + altitude).clamp(6_000.0, 12_000.0);
+    // Scale far cascade smoothly with altitude so low-altitude urban views
+    // avoid rasterizing an 18 km city footprint into the far shadow map while
+    // high mountain / alpine views keep long valley ridges shadowed.
+    let far_end = (5_500.0 + altitude * 8.0).clamp(5_500.0, 32_000.0);
     let slices = [(0.05, near_end), (near_end * 0.82, far_end)];
     let tan_half_fov = (fov_y * 0.5).tan();
     let camera_to_world = view_rot.inverse();
@@ -1246,7 +1891,7 @@ fn build_sun_shadow_cascades(
         // Include a long upstream/downstream interval for low-Sun casters.
         // XY projection remains the tight receiver bound, so this does not
         // admit unrelated terrain beside the view slice.
-        let depth_extent_m = radius_m + (slice_far * 1.5).max(6_000.0);
+        let depth_extent_m = radius_m + (slice_far * 2.0).max(10_000.0);
         SunShadowCascade {
             light_view_proj: sun_shadow_matrix(
                 center_camera_relative,
@@ -1353,18 +1998,35 @@ fn sun_shadow_cascade_mask_for_updates(
     mask
 }
 
+fn sun_shadow_forced_refresh_mask(
+    rendered: &[Option<SunShadowCascade>; SUN_SHADOW_CASCADES],
+    desired: &[SunShadowCascade; SUN_SHADOW_CASCADES],
+) -> u8 {
+    let mut mask = 0u8;
+    for index in 0..SUN_SHADOW_CASCADES {
+        let needs = match rendered[index] {
+            None => true,
+            Some(rendered) => {
+                rendered.center_ecef.distance(desired[index].center_ecef)
+                    > desired[index].radius_m * 0.15
+                    || rendered.forward.dot(desired[index].forward) < 0.999_96
+                    || (rendered.radius_m - desired[index].radius_m).abs()
+                        > desired[index].radius_m * 0.10
+            }
+        };
+        if needs {
+            mask |= 1 << index;
+        }
+    }
+    mask
+}
+
+#[cfg(test)]
 fn sun_shadow_requires_full_refresh(
     rendered: &[Option<SunShadowCascade>; SUN_SHADOW_CASCADES],
     desired: &[SunShadowCascade; SUN_SHADOW_CASCADES],
 ) -> bool {
-    rendered.iter().zip(desired).any(|(rendered, desired)| {
-        let Some(rendered) = rendered else {
-            return true;
-        };
-        rendered.center_ecef.distance(desired.center_ecef) > desired.radius_m * 0.15
-            || rendered.forward.dot(desired.forward) < 0.999_96
-            || (rendered.radius_m - desired.radius_m).abs() > desired.radius_m * 0.10
-    })
+    sun_shadow_forced_refresh_mask(rendered, desired) != 0
 }
 
 fn select_sun_shadow_updates(
@@ -1375,28 +2037,28 @@ fn select_sun_shadow_updates(
     update_frame: u64,
     dynamic_near_caster: bool,
 ) -> u8 {
-    if !active_last_frame || sun_shadow_requires_full_refresh(rendered, desired) {
-        0b11
-    } else {
-        let mut dirty = 0u8;
-        for index in 0..SUN_SHADOW_CASCADES {
-            let projection_changed = rendered[index].is_none_or(|rendered| {
-                sun_shadow_projection_requires_refresh(&rendered, &desired[index])
-            });
-            if projection_changed || caster_dirty_mask & (1 << index) != 0 {
-                dirty |= 1 << index;
-            }
-        }
-        if dynamic_near_caster {
-            dirty |= 0b01;
-        }
-        let eligible = match update_frame % 8 {
-            0 | 2 | 4 | 6 => 0b01,
-            7 => 0b10,
-            _ => 0,
-        };
-        dirty & eligible
+    if !active_last_frame {
+        return 0b11;
     }
+    let forced = sun_shadow_forced_refresh_mask(rendered, desired);
+    let mut dirty = 0u8;
+    for index in 0..SUN_SHADOW_CASCADES {
+        let projection_changed = rendered[index].is_none_or(|rendered| {
+            sun_shadow_projection_requires_refresh(&rendered, &desired[index])
+        });
+        if projection_changed || caster_dirty_mask & (1 << index) != 0 {
+            dirty |= 1 << index;
+        }
+    }
+    if dynamic_near_caster {
+        dirty |= 0b01;
+    }
+    let eligible = match update_frame % 8 {
+        0 | 2 | 4 | 6 => 0b01,
+        7 => 0b10,
+        _ => 0,
+    };
+    forced | (dirty & eligible)
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -1666,12 +2328,12 @@ fn flora_candidate_target(topology: FloraTopology, lod: FloraLod) -> u32 {
 
 fn flora_active_candidates(archetype: vearth_gen::flora::FloraArchetype, lod: FloraLod) -> u32 {
     use vearth_gen::flora::FloraArchetype::{FlowerCrop, MeadowWildflowers, OrnamentalBed};
-    if lod == FloraLod::Distant
-        && matches!(archetype, FlowerCrop | OrnamentalBed | MeadowWildflowers)
+    if matches!(archetype, FlowerCrop | OrnamentalBed | MeadowWildflowers) && lod != FloraLod::Close
     {
-        // Flower fields retain their authored 12-cluster distribution while
-        // sharing the padded distant draw with ground-aligned annual crops.
-        12
+        // All flower archetypes at Middle, Coarse, and Distant LODs render the
+        // unified 4x4 terrain-hugging continuous botanical canopy grid,
+        // aligning with the 5x5 ground heightfield with zero LOD snap.
+        CROP_DISTANT_GRID_EDGE.pow(2)
     } else {
         flora_candidate_target(flora_topology(archetype), lod)
     }
@@ -2144,6 +2806,151 @@ pub struct ChunkGpu {
     has_calibration_landmark: bool,
     has_fragment_feedback: bool,
     has_rare_surface: bool,
+    is_terrain_only: bool,
+    arch_only: bool,
+    /// Unique monotonic ID for this resident GPU chunk, used to key the
+    /// demand-allocated LRU virtual `TerrainMaterialAtlas`.
+    chunk_uid: u64,
+    /// True when this `is_terrain_only` chunk is eligible for top-down XZ
+    /// virtual material atlas baking (non-sheer-cliff, `L11..=L19`, unit tile XZ).
+    terrain_atlas_eligible: bool,
+    /// True when this batch was emitted exclusively as `material::WATER`
+    /// with `face != 7` (rendered in the dedicated physical water pass,
+    /// skipped in sun shadows and the opaque world pass).
+    is_water_batch: bool,
+    /// True when `is_water_batch` is uniformly deep open ocean (`water_class == 1`,
+    /// `optics_class == 3`, optical depth >= 40 m), eligible for `OPEN_OCEAN_FAST`.
+    is_deep_open_ocean_batch: bool,
+    /// True when this batch was emitted exclusively as `material::WATER`
+    /// with `face == 7` (animated 3D waterfall curtains, spray veils, and
+    /// plunge mist cards rendered after the dedicated physical water pass).
+    is_waterfall_batch: bool,
+    /// Sampled geodetic water-surface altitude (metres) for `is_water_batch`,
+    /// avoiding AABB chord sag when selecting the dominant planar reflection plane.
+    water_altitude_m: f64,
+    /// Metric surface area (m^2) for `is_water_batch`, used for accurate
+    /// screen-coverage gating of planar reflections.
+    water_area_m2: f32,
+}
+
+fn vertices_within_unit_tile_xz(vertices: &TerrainVertices) -> bool {
+    let check = |x: f32, z: f32| (-0.05..=32.05).contains(&x) && (-0.05..=32.05).contains(&z);
+    match vertices {
+        TerrainVertices::Packed(v) => v.iter().all(|vert| {
+            let full = vert.to_full();
+            check(full.pos[0], full.pos[2])
+        }),
+        TerrainVertices::Full(v) => v.iter().all(|vert| check(vert.pos[0], vert.pos[2])),
+    }
+}
+
+fn is_water_surface_batch(vertices: &TerrainVertices, has_calibration_landmark: bool) -> bool {
+    if has_calibration_landmark {
+        return false;
+    }
+    let len = vertices.len();
+    if len == 0 {
+        return false;
+    }
+    let calibration_tag = u32::from(vearth_gen::landmarks::CALIBRATION_MATERIAL_FLAG) << 5;
+    let is_water_surface_at = |index: usize| -> bool {
+        let face_ao = match vertices {
+            TerrainVertices::Packed(v) => v[index].to_full().face_ao,
+            TerrainVertices::Full(v) => v[index].face_ao,
+        };
+        let mat = (((face_ao & !calibration_tag) >> 5) & 255) as u8;
+        mat == vearth_gen::material::WATER && (face_ao & 7) != 7
+    };
+    let probes = [0, len / 3, (2 * len) / 3, len - 1];
+    probes.into_iter().all(is_water_surface_at)
+}
+
+fn is_deep_open_ocean_batch(
+    vertices: &TerrainVertices,
+    has_calibration_landmark: bool,
+    is_water_batch: bool,
+) -> bool {
+    if !is_water_batch || has_calibration_landmark {
+        return false;
+    }
+    let len = vertices.len();
+    if len == 0 {
+        return false;
+    }
+    let calibration_tag = u32::from(vearth_gen::landmarks::CALIBRATION_MATERIAL_FLAG) << 5;
+    // Stay strictly above water_surface.wgsl's 39.5 m ocean coastal surf/shelf
+    // probe cap so steep coastal cliffs and shallow beaches never switch to the
+    // open-ocean fast path mid-surf.
+    let deep_depth_u8 = vearth_gen::encode_optical_depth_u8(40.0);
+    let check = |index: usize| -> bool {
+        let (face_ao, alpha) = match vertices {
+            TerrainVertices::Packed(v) => {
+                let full = v[index].to_full();
+                (full.face_ao, full.rgba[3])
+            }
+            TerrainVertices::Full(v) => (v[index].face_ao, v[index].rgba[3]),
+        };
+        let clean = face_ao & !calibration_tag;
+        let mat = ((clean >> 5) & 255) as u8;
+        let water_class = (clean >> 13) & 3;
+        let optics_class = (clean >> 3) & 3;
+        mat == vearth_gen::material::WATER
+            && (clean & 7) != 7
+            && water_class == 1
+            && optics_class == 3
+            && alpha >= deep_depth_u8
+    };
+    if len <= 256 {
+        (0..len).all(check)
+    } else {
+        let step = (len / 32).max(1);
+        (0..len).step_by(step).all(check) && check(len - 1)
+    }
+}
+
+fn is_waterfall_surface_batch(vertices: &TerrainVertices, has_calibration_landmark: bool) -> bool {
+    if has_calibration_landmark {
+        return false;
+    }
+    let len = vertices.len();
+    if len == 0 {
+        return false;
+    }
+    let calibration_tag = u32::from(vearth_gen::landmarks::CALIBRATION_MATERIAL_FLAG) << 5;
+    let is_waterfall_at = |index: usize| -> bool {
+        let face_ao = match vertices {
+            TerrainVertices::Packed(v) => v[index].to_full().face_ao,
+            TerrainVertices::Full(v) => v[index].face_ao,
+        };
+        let mat = (((face_ao & !calibration_tag) >> 5) & 255) as u8;
+        mat == vearth_gen::material::WATER && (face_ao & 7) == 7
+    };
+    let probes = [0, len / 3, (2 * len) / 3, len - 1];
+    probes.into_iter().all(is_waterfall_at)
+}
+
+fn sample_water_surface_altitude_m(vertices: &TerrainVertices, model: DMat4) -> f64 {
+    let len = vertices.len();
+    if len == 0 {
+        return 0.0;
+    }
+    let probes = [0, len / 3, (2 * len) / 3, len - 1];
+    let mut sum = 0.0;
+    let mut count = 0.0;
+    for index in probes {
+        let pos = match vertices {
+            TerrainVertices::Packed(v) => v[index].to_full().pos,
+            TerrainVertices::Full(v) => v[index].pos,
+        };
+        let ecef = model.transform_point3(DVec3::from_array(pos.map(f64::from)));
+        if ecef.is_finite() && ecef.length_squared() > 1.0e12 {
+            let normal = vearth_core::ellipsoid::geodetic_normal(ecef);
+            let surface_pt = vearth_core::ellipsoid::surface_point_along(ecef);
+            sum += (ecef - surface_pt).dot(normal);
+            count += 1.0;
+        }
+    }
+    if count > 0.0 { sum / count } else { 0.0 }
 }
 
 struct MaterialRangeCounts {
@@ -3046,9 +3853,17 @@ pub struct CellGpu {
     pub chunks: Vec<ChunkGpu>,
     lights: Option<NightLightGpu>,
     trees: Vec<TreeInstanceGpu>,
+    trees_bound: Option<(DVec3, f64)>,
+    impostor_handle: Option<crate::tree_impostor::ImpostorArenaHandle>,
+    impostor_profiles_mask: u64,
+    ground_cover_handle: Option<crate::ground_cover::GroundCoverArenaHandle>,
+    ground_cover_bound: Option<(DVec3, f64)>,
     /// CPU-resident immutable descriptors used to build procedural flora draws.
     flora: Vec<FloraCell>,
     flora_frame: Option<FloraFrameGpu>,
+    /// Conservative ECEF bounding sphere of all non-water, non-detail,
+    /// non-landmark chunks in this cell for fast planar extra-draw rejection.
+    planar_extra_bound: Option<(DVec3, f64)>,
 }
 
 #[derive(Clone, Copy)]
@@ -3058,6 +3873,7 @@ struct TreeInstanceGpu {
     origin: DVec3,
     height_m: f32,
     color_scale: f32,
+    rnd: f32,
 }
 
 struct TreeAssetGpu {
@@ -3362,16 +4178,26 @@ struct DrawAdmission {
     dropped_player: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum WorldSurfaceSpec {
+    General,
+    TerrainOnly,
+    TerrainBaked,
+    ArchOnly,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct ArenaBatch {
     opaque: bool,
     rare_surfaces: bool,
+    spec: WorldSurfaceSpec,
     packed: bool,
     indices_u16: bool,
     landmark: bool,
     page: usize,
     command_start: usize,
     command_count: u32,
+    min_distance_sq: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3384,9 +4210,9 @@ struct ShadowArenaBatch {
     command_count: u32,
 }
 
-/// Landmark pipeline, rare-surface shading, packed vertices, u16 indices and
-/// arena page. One group shares a pipeline family and vertex/index buffers.
-type WorldGroupKey = (bool, bool, bool, bool, usize);
+/// Landmark pipeline, rare-surface shading, specialization (`General` /
+/// `TerrainOnly` / `ArchOnly`), packed vertices, u16 indices and arena page.
+type WorldGroupKey = (bool, bool, WorldSurfaceSpec, bool, bool, usize);
 
 #[derive(Clone, Copy)]
 struct WorldDrawRange<'a> {
@@ -3397,6 +4223,10 @@ struct WorldDrawRange<'a> {
     first_index: u32,
     index_count: u32,
     base_vertex: i32,
+    distance_sq: f64,
+    fade: f32,
+    bound_center: DVec3,
+    bound_radius: f64,
 }
 
 fn submitted_material_indices(draws: &[WorldDrawRange<'_>]) -> MaterialIndexCounts {
@@ -3501,6 +4331,10 @@ fn append_index_draw_ranges<'a>(
             first_index,
             index_count,
             base_vertex: 0,
+            distance_sq: 0.0,
+            fade: 1.0,
+            bound_center: chunk.bound_center,
+            bound_radius: chunk.bound_radius,
         });
         return;
     }
@@ -3510,6 +4344,8 @@ fn append_index_draw_ranges<'a>(
             continue;
         }
         let offset = first_index + range.first_index;
+        let rc = DVec3::from_array(range.bounds.center_ecef);
+        let rr = range.bounds.radius_m;
         // Neighboring visible spans can share one command. This preserves
         // index order and never bridges a rejected spatial range.
         if out.len() > first_draw
@@ -3517,6 +4353,21 @@ fn append_index_draw_ranges<'a>(
             && last.first_index + last.index_count == offset
         {
             last.index_count += range.index_count;
+            // Expand bounding sphere to enclose both merged ranges.
+            let delta = rc - last.bound_center;
+            let dist = delta.length();
+            if dist + rr > last.bound_radius {
+                if dist + last.bound_radius <= rr {
+                    last.bound_center = rc;
+                    last.bound_radius = rr;
+                } else {
+                    let new_r = 0.5 * (dist + last.bound_radius + rr);
+                    if dist > 1e-6 {
+                        last.bound_center += delta * ((new_r - last.bound_radius) / dist);
+                    }
+                    last.bound_radius = new_r;
+                }
+            }
         } else {
             out.push(WorldDrawRange {
                 chunk,
@@ -3526,6 +4377,10 @@ fn append_index_draw_ranges<'a>(
                 first_index: offset,
                 index_count: range.index_count,
                 base_vertex: 0,
+                distance_sq: 0.0,
+                fade: 1.0,
+                bound_center: rc,
+                bound_radius: rr,
             });
         }
     }
@@ -3536,15 +4391,18 @@ fn build_world_indirect_batches(
     command_capacity: usize,
     full_stride: u64,
     packed_stride: u64,
+    cam_pos: DVec3,
 ) -> (
     Vec<wgpu::util::DrawIndexedIndirectArgs>,
+    Vec<crate::hiz_cull::WorldDrawBoundGpu>,
     Vec<ArenaBatch>,
     u64,
 ) {
     let mut commands = Vec::with_capacity(command_capacity);
+    let mut bounds = Vec::with_capacity(command_capacity);
     let mut batches: Vec<ArenaBatch> = Vec::with_capacity(grouped.len());
     let mut opaque_indices = 0;
-    for ((landmark, rare_surfaces, packed, indices_u16, page), draws) in grouped {
+    for ((landmark, rare_surfaces, spec, packed, indices_u16, page), draws) in grouped {
         let first_batch = batches.len();
         let stride = if packed { packed_stride } else { full_stride };
         let index_stride = if indices_u16 { 2 } else { 4 };
@@ -3559,6 +4417,17 @@ fn build_world_indirect_batches(
                     + draw.base_vertex,
                 first_instance: draw.slot,
             });
+            let rel = draw.bound_center - cam_pos;
+            let always_visible = u32::from(!draw.opaque_pipeline || landmark);
+            bounds.push(crate::hiz_cull::WorldDrawBoundGpu {
+                center_radius: [
+                    rel.x as f32,
+                    rel.y as f32,
+                    rel.z as f32,
+                    draw.bound_radius as f32,
+                ],
+                flags_pad: [always_visible, 0, 0, 0],
+            });
             opaque_indices += u64::from(draw.index_count) * u64::from(draw.opaque_pipeline);
             // Pipeline eligibility cannot reorder commands: only consecutive
             // runs inside the existing page/format group may be combined.
@@ -3567,21 +4436,24 @@ fn build_world_indirect_batches(
                 && last.opaque == draw.opaque_pipeline
             {
                 last.command_count += 1;
+                last.min_distance_sq = last.min_distance_sq.min(draw.distance_sq);
             } else {
                 batches.push(ArenaBatch {
                     opaque: draw.opaque_pipeline,
                     rare_surfaces,
+                    spec,
                     packed,
                     indices_u16,
                     landmark,
                     page,
                     command_start,
                     command_count: 1,
+                    min_distance_sq: draw.distance_sq,
                 });
             }
         }
     }
-    (commands, batches, opaque_indices)
+    (commands, bounds, batches, opaque_indices)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3589,6 +4461,66 @@ struct LightArenaBatch {
     page: usize,
     command_start: usize,
     command_count: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WaterArenaBatch {
+    opaque: bool,
+    ocean_fast: bool,
+    packed: bool,
+    indices_u16: bool,
+    page: usize,
+    command_start: usize,
+    command_count: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PlanarArenaBatch {
+    opaque: bool,
+    packed: bool,
+    indices_u16: bool,
+    page: usize,
+    command_start: usize,
+    command_count: u32,
+    min_distance_sq: f64,
+}
+
+const PLANAR_MIN_TOP_M: f64 = 2.0;
+const PLANAR_LOW_TOP_M: f64 = 180.0;
+const PLANAR_LOW_MAX_DIST_M: f64 = 4_600.0;
+const PLANAR_PEAK_MAX_DIST_M: f64 = 11_000.0;
+const PLANAR_MIN_ANGULAR_RADIUS: f64 = 0.011;
+const PLANAR_MIN_ANGULAR_RADIUS_SQ: f64 = PLANAR_MIN_ANGULAR_RADIUS * PLANAR_MIN_ANGULAR_RADIUS;
+const PLANAR_OPAQUE_CLEARANCE_M: f64 = 0.75;
+
+/// Classifies a chunk for the planar reflection pass. Returns `None` when the
+/// chunk is below/hugging the water plane, beyond the reflection distance cap,
+/// or too small in the downsampled planar buffer. Returns `Some(true)` when
+/// the chunk is fully opaque (`fade == 1.0`) and strictly above the waterline
+/// clip margin, qualifying for discard-free `fs_planar_opaque` Early-Z/HSR.
+fn classify_planar_chunk(
+    signed_center: f64,
+    bound_radius: f64,
+    dist_sq: f64,
+    fade: f32,
+) -> Option<bool> {
+    let top_above_plane = signed_center + bound_radius;
+    if !(top_above_plane >= PLANAR_MIN_TOP_M) {
+        return None;
+    }
+    let max_dist = if top_above_plane < PLANAR_LOW_TOP_M {
+        PLANAR_LOW_MAX_DIST_M
+    } else {
+        PLANAR_PEAK_MAX_DIST_M
+    };
+    if dist_sq > max_dist * max_dist {
+        return None;
+    }
+    if bound_radius * bound_radius < PLANAR_MIN_ANGULAR_RADIUS_SQ * dist_sq {
+        return None;
+    }
+    let opaque = fade == 1.0 && signed_center - bound_radius > PLANAR_OPAQUE_CLEARANCE_M;
+    Some(opaque)
 }
 
 /// Reserve scarce draw slots for the on-screen player, then fill the rest
@@ -3640,11 +4572,23 @@ fn effective_light_fades(cell: CellId, alpha: f32, draws: &HashMap<CellId, f32>)
 pub(crate) struct GpuTimings {
     pub(crate) total_ms: f64,
     pub(crate) shadow_ms: f64,
+    pub(crate) sky_env_ms: f64,
+    pub(crate) planar_refl_ms: f64,
     pub(crate) world_ms: f64,
+    pub(crate) depth_resolve_ms: f64,
     pub(crate) flora_ms: Option<f64>,
     pub(crate) atmosphere_ms: f64,
+    pub(crate) gtao_ms: f64,
+    pub(crate) water_prep_ms: f64,
+    pub(crate) cloud_march_ms: f64,
+    pub(crate) cloud_composite_ms: f64,
     pub(crate) cloud_ms: f64,
+    pub(crate) water_ms: f64,
+    pub(crate) waterfall_ms: f64,
     pub(crate) precipitation_ms: f64,
+    pub(crate) volumetric_ms: f64,
+    pub(crate) taa_ms: f64,
+    pub(crate) bloom_ms: f64,
     pub(crate) tonemap_ms: f64,
 }
 
@@ -3683,13 +4627,14 @@ fn accept_gpu_timing(
     completed: Option<&mut GpuTimingBatch>,
     frame_id: u64,
     ticks: [u64; GPU_QUERY_COUNT as usize],
+    active_mask: u32,
     period_ns: f64,
 ) {
     let newer = frame_id > *latest_frame_id;
     if !newer && completed.is_none() {
         return;
     }
-    let Some(timings) = decode_gpu_timings(ticks, period_ns) else {
+    let Some(timings) = decode_gpu_timings(ticks, active_mask, period_ns) else {
         return;
     };
     if newer {
@@ -3710,36 +4655,67 @@ fn accept_gpu_timing(
 // Reject reversed timestamps after a device reset or malformed readback.
 fn decode_gpu_timings(
     ticks: [u64; GPU_QUERY_COUNT as usize],
+    active_mask: u32,
     period_ns: f64,
 ) -> Option<GpuTimings> {
-    if !period_ns.is_finite() || period_ns <= 0.0 {
+    if !period_ns.is_finite() || period_ns <= 0.0 || active_mask == 0 {
         return None;
     }
-    let shadow_ticks =
-        ticks[SHADOW_END_QUERY as usize].checked_sub(ticks[SHADOW_BEGIN_QUERY as usize])?;
-    let world_ticks =
-        ticks[WORLD_END_QUERY as usize].checked_sub(ticks[WORLD_BEGIN_QUERY as usize])?;
-    let atmosphere_ticks =
-        ticks[ATMOSPHERE_END_QUERY as usize].checked_sub(ticks[ATMOSPHERE_BEGIN_QUERY as usize])?;
-    let cloud_ticks =
-        ticks[CLOUD_END_QUERY as usize].checked_sub(ticks[CLOUD_BEGIN_QUERY as usize])?;
-    let precipitation_ticks = ticks[PRECIPITATION_END_QUERY as usize]
-        .checked_sub(ticks[PRECIPITATION_BEGIN_QUERY as usize])?;
-    let tone_ticks =
-        ticks[TONEMAP_END_QUERY as usize].checked_sub(ticks[TONEMAP_BEGIN_QUERY as usize])?;
-    let total_ticks =
-        ticks[TONEMAP_END_QUERY as usize].checked_sub(ticks[SHADOW_BEGIN_QUERY as usize])?;
+    let pair_ticks = |pair: usize| -> Option<u64> {
+        if active_mask & (1u32 << pair) == 0 {
+            return Some(0);
+        }
+        ticks[pair * 2 + 1].checked_sub(ticks[pair * 2])
+    };
+    let shadow_ticks = pair_ticks(SHADOW_PAIR)?;
+    let planar_refl_ticks = pair_ticks(PLANAR_REFL_PAIR)?;
+    let world_ticks = pair_ticks(WORLD_PAIR)?;
+    let atmosphere_ticks = pair_ticks(ATMOSPHERE_PAIR)?;
+    let gtao_ticks = pair_ticks(GTAO_PAIR)?;
+    let water_prep_ticks = pair_ticks(WATER_PREP_PAIR)?;
+    let cloud_march_ticks = pair_ticks(CLOUD_MARCH_PAIR)?;
+    let water_ticks = pair_ticks(WATER_PAIR)?;
+    let waterfall_ticks = pair_ticks(WATERFALL_PAIR)?;
+    let cloud_composite_ticks = pair_ticks(CLOUD_COMPOSITE_PAIR)?;
+    let precipitation_ticks = pair_ticks(PRECIPITATION_PAIR)?;
+    let volumetric_ticks = pair_ticks(VOLUMETRIC_PAIR)?;
+    let taa_ticks = pair_ticks(TAA_PAIR)?;
+    let bloom_ticks = pair_ticks(BLOOM_PAIR)?;
+    let tone_ticks = pair_ticks(TONEMAP_PAIR)?;
+    let sky_env_ticks = pair_ticks(SKY_ENV_PAIR)?;
+    let depth_resolve_ticks = pair_ticks(DEPTH_RESOLVE_PAIR)?;
+    let first_tick = (0..GPU_TIMING_PAIR_COUNT)
+        .filter(|&pair| active_mask & (1u32 << pair) != 0)
+        .map(|pair| ticks[pair * 2])
+        .min()?;
+    let last_tick = (0..GPU_TIMING_PAIR_COUNT)
+        .filter(|&pair| active_mask & (1u32 << pair) != 0)
+        .map(|pair| ticks[pair * 2 + 1])
+        .max()?;
+    let total_ticks = last_tick.checked_sub(first_tick)?;
     let to_ms = |duration: u64| duration as f64 * period_ns * 1e-6;
     Some(GpuTimings {
         total_ms: to_ms(total_ticks),
         shadow_ms: to_ms(shadow_ticks),
+        sky_env_ms: to_ms(sky_env_ticks),
+        planar_refl_ms: to_ms(planar_refl_ticks),
         world_ms: to_ms(world_ticks),
+        depth_resolve_ms: to_ms(depth_resolve_ticks),
         // Apple GPUs expose pass boundaries, so flora sharing the world pass
         // has no independently measurable interval.
         flora_ms: None,
         atmosphere_ms: to_ms(atmosphere_ticks),
-        cloud_ms: to_ms(cloud_ticks),
+        gtao_ms: to_ms(gtao_ticks),
+        water_prep_ms: to_ms(water_prep_ticks),
+        cloud_march_ms: to_ms(cloud_march_ticks),
+        cloud_composite_ms: to_ms(cloud_composite_ticks),
+        cloud_ms: to_ms(cloud_march_ticks.saturating_add(cloud_composite_ticks)),
+        water_ms: to_ms(water_ticks),
+        waterfall_ms: to_ms(waterfall_ticks),
         precipitation_ms: to_ms(precipitation_ticks),
+        volumetric_ms: to_ms(volumetric_ticks),
+        taa_ms: to_ms(taa_ticks),
+        bloom_ms: to_ms(bloom_ticks),
         tonemap_ms: to_ms(tone_ticks),
     })
 }
@@ -3800,6 +4776,7 @@ struct GpuTimingSlot {
     readback: wgpu::Buffer,
     state: Arc<AtomicU8>,
     frame_id: u64,
+    active_mask: u32,
 }
 
 /// A small asynchronous readback ring. A busy ring drops instrumentation for
@@ -3845,6 +4822,7 @@ impl GpuTiming {
                 }),
                 state: Arc::new(AtomicU8::new(TIMING_IDLE)),
                 frame_id: 0,
+                active_mask: 0,
             })
             .collect();
         Some(GpuTiming {
@@ -3885,6 +4863,7 @@ impl GpuTiming {
                 .is_ok()
             {
                 slot.frame_id = self.next_frame_id;
+                slot.active_mask = 0;
                 self.next_frame_id += 1;
                 self.next_slot = (index + 1) % self.slots.len();
                 return Some(index);
@@ -3928,6 +4907,7 @@ impl GpuTiming {
                         completed.as_mut(),
                         slot.frame_id,
                         ticks,
+                        slot.active_mask,
                         self.timestamp_period_ns,
                     );
                     slot.state.store(TIMING_IDLE, Ordering::Release);
@@ -3982,7 +4962,7 @@ impl FloraSuppressionReason {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FloraRendererStats {
     /// CPU-resident descriptors, including cells outside the visible cut.
     pub resident_cells: usize,
@@ -4028,6 +5008,42 @@ pub struct FloraRendererStats {
     /// CPU time for culling, deterministic budget admission, packing, and
     /// topology/LOD grouping.
     pub cpu_preparation_ms: f64,
+}
+
+impl Default for FloraRendererStats {
+    fn default() -> Self {
+        Self {
+            resident_cells: 0,
+            visible_cells: 0,
+            visible_by_lod: [0; FloraLod::COUNT],
+            visible_by_archetype: [0; vearth_gen::flora::FloraArchetype::COUNT],
+            visible_by_calendar: [0; vearth_gen::flora::CultivationCalendar::COUNT],
+            visible_by_crop: [0; vearth_gen::agriculture_catalog::CROP_TREATMENTS.len()],
+            visible_by_registry: [0; vearth_gen::flower_destinations::FLOWER_DESTINATION_COUNT],
+            inferred_by_archetype: [0; vearth_gen::flora::FloraArchetype::COUNT],
+            glyphs: 0,
+            glyphs_by_lod: [0; FloraLod::COUNT],
+            glyph_budget: 0,
+            triangles: 0,
+            triangles_by_lod: [0; FloraLod::COUNT],
+            estimated_occupied_glyphs: 0.0,
+            estimated_flower_heads: 0.0,
+            estimated_crop_clusters: 0.0,
+            estimated_crop_plant_equivalents: 0.0,
+            nearest_visible_m: 0.0,
+            farthest_visible_m: 0.0,
+            draw_calls: 0,
+            admitted_instances: 0,
+            instance_upload_bytes: 0,
+            instance_upload_budget_bytes: 0,
+            cells_suppressed_by_glyph_budget: 0,
+            cells_suppressed_by_triangle_budget: 0,
+            cells_suppressed_by_upload_budget: 0,
+            suppression_reason: FloraSuppressionReason::default(),
+            curated_destination_matches: 0,
+            cpu_preparation_ms: 0.0,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -4078,6 +5094,12 @@ pub struct FrameStats {
     pub tree_instancing_active: bool,
     /// Exact bytes written to the dedicated per-tree storage buffer.
     pub tree_instance_upload_bytes: usize,
+    /// Submitted 8-view distant tree impostor instances and bytes uploaded this frame.
+    pub submitted_tree_impostors: usize,
+    pub impostor_upload_bytes: usize,
+    /// Submitted procedural ground-cover tufts/boulders and bytes uploaded this frame.
+    pub submitted_ground_cover_instances: usize,
+    pub ground_cover_upload_bytes: usize,
     /// Independent night-light cell draws submitted/dropped at their own
     /// capacity boundary. A non-zero drop is a failed visual-continuity
     /// invariant even when the opaque world remains within its draw cap.
@@ -4115,22 +5137,45 @@ pub struct FrameStats {
     /// Timing slot issued for this render. Join a future completed sample with
     /// this ID; neither ID is a presentation or replay frame number.
     pub gpu_timing_issued_id: Option<u64>,
-    /// Latest asynchronously collected GPU duration spanning world,
-    /// atmosphere, and tone-map passes. `None` means timestamps are
-    /// unsupported or not ready yet.
+    /// Latest asynchronously collected GPU duration spanning active passes.
+    /// `None` means timestamps are unsupported or not ready yet.
     pub gpu_total_ms: Option<f64>,
     /// Latest asynchronously collected Sun-shadow depth-pass duration.
     pub gpu_shadow_ms: Option<f64>,
-    /// Latest asynchronously collected sky preparation and combined world/flora duration.
+    /// Latest asynchronously collected sky environment cubemap update duration.
+    pub gpu_sky_env_ms: Option<f64>,
+    /// Latest asynchronously collected quarter-res planar water reflection duration.
+    pub gpu_planar_refl_ms: Option<f64>,
+    /// Latest asynchronously collected combined world/flora render-pass duration.
     pub gpu_world_ms: Option<f64>,
+    /// Latest asynchronously collected MSAA world depth-resolve duration.
+    pub gpu_depth_resolve_ms: Option<f64>,
     /// Unavailable independently: procedural flora is included in `gpu_world_ms`.
     pub gpu_flora_ms: Option<f64>,
     /// Latest asynchronously collected atmosphere render-pass duration.
     pub gpu_atmosphere_ms: Option<f64>,
-    /// Latest asynchronously collected global cloud-shell duration.
+    /// Latest asynchronously collected half-res GTAO + contact shadows duration.
+    pub gpu_gtao_ms: Option<f64>,
+    /// Latest asynchronously collected water depth snapshot + Hi-Z pyramid duration.
+    pub gpu_water_prep_ms: Option<f64>,
+    /// Latest asynchronously collected cloud march + half-res history resolve duration.
+    pub gpu_cloud_march_ms: Option<f64>,
+    /// Latest asynchronously collected full-res cloud upscale/composite duration.
+    pub gpu_cloud_composite_ms: Option<f64>,
+    /// Latest asynchronously collected global cloud-shell duration (march + resolve + composite).
     pub gpu_cloud_ms: Option<f64>,
+    /// Latest asynchronously collected dedicated physical water pass duration.
+    pub gpu_water_ms: Option<f64>,
+    /// Latest asynchronously collected animated 3D waterfalls pass duration.
+    pub gpu_waterfall_ms: Option<f64>,
     /// Latest asynchronously collected near-precipitation duration.
     pub gpu_precipitation_ms: Option<f64>,
+    /// Latest asynchronously collected quarter-res volumetric god-rays duration.
+    pub gpu_volumetric_ms: Option<f64>,
+    /// Latest asynchronously collected TAA compute resolve duration.
+    pub gpu_taa_ms: Option<f64>,
+    /// Latest asynchronously collected HDR bloom pyramid duration.
+    pub gpu_bloom_ms: Option<f64>,
     /// Latest asynchronously collected tone-map, grading, and saturation duration.
     pub gpu_tonemap_ms: Option<f64>,
     /// Mesh uploads since the preceding render call.
@@ -4160,23 +5205,153 @@ pub struct FrameStats {
     pub triangles: u64,
 }
 
+const BLOOM_MIPS: usize = 5;
+
+struct BloomTargets {
+    _textures: [wgpu::Texture; BLOOM_MIPS],
+    views: [wgpu::TextureView; BLOOM_MIPS],
+    prefilter_bgs: [wgpu::BindGroup; 2],
+    mip_bgs: [wgpu::BindGroup; BLOOM_MIPS],
+}
+
+/// Half-resolution GTAO + screen-space contact shadow compute & apply targets.
+struct GtaoTargets {
+    _raw_tex: wgpu::Texture,
+    _tex: wgpu::Texture,
+    width: u32,
+    height: u32,
+    compute_bg: wgpu::BindGroup,
+    blur_bg: wgpu::BindGroup,
+    apply_bg: wgpu::BindGroup,
+}
+
+/// Quarter-resolution volumetric god-ray / crepuscular light shaft targets.
+struct VolumetricTargets {
+    _raw_tex: wgpu::Texture,
+    _tex: wgpu::Texture,
+    width: u32,
+    height: u32,
+    rays_bg: wgpu::BindGroup,
+    blur_bg: wgpu::BindGroup,
+    apply_bg: wgpu::BindGroup,
+}
+
+const TAA_HALTON_SAMPLES: usize = 8;
+const AMBIENT_MOTE_INSTANCES: u32 = 256;
+const AMBIENT_BIRD_INSTANCES: u32 = 32;
+const AMBIENT_LIFE_MAX_ALT_M: f64 = 1_800.0;
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct TaaUniform {
+    unjittered_view_proj: [f32; 16],
+    prev_unjittered_view_proj: [f32; 16],
+    inv_jittered_view_proj: [f32; 16],
+    /// xyz = current camera ECEF - previous camera ECEF, w = history_valid (1.0 or 0.0)
+    camera_to_prev_valid: [f32; 4],
+    /// xy = current NDC jitter, zw = 1.0 / width, 1.0 / height
+    jitter_inv_size: [f32; 4],
+}
+
+#[derive(Clone, Copy)]
+struct TaaHistoryState {
+    camera_ecef: DVec3,
+    view_rot: DMat4,
+    unjittered_view_proj: DMat4,
+}
+
+/// Full-resolution ping-pong history targets for 1080p history-clamped TAA.
+struct TaaTargets {
+    _history_textures: [wgpu::Texture; 2],
+    history_views: [wgpu::TextureView; 2],
+    resolve_bgs: [wgpu::BindGroup; 2],
+    read_index: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct AmbientLifeUniform {
+    /// xyz = local East unit vector in ECEF, w = solar_alt_rad
+    east_solar: [f32; 4],
+    /// xyz = local North unit vector in ECEF, w = local_agl_m
+    north_agl: [f32; 4],
+    /// xyz = local Up unit vector in ECEF, w = mote_land_density [0..1]
+    up_mote_density: [f32; 4],
+    /// xyz = camera ECEF modulo 4096 m, w = cam_alt_m modulo 22 m
+    cam_mod_alt: [f32; 4],
+    /// x = local_agl_m (for bird band placement), y = time_s, zw = reserved
+    params: [f32; 4],
+}
+
+fn halton_radical_inverse(mut index: u32, base: u32) -> f64 {
+    let mut f = 1.0_f64;
+    let mut r = 0.0_f64;
+    let base_f = f64::from(base);
+    while index > 0 {
+        f /= base_f;
+        r += f * f64::from(index % base);
+        index /= base;
+    }
+    r
+}
+
+/// Halton(2, 3) sub-pixel projection jitter centered to `[-0.5, +0.5]` px.
+#[cfg_attr(not(test), allow(dead_code))]
+fn taa_halton_jitter_px(frame_index: u32) -> [f64; 2] {
+    let sample = (frame_index % TAA_HALTON_SAMPLES as u32) + 1;
+    [
+        halton_radical_inverse(sample, 2) - 0.5,
+        halton_radical_inverse(sample, 3) - 0.5,
+    ]
+}
+
+/// Per-viewport opaque scene snapshots, 7-mip conservative Hi-Z pyramid, and
+/// half-resolution planar reflection targets for the dedicated physical water pass.
+struct WaterTargets {
+    scene_color_tex: wgpu::Texture,
+    scene_color_view: wgpu::TextureView,
+    _scene_depth_tex: wgpu::Texture,
+    scene_depth_view: wgpu::TextureView,
+    depth_copy_bg: wgpu::BindGroup,
+    _scene_hiz_tex: wgpu::Texture,
+    scene_hiz_view: wgpu::TextureView,
+    hiz_width: u32,
+    hiz_height: u32,
+    hiz_mip_count: u32,
+    hiz_base_bg: wgpu::BindGroup,
+    hiz_down_bgs: Vec<(u32, u32, wgpu::BindGroup)>,
+    _planar_refl_tex: wgpu::Texture,
+    planar_refl_view: wgpu::TextureView,
+    planar_refl_mip0_view: wgpu::TextureView,
+    planar_down_bgs: Vec<(u32, u32, wgpu::BindGroup)>,
+    _planar_refl_depth_tex: wgpu::Texture,
+    planar_refl_depth_view: wgpu::TextureView,
+    dummy_scene_bg: wgpu::BindGroup,
+    cloud_scene_bgs: [Option<(wgpu::TextureView, wgpu::BindGroup)>; 2],
+}
+
 /// Cached full-resolution linear-light target and its tone-map binding.
 /// Rebuilt when render dimensions or the caller's depth attachment change.
 struct HdrTarget {
     multisample: Option<crate::world_aa::Targets>,
     width: u32,
     height: u32,
-    _texture: wgpu::Texture,
+    display_width: u32,
+    display_height: u32,
+    texture: wgpu::Texture,
     view: wgpu::TextureView,
-    tone_bg: wgpu::BindGroup,
+    water: WaterTargets,
+    gtao: GtaoTargets,
+    volumetric: VolumetricTargets,
+    taa: TaaTargets,
+    bloom: BloomTargets,
+    tone_bgs: [wgpu::BindGroup; 2],
     depth: wgpu::TextureView,
 }
 
 struct SunShadowResources {
     _texture: wgpu::Texture,
     layer_views: [wgpu::TextureView; SUN_SHADOW_CASCADES],
-    _timing_texture: wgpu::Texture,
-    timing_view: wgpu::TextureView,
     receiver_buf: wgpu::Buffer,
     receiver_bg: wgpu::BindGroup,
     pass_bufs: [wgpu::Buffer; SUN_SHADOW_CASCADES],
@@ -4208,7 +5383,7 @@ fn create_sun_shadow_receiver_layout(device: &wgpu::Device) -> wgpu::BindGroupLa
         entries: &[
             wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
+                visibility: wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
                 ty: wgpu::BindingType::Texture {
                     sample_type: wgpu::TextureSampleType::Depth,
                     view_dimension: wgpu::TextureViewDimension::D2Array,
@@ -4218,13 +5393,13 @@ fn create_sun_shadow_receiver_layout(device: &wgpu::Device) -> wgpu::BindGroupLa
             },
             wgpu::BindGroupLayoutEntry {
                 binding: 1,
-                visibility: wgpu::ShaderStages::FRAGMENT,
+                visibility: wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                 count: None,
             },
             wgpu::BindGroupLayoutEntry {
                 binding: 2,
-                visibility: wgpu::ShaderStages::FRAGMENT,
+                visibility: wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
@@ -4282,24 +5457,6 @@ fn create_sun_shadow_resources(
             array_layer_count: Some(1),
         })
     });
-    // Timestamp query pairs need a render pass even on frames where no
-    // cascade updates. Keep that pass isolated from both cached depth layers
-    // and full-resolution HDR targets.
-    let timing_texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("Sun shadow timing sentinel"),
-        size: wgpu::Extent3d {
-            width: 1,
-            height: 1,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::R8Unorm,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        view_formats: &[],
-    });
-    let timing_view = timing_texture.create_view(&wgpu::TextureViewDescriptor::default());
     let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
         label: Some("Sun shadow comparison sampler"),
         address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -4315,6 +5472,7 @@ fn create_sun_shadow_resources(
         light_view_proj_1: DMat4::IDENTITY.to_cols_array().map(|value| value as f32),
         splits: [0.0; 4],
         tuning: [1.0 / SUN_SHADOW_RESOLUTION as f32, 0.0, 0.0, 0.0],
+        normal_bias: [0.0; 4],
     };
     let receiver_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("Sun shadow receiver uniform"),
@@ -4415,7 +5573,7 @@ fn create_sun_shadow_resources(
         stencil: Default::default(),
         bias: wgpu::DepthBiasState {
             constant: 2,
-            slope_scale: 2.0,
+            slope_scale: 2.5,
             clamp: 0.0,
         },
     };
@@ -4489,8 +5647,6 @@ fn create_sun_shadow_resources(
     SunShadowResources {
         _texture: texture,
         layer_views,
-        _timing_texture: timing_texture,
-        timing_view,
         receiver_buf,
         receiver_bg,
         pass_bufs,
@@ -4768,6 +5924,8 @@ pub struct Renderer {
     landmark_pipeline: wgpu::RenderPipeline,
     packed_landmark_pipeline: wgpu::RenderPipeline,
     tree_pipeline: wgpu::RenderPipeline,
+    tree_impostors: crate::tree_impostor::TreeImpostorSystem,
+    ground_cover: crate::ground_cover::GroundCoverSystem,
     flora_pipeline: wgpu::RenderPipeline,
     sun_shadows: SunShadowResources,
     night_pipeline: wgpu::RenderPipeline,
@@ -4783,6 +5941,65 @@ pub struct Renderer {
     post_buf: wgpu::Buffer,
     post_bg: wgpu::BindGroup,
     hdr: Option<HdrTarget>,
+    bloom_bgl: wgpu::BindGroupLayout,
+    bloom_prefilter_pipeline: wgpu::RenderPipeline,
+    bloom_downsample_pipeline: wgpu::RenderPipeline,
+    bloom_upsample_pipeline: wgpu::RenderPipeline,
+    gtao_compute_bgl: wgpu::BindGroupLayout,
+    gtao_blur_bgl: wgpu::BindGroupLayout,
+    gtao_apply_bgl: wgpu::BindGroupLayout,
+    gtao_compute_pipeline: wgpu::ComputePipeline,
+    gtao_blur_pipeline: wgpu::ComputePipeline,
+    gtao_apply_pipeline: wgpu::RenderPipeline,
+    volumetric_rays_bgl: wgpu::BindGroupLayout,
+    volumetric_blur_bgl: wgpu::BindGroupLayout,
+    volumetric_apply_bgl: wgpu::BindGroupLayout,
+    volumetric_rays_pipeline: wgpu::ComputePipeline,
+    volumetric_blur_pipeline: wgpu::ComputePipeline,
+    volumetric_apply_pipeline: wgpu::RenderPipeline,
+    taa_buf: wgpu::Buffer,
+    taa_bgl: wgpu::BindGroupLayout,
+    taa_pipeline: wgpu::ComputePipeline,
+    taa_history: Option<TaaHistoryState>,
+    taa_frame_index: u32,
+    taa_jitter_enabled: bool,
+    ambient_life_buf: wgpu::Buffer,
+    ambient_life_bg: wgpu::BindGroup,
+    ambient_motes_pipeline: wgpu::RenderPipeline,
+    ambient_birds_pipeline: wgpu::RenderPipeline,
+    _water_ripples_tex: wgpu::Texture,
+    water_ripples_view: wgpu::TextureView,
+    _water_foam_tex: wgpu::Texture,
+    water_foam_view: wgpu::TextureView,
+    _water_dummy_cloud_tex: wgpu::Texture,
+    water_dummy_cloud_view: wgpu::TextureView,
+    water_linear_clamp_samp: wgpu::Sampler,
+    water_linear_repeat_samp: wgpu::Sampler,
+    water_frame_buf: wgpu::Buffer,
+    water_inv_planar_vp_buf: wgpu::Buffer,
+    water_depth_copy_bgl: wgpu::BindGroupLayout,
+    water_depth_copy_pipeline: wgpu::RenderPipeline,
+    water_hiz_base_bgl: wgpu::BindGroupLayout,
+    water_hiz_down_bgl: wgpu::BindGroupLayout,
+    water_hiz_base_pipeline: wgpu::ComputePipeline,
+    water_hiz_down_pipeline: wgpu::ComputePipeline,
+    water_planar_down_bgl: wgpu::BindGroupLayout,
+    water_planar_down_pipeline: wgpu::ComputePipeline,
+    water_planar_bg: wgpu::BindGroup,
+    water_planar_sky_pipeline: wgpu::RenderPipeline,
+    water_planar_full_pipeline: wgpu::RenderPipeline,
+    water_planar_packed_pipeline: wgpu::RenderPipeline,
+    water_planar_opaque_full_pipeline: wgpu::RenderPipeline,
+    water_planar_opaque_packed_pipeline: wgpu::RenderPipeline,
+    water_scene_bgl: wgpu::BindGroupLayout,
+    water_full_pipeline: wgpu::RenderPipeline,
+    water_packed_pipeline: wgpu::RenderPipeline,
+    water_opaque_full_pipeline: wgpu::RenderPipeline,
+    water_opaque_packed_pipeline: wgpu::RenderPipeline,
+    water_ocean_fast_full_pipeline: wgpu::RenderPipeline,
+    water_ocean_fast_packed_pipeline: wgpu::RenderPipeline,
+    waterfall_full_pipeline: wgpu::RenderPipeline,
+    waterfall_packed_pipeline: wgpu::RenderPipeline,
     _grade_lut_texture: wgpu::Texture,
     grade_lut_view: wgpu::TextureView,
     grade_sampler: wgpu::Sampler,
@@ -4802,8 +6019,17 @@ pub struct Renderer {
     atmo_lut_view: wgpu::TextureView,
     atmo_lut_sampler: wgpu::Sampler,
     sky_model_buf: wgpu::Buffer,
+    lookdev_buf: wgpu::Buffer,
     sky_environment: crate::sky_environment::SkyEnvironment,
     cloud_shadows: crate::cloud_shadows::CloudShadows,
+    aerial_lut: crate::aerial_lut::AerialLut,
+    water_prepass: crate::water_prepass::WaterPrepass,
+    planar_feedback_gate: crate::water_reflection::PlanarFeedbackGate,
+    world_hiz_culler: crate::hiz_cull::WorldHizCuller,
+    terrain_atlas: crate::terrain_atlas::TerrainMaterialAtlas,
+    next_chunk_uid: u64,
+    hiz_depth_gen: u64,
+    hiz_scene_dirty: bool,
     _climate_texture: wgpu::Texture,
     climate_view: wgpu::TextureView,
     climate_sampler: wgpu::Sampler,
@@ -4836,12 +6062,20 @@ pub struct Renderer {
     buffer_uploads: BufferUploadStaging,
     indirect_buf: wgpu::Buffer,
     light_indirect_buf: wgpu::Buffer,
+    planar_indirect_buf: Option<wgpu::Buffer>,
     indirect_first_instance: bool,
     resident: ResidentGpuStore,
-    tree_assets: HashMap<TreeProfileId, TreeAssetState>,
-    tree_asset_users: HashMap<TreeProfileId, usize>,
+    tree_assets: [Option<TreeAssetState>; vearth_gen::vegetation::TREE_PROFILE_COUNT],
+    tree_asset_users: [usize; vearth_gen::vegetation::TREE_PROFILE_COUNT],
     tree_asset_requests: mpsc::Sender<TreeProfileId>,
     tree_asset_results: mpsc::Receiver<BuiltTreeAsset>,
+    uniforms_scratch: Vec<u8>,
+    tree_uniforms_scratch: Vec<u8>,
+    shadow_models_scratch: Vec<ShadowModelU>,
+    planar_main_visible_scratch: HashSet<(CellId, usize)>,
+    planar_grouped_scratch:
+        BTreeMap<(bool, bool, bool, usize), Vec<(f64, wgpu::util::DrawIndexedIndirectArgs)>>,
+    planar_indirect_commands_scratch: Vec<wgpu::util::DrawIndexedIndirectArgs>,
     player_parts: Vec<PlayerPartGpu>,
     mesh_stats: GpuMeshStats,
     pending_uploads: GpuUploadStats,
@@ -4890,20 +6124,20 @@ fn live_tree_instance(instance: TreeInstance) -> TreeInstanceGpu {
         origin,
         height_m: instance.height_m,
         color_scale: near_tree_color_scale(instance.profile, instance.seed),
+        rnd: ((instance.seed >> 40) as f32) / 16_777_216.0,
     }
 }
 
-fn live_tree_model(instance: &TreeInstanceGpu, asset: &TreeAssetGpu) -> (DMat4, f64) {
-    let scale =
-        (f64::from(instance.height_m) / f64::from(asset.height_m.max(0.1))).clamp(0.35, 2.2);
-    (
-        DMat4::from_cols(
-            (instance.basis.x_axis * scale).extend(0.0),
-            (instance.basis.y_axis * scale).extend(0.0),
-            (instance.basis.z_axis * scale).extend(0.0),
-            instance.origin.extend(1.0),
-        ),
-        scale,
+fn live_tree_scale(instance: &TreeInstanceGpu, asset: &TreeAssetGpu) -> f64 {
+    (f64::from(instance.height_m) / f64::from(asset.height_m.max(0.1))).clamp(0.35, 2.2)
+}
+
+fn live_tree_model_with_scale(instance: &TreeInstanceGpu, scale: f64) -> DMat4 {
+    DMat4::from_cols(
+        (instance.basis.x_axis * scale).extend(0.0),
+        (instance.basis.y_axis * scale).extend(0.0),
+        (instance.basis.z_axis * scale).extend(0.0),
+        instance.origin.extend(1.0),
     )
 }
 
@@ -4929,14 +6163,14 @@ fn tree_lod_assignments(projected_height_px: f64) -> ([TreeLodAssignment; 2], us
             2,
         )
     };
-    if projected_height_px >= 165.0 {
+    if projected_height_px >= 230.0 {
         steady(0)
-    } else if projected_height_px > 135.0 {
-        transition(0, 135.0, 165.0)
-    } else if projected_height_px >= 50.0 {
+    } else if projected_height_px > 185.0 {
+        transition(0, 185.0, 230.0)
+    } else if projected_height_px >= 65.0 {
         steady(1)
-    } else if projected_height_px > 40.0 {
-        transition(1, 40.0, 50.0)
+    } else if projected_height_px > 50.0 {
+        transition(1, 50.0, 65.0)
     } else {
         steady(2)
     }
@@ -5012,6 +6246,7 @@ fn admit_tree_cells(
     accepted
 }
 
+#[cfg(test)]
 fn distinct_tree_instance_count(instances: impl IntoIterator<Item = (CellId, usize)>) -> usize {
     instances.into_iter().collect::<HashSet<_>>().len()
 }
@@ -5034,6 +6269,36 @@ fn near_tree_blend(distance_m: f64) -> f32 {
         / (NEAR_TREE_FADE_OUTER_M - NEAR_TREE_FADE_INNER_M))
         .clamp(0.0, 1.0) as f32;
     t * t * (3.0 - 2.0 * t)
+}
+
+fn impostor_tree_blend(distance_m: f64) -> f32 {
+    let t = ((IMPOSTOR_TREE_OUTER_M - distance_m) / (IMPOSTOR_TREE_OUTER_M - IMPOSTOR_TREE_INNER_M))
+        .clamp(0.0, 1.0) as f32;
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn ground_cover_shader_source() -> String {
+    [
+        DERIVATIVES_IN_BRANCHES,
+        include_str!("lookdev_uniform.wgsl"),
+        include_str!("aerial_perspective.wgsl"),
+        include_str!("cloud_shadow_common.wgsl"),
+        include_str!("cloud_shadow_sample.wgsl"),
+        include_str!("ground_cover.wgsl"),
+    ]
+    .join("\n")
+}
+
+fn tree_impostor_shader_source() -> String {
+    [
+        DERIVATIVES_IN_BRANCHES,
+        include_str!("lookdev_uniform.wgsl"),
+        include_str!("aerial_perspective.wgsl"),
+        include_str!("cloud_shadow_common.wgsl"),
+        include_str!("cloud_shadow_sample.wgsl"),
+        include_str!("tree_impostor.wgsl"),
+    ]
+    .join("\n")
 }
 
 fn landmark_delta_ecef(value: vearth_gen::landmarks::CalibrationOverride) -> DMat4 {
@@ -5152,12 +6417,55 @@ fn highrise_shader_profiles() -> String {
 
 /// Fragment options for world-surface pipelines. World meshes never carry
 /// vehicle materials, so that shader path is always compiled out. Only chunks
-/// flagged `has_rare_surface` need the rare-surface paths.
-fn world_fragment_options(rare_surfaces: bool) -> wgpu::PipelineCompilationOptions<'static> {
-    const RARE: &[(&str, f64)] = &[("VEHICLE_SURFACES", 0.0), ("RARE_SURFACES", 1.0)];
-    const COMMON: &[(&str, f64)] = &[("VEHICLE_SURFACES", 0.0), ("RARE_SURFACES", 0.0)];
+/// flagged `has_rare_surface` need the rare-surface paths; pure natural-ground
+/// opaque chunks specialize `TERRAIN_ONLY = true`.
+fn world_fragment_options(
+    rare_surfaces: bool,
+    spec: WorldSurfaceSpec,
+) -> wgpu::PipelineCompilationOptions<'static> {
+    const RARE: &[(&str, f64)] = &[
+        ("VEHICLE_SURFACES", 0.0),
+        ("RARE_SURFACES", 1.0),
+        ("TERRAIN_ONLY", 0.0),
+        ("ARCH_ONLY", 0.0),
+    ];
+    const RARE_ARCH: &[(&str, f64)] = &[
+        ("VEHICLE_SURFACES", 0.0),
+        ("RARE_SURFACES", 1.0),
+        ("TERRAIN_ONLY", 0.0),
+        ("ARCH_ONLY", 1.0),
+    ];
+    const COMMON: &[(&str, f64)] = &[
+        ("VEHICLE_SURFACES", 0.0),
+        ("RARE_SURFACES", 0.0),
+        ("TERRAIN_ONLY", 0.0),
+        ("ARCH_ONLY", 0.0),
+    ];
+    const TERRAIN: &[(&str, f64)] = &[
+        ("VEHICLE_SURFACES", 0.0),
+        ("RARE_SURFACES", 0.0),
+        ("TERRAIN_ONLY", 1.0),
+        ("ARCH_ONLY", 0.0),
+    ];
+    const ARCH: &[(&str, f64)] = &[
+        ("VEHICLE_SURFACES", 0.0),
+        ("RARE_SURFACES", 0.0),
+        ("TERRAIN_ONLY", 0.0),
+        ("ARCH_ONLY", 1.0),
+    ];
     wgpu::PipelineCompilationOptions {
-        constants: if rare_surfaces { RARE } else { COMMON },
+        constants: if rare_surfaces {
+            match spec {
+                WorldSurfaceSpec::ArchOnly => RARE_ARCH,
+                _ => RARE,
+            }
+        } else {
+            match spec {
+                WorldSurfaceSpec::General => COMMON,
+                WorldSurfaceSpec::TerrainOnly | WorldSurfaceSpec::TerrainBaked => TERRAIN,
+                WorldSurfaceSpec::ArchOnly => ARCH,
+            }
+        },
         ..Default::default()
     }
 }
@@ -5168,10 +6476,51 @@ struct SurfacePipelines {
     opaque: wgpu::RenderPipeline,
     packed_feedback: wgpu::RenderPipeline,
     packed_opaque: wgpu::RenderPipeline,
+    terrain_full: Option<wgpu::RenderPipeline>,
+    terrain_packed: Option<wgpu::RenderPipeline>,
+    terrain_baked_full: Option<wgpu::RenderPipeline>,
+    terrain_baked_packed: Option<wgpu::RenderPipeline>,
+    arch_full: Option<wgpu::RenderPipeline>,
+    arch_packed: Option<wgpu::RenderPipeline>,
 }
 
 impl SurfacePipelines {
-    fn select(&self, packed: bool, opaque: bool) -> &wgpu::RenderPipeline {
+    fn select(&self, packed: bool, opaque: bool, spec: WorldSurfaceSpec) -> &wgpu::RenderPipeline {
+        if opaque {
+            match (spec, packed) {
+                (WorldSurfaceSpec::TerrainBaked, true) => {
+                    if let Some(pipeline) = &self.terrain_baked_packed {
+                        return pipeline;
+                    }
+                }
+                (WorldSurfaceSpec::TerrainBaked, false) => {
+                    if let Some(pipeline) = &self.terrain_baked_full {
+                        return pipeline;
+                    }
+                }
+                (WorldSurfaceSpec::TerrainOnly, true) => {
+                    if let Some(pipeline) = &self.terrain_packed {
+                        return pipeline;
+                    }
+                }
+                (WorldSurfaceSpec::TerrainOnly, false) => {
+                    if let Some(pipeline) = &self.terrain_full {
+                        return pipeline;
+                    }
+                }
+                (WorldSurfaceSpec::ArchOnly, true) => {
+                    if let Some(pipeline) = &self.arch_packed {
+                        return pipeline;
+                    }
+                }
+                (WorldSurfaceSpec::ArchOnly, false) => {
+                    if let Some(pipeline) = &self.arch_full {
+                        return pipeline;
+                    }
+                }
+                (WorldSurfaceSpec::General, _) => {}
+            }
+        }
         match (packed, opaque) {
             (false, false) => &self.feedback,
             (false, true) => &self.opaque,
@@ -5192,6 +6541,7 @@ fn world_shader_source() -> String {
     [
         DERIVATIVES_IN_BRANCHES,
         highrise_profiles.as_str(),
+        include_str!("lookdev_uniform.wgsl"),
         include_str!("sky_palette.wgsl"),
         include_str!("water.wgsl"),
         include_str!("sky_environment_common.wgsl"),
@@ -5199,6 +6549,7 @@ fn world_shader_source() -> String {
         include_str!("construction_material.wgsl"),
         include_str!("terrain_material.wgsl"),
         include_str!("aerial_perspective.wgsl"),
+        include_str!("aerial_lut_sample.wgsl"),
         include_str!("cloud_shadow_common.wgsl"),
         include_str!("cloud_shadow_sample.wgsl"),
         include_str!("shader.wgsl"),
@@ -5224,6 +6575,7 @@ fn world_shader_source_with_interface(interface: WorldInterface) -> String {
 fn atmosphere_shader_source() -> String {
     [
         DERIVATIVES_IN_BRANCHES,
+        include_str!("lookdev_uniform.wgsl"),
         include_str!("aerial_perspective.wgsl"),
         include_str!("cloud_common.wgsl"),
         include_str!("cloud_shadow_common.wgsl"),
@@ -5231,6 +6583,426 @@ fn atmosphere_shader_source() -> String {
         include_str!("solar_optics.wgsl"),
         include_str!("sky_palette.wgsl"),
         include_str!("atmosphere.wgsl"),
+    ]
+    .join("\n")
+}
+
+fn water_surface_shader_source() -> String {
+    [
+        DERIVATIVES_IN_BRANCHES,
+        include_str!("lookdev_uniform.wgsl"),
+        include_str!("sky_environment_common.wgsl"),
+        include_str!("sky_environment_sample.wgsl"),
+        include_str!("aerial_perspective.wgsl"),
+        include_str!("cloud_shadow_common.wgsl"),
+        include_str!("cloud_shadow_sample.wgsl"),
+        include_str!("water_surface.wgsl"),
+    ]
+    .join("\n")
+}
+
+fn waterfall_shader_source() -> String {
+    [
+        DERIVATIVES_IN_BRANCHES,
+        include_str!("lookdev_uniform.wgsl"),
+        include_str!("aerial_perspective.wgsl"),
+        include_str!("cloud_shadow_common.wgsl"),
+        include_str!("cloud_shadow_sample.wgsl"),
+        include_str!("waterfall.wgsl"),
+    ]
+    .join("\n")
+}
+
+fn volumetric_light_shader_source() -> String {
+    [
+        include_str!("volumetric_light.wgsl"),
+        include_str!("lookdev_uniform.wgsl"),
+        include_str!("cloud_shadow_common.wgsl"),
+        include_str!("cloud_shadow_sample.wgsl"),
+    ]
+    .join("\n")
+}
+
+const WATER_DEPTH_COPY_WGSL: &str = r#"
+@group(0) @binding(0) var src_depth_tex: texture_depth_2d;
+
+@vertex
+fn vs_depth_copy(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+    let x = f32(i32(vi & 1u) * 4 - 1);
+    let y = f32(i32(vi >> 1u) * 4 - 1);
+    return vec4<f32>(x, y, 0.5, 1.0);
+}
+
+@fragment
+fn fs_depth_copy(@builtin(position) pos: vec4<f32>) -> @builtin(frag_depth) f32 {
+    let dims = vec2<i32>(textureDimensions(src_depth_tex));
+    let px = clamp(vec2<i32>(pos.xy), vec2<i32>(0), dims - vec2<i32>(1));
+    return textureLoad(src_depth_tex, px, 0);
+}
+"#;
+
+const WATER_PLANAR_WGSL: &str = r#"
+struct Globals {
+    view_proj: mat4x4<f32>,
+    sun_dir: vec4<f32>,
+    moon_dir: vec4<f32>,
+    ambient: vec4<f32>,
+    inv_view_proj: mat4x4<f32>,
+    planet_center: vec4<f32>,
+    viewport: vec4<f32>,
+    sky: vec4<f32>,
+    horizon_glow_0: vec4<f32>,
+    horizon_glow_1: vec4<f32>,
+    weather0: vec4<f32>,
+    weather1: vec4<f32>,
+    wind: vec4<f32>,
+    surface: vec4<f32>,
+    weather2: vec4<f32>,
+    weather3: vec4<f32>,
+    weather4: vec4<f32>,
+    weather5: vec4<f32>,
+    weather6: vec4<f32>,
+    wind_low: vec4<f32>,
+    wind_mid: vec4<f32>,
+    wind_upper: vec4<f32>,
+    prev_view_proj: mat4x4<f32>,
+    camera_to_prev: vec4<f32>,
+    temporal: vec4<f32>,
+    material_origin: vec4<f32>,
+    aerial_sunward: vec4<f32>,
+    aerial_side: vec4<f32>,
+    aerial_away: vec4<f32>,
+    cloud_drift: vec4<f32>,
+};
+
+struct TerrainU {
+    model: mat4x4<f32>,
+    bx: vec4<f32>,
+    by: vec4<f32>,
+    bz: vec4<f32>,
+    fade: vec4<f32>,
+};
+
+struct WaterFrameUniform {
+    planar_view_proj: mat4x4<f32>,
+    plane_origin_enabled: vec4<f32>,
+    plane_normal_pad: vec4<f32>,
+    screen_params: vec4<f32>,
+    hiz_params: vec4<f32>,
+};
+
+struct SunShadow {
+    light_view_proj_0: mat4x4<f32>,
+    light_view_proj_1: mat4x4<f32>,
+    splits: vec4<f32>,
+    tuning: vec4<f32>,
+    normal_bias: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> g: Globals;
+@group(1) @binding(0) var<storage, read> chunks: array<TerrainU>;
+@group(2) @binding(0) var<uniform> water_frame: WaterFrameUniform;
+@group(2) @binding(1) var<uniform> inv_planar_vp: mat4x4<f32>;
+@group(3) @binding(0) var sun_shadow_tex: texture_depth_2d_array;
+@group(3) @binding(1) var sun_shadow_samp: sampler_comparison;
+@group(3) @binding(2) var<uniform> sun_shadow: SunShadow;
+
+struct PlanarSkyOut {
+    @invariant @builtin(position) clip: vec4<f32>,
+    @location(0) ndc: vec2<f32>,
+};
+
+@vertex
+fn vs_planar_sky(@builtin(vertex_index) vi: u32) -> PlanarSkyOut {
+    var out: PlanarSkyOut;
+    let x = f32(i32(vi & 1u) * 4 - 1);
+    let y = f32(i32(vi >> 1u) * 4 - 1);
+    out.clip = vec4<f32>(x, y, 0.0, 1.0);
+    out.ndc = vec2<f32>(x, y);
+    return out;
+}
+
+@fragment
+fn fs_planar_sky(in: PlanarSkyOut) -> @location(0) vec4<f32> {
+    let p_near = inv_planar_vp * vec4<f32>(in.ndc, 0.5, 1.0);
+    let p_far = inv_planar_vp * vec4<f32>(in.ndc, 0.001, 1.0);
+    let rd = normalize(
+        p_far.xyz / max(abs(p_far.w), 1e-6) - p_near.xyz / max(abs(p_near.w), 1e-6),
+    );
+    return vec4<f32>(max(sample_reflected_environment(rd), vec3<f32>(0.0)), 1.0);
+}
+
+struct VsIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) face_ao: u32,
+    @location(2) rgba: vec4<u32>,
+};
+
+struct PackedVsIn {
+    @location(0) pos_xy: u32,
+    @location(1) pos_z_face: u32,
+    @location(2) rgba: vec4<u32>,
+};
+
+struct PlanarVsOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) color_ao: vec4<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) world_pos: vec3<f32>,
+    @location(3) aerial_trans_cloud: vec4<f32>,
+    @location(4) aerial_inscatter_detail: vec4<f32>,
+    @location(5) @interpolate(flat) fade: f32,
+    @location(6) @interpolate(flat) mat_id: u32,
+};
+
+struct PlanarAerial {
+    trans: vec3<f32>,
+    inscatter: vec3<f32>,
+};
+
+fn planar_aerial_terms(position: vec3<f32>, sample_pitch_m: f32) -> PlanarAerial {
+    let distance_m = length(position);
+    if (distance_m < 0.001) {
+        return PlanarAerial(vec3<f32>(1.0), vec3<f32>(0.0));
+    }
+    let planet_r = length(g.planet_center.xyz);
+    let observer_height = max(planet_r - g.planet_center.w, 0.0);
+    let orbital_fade = 1.0 - smoothstep(250000.0, 420000.0, observer_height);
+    let high_alt_pitch_guard = mix(
+        1.0,
+        clamp((4000.0 - sample_pitch_m) / 3000.0, 0.0, 1.0),
+        smoothstep(25000.0, 60000.0, observer_height),
+    );
+    let coarse_fade = high_alt_pitch_guard * orbital_fade;
+    if (coarse_fade <= 0.0) {
+        return PlanarAerial(vec3<f32>(1.0), vec3<f32>(0.0));
+    }
+    let observer_up = -g.planet_center.xyz / max(planet_r, 1.0);
+    let depth = min(
+        aerial_optical_depth_with(position, distance_m, observer_height, observer_up),
+        40.0,
+    );
+    let visibility = clamp(g.weather0.z, 120.0, 250000.0);
+    let spectral_w = smoothstep(3500.0, 14000.0, visibility) * ld.sun_color_intensity.w;
+    let spectral_k = mix(vec3<f32>(1.0, 1.0, 1.0), vec3<f32>(0.84, 0.98, 1.24), spectral_w);
+    let transmittance = mix(vec3<f32>(1.0), exp(-spectral_k * depth), coarse_fade);
+    let horizon = aerial_haze_color(position / distance_m, observer_up, normalize(g.sun_dir.xyz));
+    return PlanarAerial(transmittance, horizon * (vec3<f32>(1.0) - transmittance));
+}
+
+fn planar_srgb_ch(c: u32) -> f32 {
+    let v = f32(c) * (1.0 / 255.0);
+    if (v <= 0.04045) {
+        return v * (1.0 / 12.92);
+    }
+    return pow((v + 0.055) * (1.0 / 1.055), 2.4);
+}
+
+fn planar_srgb(rgb: vec3<u32>) -> vec3<f32> {
+    return vec3<f32>(planar_srgb_ch(rgb.r), planar_srgb_ch(rgb.g), planar_srgb_ch(rgb.b));
+}
+
+fn planar_unpack_i16(v: u32) -> f32 {
+    return f32(bitcast<i32>(v << 16u) >> 16) * (1.0 / 256.0);
+}
+
+fn planar_unpack_i14(v: u32) -> f32 {
+    return f32(bitcast<i32>(v << 18u) >> 18) * (1.0 / 64.0);
+}
+
+fn planar_packed_snorm(in: PackedVsIn) -> bool {
+    return (in.pos_z_face & 0x80000000u) != 0u;
+}
+
+fn planar_decode_oct(packed: u32) -> vec3<f32> {
+    let x = f32(packed & 127u) * (2.0 / 127.0) - 1.0;
+    let y = f32((packed >> 7u) & 127u) * (2.0 / 127.0) - 1.0;
+    var n = vec3<f32>(x, y, 1.0 - abs(x) - abs(y));
+    if (n.z < 0.0) {
+        let sx = select(-1.0, 1.0, n.x >= 0.0);
+        let sy = select(-1.0, 1.0, n.y >= 0.0);
+        n = vec3<f32>((1.0 - abs(n.y)) * sx, (1.0 - abs(n.x)) * sy, n.z);
+    }
+    return normalize(n);
+}
+
+fn planar_surface_normal(face_ao: u32, model: mat4x4<f32>, fallback: vec3<f32>) -> vec3<f32> {
+    if ((face_ao & 0x80000000u) == 0u) {
+        return normalize(fallback);
+    }
+    let local_n = planar_decode_oct((face_ao >> 16u) & 0x3fffu);
+    let world_n = (model * vec4<f32>(local_n, 0.0)).xyz;
+    let len2 = dot(world_n, world_n);
+    return select(normalize(fallback), world_n * inverseSqrt(len2), len2 > 1e-10);
+}
+
+fn planar_build_chunk(pos: vec3<f32>, face_ao: u32, rgba: vec4<u32>, chunk_index: u32) -> PlanarVsOut {
+    var out: PlanarVsOut;
+    let c = chunks[chunk_index];
+    let world = c.model * vec4<f32>(pos, 1.0);
+    out.clip = water_frame.planar_view_proj * world;
+    out.world_pos = world.xyz;
+    out.fade = c.fade.x;
+    let face = face_ao & 7u;
+    var n: vec3<f32>;
+    switch face {
+        case 0u: { n = c.bx.xyz; }
+        case 1u: { n = -c.bx.xyz; }
+        case 2u: { n = c.by.xyz; }
+        case 3u: { n = -c.by.xyz; }
+        case 4u: { n = c.bz.xyz; }
+        default: { n = -c.bz.xyz; }
+    }
+    out.normal = planar_surface_normal(face_ao, c.model, n);
+    let ao = f32((face_ao >> 3u) & 3u) / 3.0;
+    out.color_ao = vec4<f32>(planar_srgb(rgba.rgb), ao);
+    out.mat_id = ((face_ao & ~(128u << 5u)) >> 5u) & 255u;
+
+    let local_detail = 1.0 - smoothstep(48.0, 512.0, c.fade.w);
+    let local_overcast = smoothstep(2.4, 8.5, g.weather5.w) * local_detail;
+    let cloud_t = max(
+        cloud_sunlight(world.xyz, local_detail, mix(1.0, 0.38, local_overcast)),
+        0.38,
+    );
+    let aerial = planar_aerial_terms(world.xyz, c.fade.w);
+    out.aerial_trans_cloud = vec4<f32>(aerial.trans, cloud_t);
+    out.aerial_inscatter_detail = vec4<f32>(aerial.inscatter, local_detail);
+    return out;
+}
+
+@vertex
+fn vs_planar_full(in: VsIn, @builtin(instance_index) chunk_index: u32) -> PlanarVsOut {
+    return planar_build_chunk(in.pos, in.face_ao, in.rgba, chunk_index);
+}
+
+@vertex
+fn vs_planar_packed(in: PackedVsIn, @builtin(instance_index) chunk_index: u32) -> PlanarVsOut {
+    var pos: vec3<f32>;
+    var face_ao: u32;
+    if (planar_packed_snorm(in)) {
+        pos = vec3<f32>(
+            planar_unpack_i14(in.pos_xy),
+            planar_unpack_i14(in.pos_xy >> 14u),
+            planar_unpack_i14(in.pos_z_face),
+        );
+        let normal = (in.pos_xy >> 28u)
+            | (((in.pos_z_face >> 27u) & 15u) << 4u)
+            | ((in.rgba.a & 63u) << 8u);
+        face_ao = ((in.pos_z_face >> 14u) & 0x1fffu) | ((in.rgba.a >> 6u) << 13u)
+            | (normal << 16u) | 0x80000000u;
+    } else {
+        pos = vec3<f32>(
+            planar_unpack_i16(in.pos_xy),
+            planar_unpack_i16(in.pos_xy >> 16u),
+            planar_unpack_i16(in.pos_z_face),
+        );
+        face_ao = in.pos_z_face >> 16u;
+    }
+    let rgba = vec4<u32>(in.rgba.rgb, select(in.rgba.a, 255u, planar_packed_snorm(in)));
+    return planar_build_chunk(pos, face_ao, rgba, chunk_index);
+}
+
+fn planar_sun_vis(world_pos: vec3<f32>, ndl: f32) -> f32 {
+    if (sun_shadow.tuning.y <= 0.0 || ndl <= 0.0) {
+        return 1.0;
+    }
+    let max_dist = min(sun_shadow.splits.y, 850.0);
+    let dist_sq = dot(world_pos, world_pos);
+    if (dist_sq >= max_dist * max_dist) {
+        return 1.0;
+    }
+    let cascade = select(0u, 1u, dist_sq >= sun_shadow.splits.x * sun_shadow.splits.x);
+    var lvp = sun_shadow.light_view_proj_0;
+    if (cascade == 1u) {
+        lvp = sun_shadow.light_view_proj_1;
+    }
+    let p = lvp * vec4<f32>(world_pos, 1.0);
+    let uv = p.xy * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
+    if (p.z <= 0.0 || p.z >= 1.0 || any(uv <= vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0))) {
+        return 1.0;
+    }
+    let ref_z = p.z - sun_shadow.tuning.z - sun_shadow.tuning.w * (1.0 - ndl);
+    let vis = textureSampleCompareLevel(
+        sun_shadow_tex, sun_shadow_samp,
+        clamp(uv, vec2<f32>(0.001), vec2<f32>(0.999)),
+        i32(cascade), ref_z,
+    );
+    return mix(1.0, vis, sun_shadow.tuning.y);
+}
+
+fn planar_shade(in: PlanarVsOut) -> vec4<f32> {
+    let up = normalize(in.world_pos - g.planet_center.xyz);
+    let n = normalize(in.normal);
+    let sun_dir = normalize(g.sun_dir.xyz);
+    let local_detail = in.aerial_inscatter_detail.w;
+    let horizon = smoothstep(-0.015, 0.025, dot(up, sun_dir));
+    let direct_color = ld.sun_color_intensity.rgb * ld.sun_color_intensity.w;
+    let cloud_t = in.aerial_trans_cloud.w;
+    let ndl = max(dot(n, sun_dir), 0.0) * horizon;
+    let vis = planar_sun_vis(in.world_pos, ndl);
+    let sky_up = clamp(dot(n, up) * 0.5 + 0.5, 0.0, 1.0);
+    let hemi = mix(ld.hemi_ground.rgb * ld.hemi_ground.w, ld.hemi_sky.rgb, sky_up);
+    let bounce = ld.bounce_color.rgb * 0.55 * (1.0 - sky_up * 0.45) * horizon;
+    let ao = mix(0.55, 1.0, in.color_ao.w);
+    var lit = in.color_ao.rgb * (hemi + bounce + direct_color * cloud_t * ndl * vis) * ao;
+
+    // Match runtime weather snow on upward slopes so reflected peaks stay white.
+    if (g.weather1.y > 0.01 && in.mat_id != 1u) {
+        let is_foliage = in.mat_id >= 22u && in.mat_id < 66u;
+        let slope = select(
+            smoothstep(0.56, 0.84, dot(n, up)),
+            smoothstep(0.62, 0.90, dot(n, up)) * 0.30,
+            is_foliage,
+        );
+        let snow = g.weather1.y * local_detail * slope;
+        let snow_col = vec3<f32>(0.76, 0.81, 0.88) * (hemi + direct_color * cloud_t * ndl * vis * 0.82);
+        lit = mix(lit, snow_col, snow);
+    }
+
+    let final_rgb = max(lit, vec3<f32>(0.0)) * in.aerial_trans_cloud.rgb
+        + in.aerial_inscatter_detail.rgb;
+    return vec4<f32>(max(final_rgb, vec3<f32>(0.0)), 1.0);
+}
+
+@fragment
+fn fs_planar_opaque(in: PlanarVsOut) -> @location(0) vec4<f32> {
+    return planar_shade(in);
+}
+
+@fragment
+fn fs_planar(in: PlanarVsOut) -> @location(0) vec4<f32> {
+    // Curvature-corrected signed height above the WGS84 water datum so Earth
+    // curvature never shifts the clip plane below the -0.05 m carved ocean bed
+    // and exposes submerged terrain chunk skirts in planar reflections.
+    let d_plane = in.world_pos - water_frame.plane_origin_enabled.xyz;
+    let r_earth = max(g.planet_center.w, 1000.0);
+    let plane_signed = dot(d_plane, water_frame.plane_normal_pad.xyz)
+        + dot(d_plane, d_plane) / (2.0 * r_earth);
+    if (plane_signed < 0.55) {
+        discard;
+    }
+    // Avoid per-texel hash screen-door discard in the third-res planar pass:
+    // 1-texel sky holes punched through LOD-fading buildings sparkle across water.
+    if (in.fade < 1.0) {
+        let keep = select(in.fade <= -0.5, in.fade >= 0.5, 0.0 <= in.fade);
+        if (!keep) {
+            discard;
+        }
+    }
+    return planar_shade(in);
+}
+"#;
+
+fn water_planar_shader_source() -> String {
+    [
+        DERIVATIVES_IN_BRANCHES,
+        include_str!("lookdev_uniform.wgsl"),
+        include_str!("sky_environment_common.wgsl"),
+        include_str!("sky_environment_sample.wgsl"),
+        include_str!("aerial_perspective.wgsl"),
+        include_str!("cloud_shadow_common.wgsl"),
+        include_str!("cloud_shadow_sample.wgsl"),
+        WATER_PLANAR_WGSL,
     ]
     .join("\n")
 }
@@ -5250,6 +7022,7 @@ fn flora_shader_source_with_ribbons(ribbons: bool) -> String {
         DERIVATIVES_IN_BRANCHES,
         crop_geometry.as_str(),
         crop_catalog.as_str(),
+        include_str!("lookdev_uniform.wgsl"),
         include_str!("aerial_perspective.wgsl"),
         include_str!("cloud_shadow_common.wgsl"),
         include_str!("cloud_shadow_sample.wgsl"),
@@ -5331,7 +7104,7 @@ impl Renderer {
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT | wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -5367,7 +7140,7 @@ impl Renderer {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 4,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT | wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: true },
                         view_dimension: wgpu::TextureViewDimension::D2,
@@ -5377,13 +7150,13 @@ impl Renderer {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 5,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT | wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 6,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT | wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -5391,6 +7164,44 @@ impl Renderer {
                             crate::cloud_shadows::Frame,
                         >() as u64),
                     },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT | wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(
+                            std::mem::size_of::<LookDevUniform>() as u64,
+                        ),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 9,
+                    visibility: wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 10,
+                    visibility: wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
             ],
@@ -5472,6 +7283,13 @@ impl Renderer {
             contents: bytemuck::bytes_of(&sky_model_lighting(0.5, 0.08, 0.5, 0.0).uniform),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
+        let lookdev_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("unified look-dev atmosphere and lighting"),
+            contents: bytemuck::bytes_of(&evaluate_lookdev(
+                22.0, 0.0, 0.45, 0.0, 0.0, 50_000.0, 0.5,
+            )),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
         let cloud_shape_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("tiled volumetric cloud shape"),
             size: wgpu::Extent3d {
@@ -5526,13 +7344,31 @@ impl Renderer {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
-        let sky_environment =
-            crate::sky_environment::SkyEnvironment::new(&device, &globals_buf, &sky_model_buf);
+        let sky_environment = crate::sky_environment::SkyEnvironment::new(
+            &device,
+            &globals_buf,
+            &sky_model_buf,
+            &lookdev_buf,
+        );
         let cloud_shadows = crate::cloud_shadows::CloudShadows::new(
             &device,
             &globals_buf,
             &cloud_shape_view,
             &cloud_shape_sampler,
+        );
+        let aerial_lut = crate::aerial_lut::AerialLut::new(&device, &globals_buf, &lookdev_buf);
+        let water_prepass = crate::water_prepass::WaterPrepass::new(
+            &device,
+            &queue,
+            ENGINE_RENDER_WIDTH,
+            ENGINE_RENDER_HEIGHT,
+        );
+        let planar_feedback_gate = crate::water_reflection::PlanarFeedbackGate::new();
+        let world_hiz_culler = crate::hiz_cull::WorldHizCuller::new(
+            &device,
+            &queue,
+            ENGINE_RENDER_WIDTH,
+            ENGINE_RENDER_HEIGHT,
         );
         let globals_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("globals"),
@@ -5565,6 +7401,22 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 6,
                     resource: cloud_shadows.uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: lookdev_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::TextureView(&aerial_lut.trans_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: wgpu::BindingResource::TextureView(&aerial_lut.inscatter_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 10,
+                    resource: wgpu::BindingResource::Sampler(&aerial_lut.sampler),
                 },
             ],
         });
@@ -5647,36 +7499,108 @@ impl Renderer {
 
         // Physical material families share tone/gradient/roughness tiles.
         // The full mip chain keeps color and relief stable under minification.
+        let base_atlas_entries = [
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2Array,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2Array,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 5,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 6,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 7,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ];
+        let bake_atlas_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("terrain bake atlas"),
+            entries: &base_atlas_entries,
+        });
+        let mut full_atlas_entries = base_atlas_entries.to_vec();
+        full_atlas_entries.push(wgpu::BindGroupLayoutEntry {
+            binding: 8,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2Array,
+                multisampled: false,
+            },
+            count: None,
+        });
+        full_atlas_entries.push(wgpu::BindGroupLayoutEntry {
+            binding: 9,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2Array,
+                multisampled: false,
+            },
+            count: None,
+        });
         let atlas_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("atlas"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2Array,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2Array,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-            ],
+            entries: &full_atlas_entries,
         });
         let atlas_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("physical material atlas"),
@@ -5736,19 +7660,124 @@ impl Renderer {
             anisotropy_clamp: 4,
             ..Default::default()
         });
+        let smooth_samp = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("landscape smooth noise"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: 1,
+            ..Default::default()
+        });
         // The app writes the layers once they are decoded off the render
         // thread (`vehicles::DeferredVehicles`); tools call
         // `write_vehicle_textures`.
         let vehicle_tex = crate::vehicles::textures::create(&device);
-        let atlas_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("atlas"),
-            layout: &atlas_bgl,
+        let landscape_textures = crate::landscape_textures::build();
+        let upload_landscape_2d = |label: &str, mips: &[Vec<u8>]| {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: crate::landscape_textures::TILE as u32,
+                    height: crate::landscape_textures::TILE as u32,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: crate::landscape_textures::MIPS as u32,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            for (mip, data) in mips.iter().enumerate() {
+                let side = (crate::landscape_textures::TILE >> mip) as u32;
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &tex,
+                        mip_level: mip as u32,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    data,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(side * crate::landscape_textures::CHANNELS as u32),
+                        rows_per_image: Some(side),
+                    },
+                    wgpu::Extent3d {
+                        width: side,
+                        height: side,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+            tex
+        };
+        let landscape_noise_tex = upload_landscape_2d(
+            "landscape multi-scale noise",
+            &landscape_textures.noise_mips,
+        );
+        let rock_struct_tex = upload_landscape_2d(
+            "landscape fractured rock structure",
+            &landscape_textures.rock_struct_mips,
+        );
+        let landscape_slope_tex =
+            upload_landscape_2d("landscape smooth slope map", &landscape_textures.slope_mips);
+        let landscape_slope_view =
+            landscape_slope_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        drop(landscape_textures);
+        let foliage_mips = crate::foliage_atlas::build();
+        let foliage_atlas_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("coverage-preserving foliage atlas"),
+            size: wgpu::Extent3d {
+                width: crate::foliage_atlas::WIDTH as u32,
+                height: crate::foliage_atlas::HEIGHT as u32,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: crate::foliage_atlas::MIPS as u32,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        for (mip, (mw, mh, data)) in foliage_mips.iter().enumerate() {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &foliage_atlas_tex,
+                    mip_level: mip as u32,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(mw * crate::foliage_atlas::CHANNELS as u32),
+                    rows_per_image: Some(*mh),
+                },
+                wgpu::Extent3d {
+                    width: *mw,
+                    height: *mh,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        drop(foliage_mips);
+        let landscape_noise_view =
+            landscape_noise_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let atlas_tex_view = atlas_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let vehicle_tex_view = vehicle_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let rock_struct_view = rock_struct_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let foliage_atlas_view =
+            foliage_atlas_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let bake_atlas_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("terrain bake atlas"),
+            layout: &bake_atlas_bgl,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(
-                        &atlas_tex.create_view(&wgpu::TextureViewDescriptor::default()),
-                    ),
+                    resource: wgpu::BindingResource::TextureView(&atlas_tex_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -5756,9 +7785,86 @@ impl Renderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::TextureView(
-                        &vehicle_tex.create_view(&wgpu::TextureViewDescriptor::default()),
-                    ),
+                    resource: wgpu::BindingResource::TextureView(&vehicle_tex_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&landscape_noise_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&rock_struct_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&foliage_atlas_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(&landscape_slope_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::Sampler(&smooth_samp),
+                },
+            ],
+        });
+        let bake_shader_src = format!(
+            "{}\n{}",
+            world_shader_source(),
+            include_str!("terrain_bake_entry.wgsl")
+        );
+        let terrain_atlas = crate::terrain_atlas::TerrainMaterialAtlas::new(
+            &device,
+            &globals_bgl,
+            &sun_shadow_receiver_bgl,
+            &bake_atlas_bgl,
+            bake_atlas_bg,
+            &bake_shader_src,
+        );
+        let atlas_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("atlas"),
+            layout: &atlas_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&atlas_tex_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&atlas_samp),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&vehicle_tex_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&landscape_noise_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&rock_struct_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&foliage_atlas_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(&landscape_slope_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::Sampler(&smooth_samp),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::TextureView(terrain_atlas.albedo_view()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: wgpu::BindingResource::TextureView(terrain_atlas.normal_view()),
                 },
             ],
         });
@@ -5773,7 +7879,7 @@ impl Renderer {
             ],
             immediate_size: 0,
         });
-        let create_pipeline = |entry, label, rare_surfaces| {
+        let create_pipeline = |entry, label, rare_surfaces, spec| {
             let compact_world = entry == "fs_opaque" && world_interface != WorldInterface::Original;
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
@@ -5799,7 +7905,7 @@ impl Renderer {
                     } else {
                         entry
                     }),
-                    compilation_options: world_fragment_options(rare_surfaces),
+                    compilation_options: world_fragment_options(rare_surfaces, spec),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: HDR_FORMAT,
                         blend: None,
@@ -5821,12 +7927,40 @@ impl Renderer {
         };
         let unpacked_surfaces = |rare_surfaces| {
             (
-                create_pipeline("fs_main", "surface", rare_surfaces),
-                create_pipeline("fs_opaque", "opaque surface", rare_surfaces),
+                create_pipeline(
+                    "fs_main",
+                    "surface",
+                    rare_surfaces,
+                    WorldSurfaceSpec::General,
+                ),
+                create_pipeline(
+                    "fs_opaque",
+                    "opaque surface",
+                    rare_surfaces,
+                    WorldSurfaceSpec::General,
+                ),
             )
         };
         let (rare_feedback, rare_opaque) = unpacked_surfaces(true);
         let (common_feedback, common_opaque) = unpacked_surfaces(false);
+        let rare_arch_full = create_pipeline(
+            "fs_opaque",
+            "opaque rare arch-only surface",
+            true,
+            WorldSurfaceSpec::ArchOnly,
+        );
+        let common_terrain_full = create_pipeline(
+            "fs_opaque",
+            "opaque terrain-only surface",
+            false,
+            WorldSurfaceSpec::TerrainOnly,
+        );
+        let common_arch_full = create_pipeline(
+            "fs_opaque",
+            "opaque arch-only surface",
+            false,
+            WorldSurfaceSpec::ArchOnly,
+        );
         // Player meshes are small, separately submitted, and frequently seen
         // from above at oblique angles. Keep the world's backface-culling
         // optimization intact while rendering only these authored shells as
@@ -5906,8 +8040,8 @@ impl Renderer {
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: world_fragment_options(false),
+                entry_point: Some("fs_tree"),
+                compilation_options: world_fragment_options(false, WorldSurfaceSpec::General),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: HDR_FORMAT,
                     blend: None,
@@ -5917,7 +8051,9 @@ impl Renderer {
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
                 front_face: wgpu::FrontFace::Ccw,
-                cull_mode: Some(wgpu::Face::Back),
+                // Two-sided rendering lets thin leaf cards and conifer bough
+                // sprays stay visible from both faces with bent canopy normals.
+                cull_mode: None,
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -5931,6 +8067,27 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
+        let tree_impostor_source = tree_impostor_shader_source();
+        let tree_impostors = crate::tree_impostor::TreeImpostorSystem::new(
+            &device,
+            &globals_bgl,
+            &atlas_bgl,
+            &sun_shadow_receiver_bgl,
+            HDR_FORMAT,
+            DEPTH_FORMAT,
+            world_aa.state(),
+            &tree_impostor_source,
+        );
+        let ground_cover_source = ground_cover_shader_source();
+        let ground_cover = crate::ground_cover::GroundCoverSystem::new(
+            &device,
+            &globals_bgl,
+            &sun_shadow_receiver_bgl,
+            HDR_FORMAT,
+            DEPTH_FORMAT,
+            world_aa.state(),
+            &ground_cover_source,
+        );
         let flora_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("procedural flora"),
             bind_group_layouts: &[
@@ -5960,8 +8117,8 @@ impl Renderer {
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
-            // Flora is closed, outward-wound geometry suitable for backface culling.
-            primitive: surface_primitive_state(true),
+            // Double-sided so LOD 0 botanical flower/foliage cards render cleanly from all angles.
+            primitive: surface_primitive_state(false),
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: DEPTH_FORMAT,
                 depth_write_enabled: Some(true),
@@ -5973,7 +8130,7 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
-        let create_packed_pipeline = |entry, label, rare_surfaces| {
+        let create_packed_pipeline = |entry, label, rare_surfaces, spec| {
             let compact_world = entry == "fs_opaque" && world_interface != WorldInterface::Original;
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
@@ -6003,7 +8160,7 @@ impl Renderer {
                     } else {
                         entry
                     }),
-                    compilation_options: world_fragment_options(rare_surfaces),
+                    compilation_options: world_fragment_options(rare_surfaces, spec),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: HDR_FORMAT,
                         blend: None,
@@ -6028,18 +8185,161 @@ impl Renderer {
                 cache: None,
             })
         };
-        let packed_surfaces = |feedback, opaque, rare_surfaces| SurfacePipelines {
-            feedback,
-            opaque,
-            packed_feedback: create_packed_pipeline("fs_main", "packed terrain", rare_surfaces),
-            packed_opaque: create_packed_pipeline(
-                "fs_opaque",
-                "opaque packed terrain",
-                rare_surfaces,
-            ),
+        let terrain_baked_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("terrain baked atlas shader"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Owned(
+                crate::terrain_atlas::terrain_baked_shader_source(),
+            )),
+        });
+        let common_terrain_baked_full =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("opaque baked terrain full"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &terrain_baked_shader,
+                    entry_point: Some("vs_terrain_baked"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<SurfaceVertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![
+                            0 => Float32x3,
+                            1 => Uint32,
+                            2 => Uint8x4,
+                        ],
+                    })],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &terrain_baked_shader,
+                    entry_point: Some("fs_terrain_baked"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: HDR_FORMAT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: surface_primitive_state(true),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Greater),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: world_aa.state(),
+                multiview_mask: None,
+                cache: None,
+            });
+        let common_terrain_baked_packed =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("opaque baked terrain packed"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &terrain_baked_shader,
+                    entry_point: Some("vs_terrain_baked_packed"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<PackedSurfaceVertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![
+                            0 => Uint32,
+                            1 => Uint32,
+                            2 => Uint8x4,
+                        ],
+                    })],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &terrain_baked_shader,
+                    entry_point: Some("fs_terrain_baked"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: HDR_FORMAT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: Some(wgpu::Face::Back),
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Greater),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: world_aa.state(),
+                multiview_mask: None,
+                cache: None,
+            });
+        let packed_surfaces = |feedback,
+                               opaque,
+                               rare_surfaces,
+                               terrain_full,
+                               terrain_baked_full,
+                               terrain_baked_packed,
+                               arch_full| {
+            SurfacePipelines {
+                feedback,
+                opaque,
+                packed_feedback: create_packed_pipeline(
+                    "fs_main",
+                    "packed terrain",
+                    rare_surfaces,
+                    WorldSurfaceSpec::General,
+                ),
+                packed_opaque: create_packed_pipeline(
+                    "fs_opaque",
+                    "opaque packed terrain",
+                    rare_surfaces,
+                    WorldSurfaceSpec::General,
+                ),
+                terrain_full,
+                terrain_packed: (!rare_surfaces).then(|| {
+                    create_packed_pipeline(
+                        "fs_opaque",
+                        "opaque packed terrain-only",
+                        false,
+                        WorldSurfaceSpec::TerrainOnly,
+                    )
+                }),
+                terrain_baked_full,
+                terrain_baked_packed,
+                arch_full,
+                arch_packed: Some(create_packed_pipeline(
+                    "fs_opaque",
+                    if rare_surfaces {
+                        "opaque packed rare arch-only"
+                    } else {
+                        "opaque packed arch-only"
+                    },
+                    rare_surfaces,
+                    WorldSurfaceSpec::ArchOnly,
+                )),
+            }
         };
-        let rare_surfaces = packed_surfaces(rare_feedback, rare_opaque, true);
-        let common_surfaces = packed_surfaces(common_feedback, common_opaque, false);
+        let rare_surfaces = packed_surfaces(
+            rare_feedback,
+            rare_opaque,
+            true,
+            None,
+            None,
+            None,
+            Some(rare_arch_full),
+        );
+        let common_surfaces = packed_surfaces(
+            common_feedback,
+            common_opaque,
+            false,
+            Some(common_terrain_full),
+            Some(common_terrain_baked_full),
+            Some(common_terrain_baked_packed),
+            Some(common_arch_full),
+        );
 
         let landmark_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("calibration landmark surfaces"),
@@ -6071,7 +8371,7 @@ impl Renderer {
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs_main"),
-                compilation_options: world_fragment_options(true),
+                compilation_options: world_fragment_options(true, WorldSurfaceSpec::General),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: HDR_FORMAT,
                     blend: None,
@@ -6116,7 +8416,7 @@ impl Renderer {
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
                     entry_point: Some("fs_main"),
-                    compilation_options: world_fragment_options(true),
+                    compilation_options: world_fragment_options(true, WorldSurfaceSpec::General),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: HDR_FORMAT,
                         blend: None,
@@ -6183,7 +8483,7 @@ impl Renderer {
                         },
                         alpha: wgpu::BlendComponent::OVER,
                     }),
-                    write_mask: wgpu::ColorWrites::ALL,
+                    write_mask: wgpu::ColorWrites::COLOR,
                 })],
             }),
             primitive: wgpu::PrimitiveState {
@@ -6578,7 +8878,7 @@ impl Renderer {
                         },
                         alpha: wgpu::BlendComponent::OVER,
                     }),
-                    write_mask: wgpu::ColorWrites::ALL,
+                    write_mask: wgpu::ColorWrites::COLOR,
                 })],
             }),
             primitive: wgpu::PrimitiveState::default(),
@@ -6689,7 +8989,7 @@ impl Renderer {
                     targets: &[Some(wgpu::ColorTargetState {
                         format: HDR_FORMAT,
                         blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
+                        write_mask: wgpu::ColorWrites::COLOR,
                     })],
                 }),
                 primitive: wgpu::PrimitiveState::default(),
@@ -6771,7 +9071,7 @@ impl Renderer {
                         },
                         alpha: wgpu::BlendComponent::OVER,
                     }),
-                    write_mask: wgpu::ColorWrites::ALL,
+                    write_mask: wgpu::ColorWrites::COLOR,
                 })],
             }),
             primitive: wgpu::PrimitiveState {
@@ -6922,6 +9222,16 @@ impl Renderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let tone_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -6955,6 +9265,1387 @@ impl Renderer {
             cache: None,
         });
 
+        let bloom_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("hdr bloom"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("bloom.wgsl"))),
+        });
+        let bloom_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("bloom source"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let bloom_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("hdr bloom"),
+            bind_group_layouts: &[Some(&bloom_bgl)],
+            immediate_size: 0,
+        });
+        let make_bloom_pipeline = |label: &str, entry: &str, additive: bool| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&bloom_layout),
+                vertex: wgpu::VertexState {
+                    module: &bloom_shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &bloom_shader,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: HDR_FORMAT,
+                        blend: additive.then_some(wgpu::BlendState {
+                            color: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::One,
+                                dst_factor: wgpu::BlendFactor::One,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                            alpha: wgpu::BlendComponent::OVER,
+                        }),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let bloom_prefilter_pipeline =
+            make_bloom_pipeline("bloom prefilter", "fs_prefilter", false);
+        let bloom_downsample_pipeline =
+            make_bloom_pipeline("bloom downsample", "fs_downsample", false);
+        let bloom_upsample_pipeline = make_bloom_pipeline("bloom upsample", "fs_upsample", true);
+
+        let gtao_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("half-res GTAO and contact shadows"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("gtao.wgsl"))),
+        });
+        let gtao_compute_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("gtao compute"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: HDR_FORMAT,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let gtao_blur_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("gtao bilateral blur"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: HDR_FORMAT,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let gtao_apply_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("gtao apply"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let gtao_compute_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("gtao compute"),
+            bind_group_layouts: &[Some(&globals_bgl), Some(&gtao_compute_bgl)],
+            immediate_size: 0,
+        });
+        let gtao_blur_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("gtao blur"),
+            bind_group_layouts: &[Some(&globals_bgl), Some(&gtao_blur_bgl)],
+            immediate_size: 0,
+        });
+        let gtao_apply_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("gtao apply"),
+            bind_group_layouts: &[Some(&globals_bgl), Some(&gtao_apply_bgl)],
+            immediate_size: 0,
+        });
+        let gtao_compute_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("gtao compute"),
+                layout: Some(&gtao_compute_layout),
+                module: &gtao_shader,
+                entry_point: Some("cs_gtao"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        let gtao_blur_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("gtao bilateral blur"),
+            layout: Some(&gtao_blur_layout),
+            module: &gtao_shader,
+            entry_point: Some("cs_gtao_blur"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let gtao_apply_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("gtao multiplicative apply"),
+            layout: Some(&gtao_apply_layout),
+            vertex: wgpu::VertexState {
+                module: &gtao_shader,
+                entry_point: Some("vs_gtao_apply"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &gtao_shader,
+                entry_point: Some("fs_gtao_apply"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: HDR_FORMAT,
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::Dst,
+                            dst_factor: wgpu::BlendFactor::Zero,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::Zero,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let volumetric_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("quarter-res volumetric god-rays"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Owned(volumetric_light_shader_source())),
+        });
+        let volumetric_rays_bgl =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("volumetric rays"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Depth,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::StorageTexture {
+                            access: wgpu::StorageTextureAccess::WriteOnly,
+                            format: HDR_FORMAT,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+        let volumetric_blur_bgl =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("volumetric blur"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::StorageTexture {
+                            access: wgpu::StorageTextureAccess::WriteOnly,
+                            format: HDR_FORMAT,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+        let volumetric_apply_bgl =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("volumetric apply"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+        let volumetric_rays_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("volumetric rays"),
+                bind_group_layouts: &[
+                    Some(&globals_bgl),
+                    Some(&sun_shadow_receiver_bgl),
+                    Some(&volumetric_rays_bgl),
+                ],
+                immediate_size: 0,
+            });
+        let volumetric_blur_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("volumetric blur"),
+                bind_group_layouts: &[
+                    Some(&globals_bgl),
+                    Some(&sun_shadow_receiver_bgl),
+                    Some(&volumetric_blur_bgl),
+                ],
+                immediate_size: 0,
+            });
+        let volumetric_apply_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("volumetric apply"),
+                bind_group_layouts: &[
+                    Some(&globals_bgl),
+                    Some(&sun_shadow_receiver_bgl),
+                    Some(&volumetric_apply_bgl),
+                ],
+                immediate_size: 0,
+            });
+        let volumetric_rays_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("volumetric god-rays"),
+                layout: Some(&volumetric_rays_layout),
+                module: &volumetric_shader,
+                entry_point: Some("cs_volumetric_rays"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        let volumetric_blur_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("volumetric bilateral blur"),
+                layout: Some(&volumetric_blur_layout),
+                module: &volumetric_shader,
+                entry_point: Some("cs_volumetric_blur"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        let volumetric_apply_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("volumetric additive composite"),
+                layout: Some(&volumetric_apply_layout),
+                vertex: wgpu::VertexState {
+                    module: &volumetric_shader,
+                    entry_point: Some("vs_volumetric_apply"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &volumetric_shader,
+                    entry_point: Some("fs_volumetric_apply"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: HDR_FORMAT,
+                        blend: Some(wgpu::BlendState {
+                            color: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::One,
+                                dst_factor: wgpu::BlendFactor::One,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                            alpha: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::Zero,
+                                dst_factor: wgpu::BlendFactor::One,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                        }),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+
+        let taa_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("taa resolve"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("taa.wgsl"))),
+        });
+        let taa_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("taa uniform"),
+            size: std::mem::size_of::<TaaUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let taa_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("taa resolve"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: HDR_FORMAT,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let taa_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("taa resolve"),
+            bind_group_layouts: &[Some(&taa_bgl)],
+            immediate_size: 0,
+        });
+        let taa_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("taa resolve"),
+            layout: Some(&taa_layout),
+            module: &taa_shader,
+            entry_point: Some("cs_taa"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
+        let ambient_life_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ambient micro-life"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("ambient_life.wgsl"))),
+        });
+        let ambient_life_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ambient micro-life uniform"),
+            size: std::mem::size_of::<AmbientLifeUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let ambient_life_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ambient micro-life"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let ambient_life_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ambient micro-life"),
+            layout: &ambient_life_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: ambient_life_buf.as_entire_binding(),
+            }],
+        });
+        let ambient_life_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ambient micro-life"),
+            bind_group_layouts: &[Some(&globals_bgl), Some(&ambient_life_bgl)],
+            immediate_size: 0,
+        });
+        let make_ambient_life_pipeline = |label: &str, vs_entry: &str, fs_entry: &str| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&ambient_life_layout),
+                vertex: wgpu::VertexState {
+                    module: &ambient_life_shader,
+                    entry_point: Some(vs_entry),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &ambient_life_shader,
+                    entry_point: Some(fs_entry),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: HDR_FORMAT,
+                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::Greater),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let ambient_motes_pipeline =
+            make_ambient_life_pipeline("ambient motes", "vs_mote", "fs_mote");
+        let ambient_birds_pipeline =
+            make_ambient_life_pipeline("ambient soaring birds", "vs_bird", "fs_bird");
+
+        let (water_ripples_tex, water_ripples_view) =
+            crate::water_textures::create_water_ripples_texture(&device, &queue);
+        let (water_foam_tex, water_foam_view) =
+            crate::water_textures::build_foam_noise_texture(&device, &queue);
+        let water_dummy_cloud_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("water dummy cloud snapshot"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: HDR_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &water_dummy_cloud_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &[0u8; 8],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(8),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let water_dummy_cloud_view =
+            water_dummy_cloud_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let water_linear_clamp_samp = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("water linear clamp sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+        let water_linear_repeat_samp = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("water LEAN ripples repeat sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: 1,
+            ..Default::default()
+        });
+        let water_frame_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("water frame uniform"),
+            contents: bytemuck::bytes_of(&crate::water_reflection::WaterFrameUniform::disabled(
+                1920, 1080, 960, 540, 7, 1.732,
+            )),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let water_inv_planar_vp_buf =
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("water inverse planar view-proj"),
+                contents: bytemuck::bytes_of(&Mat4::IDENTITY.to_cols_array()),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
+        let water_depth_copy_bgl =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("water scene depth copy"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                }],
+            });
+        let water_depth_copy_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("water scene depth copy"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(WATER_DEPTH_COPY_WGSL)),
+        });
+        let water_depth_copy_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("water scene depth copy"),
+                bind_group_layouts: &[Some(&water_depth_copy_bgl)],
+                immediate_size: 0,
+            });
+        let water_depth_copy_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("water scene depth copy"),
+                layout: Some(&water_depth_copy_layout),
+                vertex: wgpu::VertexState {
+                    module: &water_depth_copy_shader,
+                    entry_point: Some("vs_depth_copy"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &water_depth_copy_shader,
+                    entry_point: Some("fs_depth_copy"),
+                    compilation_options: Default::default(),
+                    targets: &[],
+                }),
+                primitive: Default::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Always),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+        let water_hiz_base_bgl =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("water hiz base"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Depth,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::StorageTexture {
+                            access: wgpu::StorageTextureAccess::WriteOnly,
+                            format: wgpu::TextureFormat::R32Float,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+        let water_hiz_down_bgl =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("water hiz downsample"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::StorageTexture {
+                            access: wgpu::StorageTextureAccess::WriteOnly,
+                            format: wgpu::TextureFormat::R32Float,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+        let water_hiz_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("water hiz pyramid"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("water_hiz.wgsl"))),
+        });
+        let water_hiz_base_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("water hiz base"),
+                bind_group_layouts: &[Some(&water_hiz_base_bgl)],
+                immediate_size: 0,
+            });
+        let water_hiz_base_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("water hiz base"),
+                layout: Some(&water_hiz_base_layout),
+                module: &water_hiz_shader,
+                entry_point: Some("cs_hiz_base"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        let water_hiz_down_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("water hiz downsample"),
+                bind_group_layouts: &[Some(&water_hiz_down_bgl)],
+                immediate_size: 0,
+            });
+        let water_hiz_down_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("water hiz downsample"),
+                layout: Some(&water_hiz_down_layout),
+                module: &water_hiz_shader,
+                entry_point: Some("cs_hiz_downsample"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        const WATER_PLANAR_DOWNSAMPLE_WGSL: &str = r#"
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+@group(0) @binding(1) var dst_tex: texture_storage_2d<rgba16float, write>;
+
+fn karis_weight(c: vec3<f32>) -> f32 {
+    let luma = dot(max(c, vec3<f32>(0.0)), vec3<f32>(0.2126, 0.7152, 0.0722));
+    return 1.0 / (1.0 + luma);
+}
+
+// Karis-weighted 3x3 tent downsample for planar water reflections: suppresses
+// 1x-MSAA geometric aliasing and single-texel HDR fireflies across bridge
+// trusses and sunlit facades before trilinear mip sampling in water_surface.wgsl.
+@compute @workgroup_size(8, 8, 1)
+fn cs_planar_downsample(@builtin(global_invocation_id) id: vec3<u32>) {
+    let dst_dims = textureDimensions(dst_tex);
+    if (id.x >= dst_dims.x || id.y >= dst_dims.y) {
+        return;
+    }
+    let src_dims = vec2<i32>(textureDimensions(src_tex));
+    let max_src = src_dims - vec2<i32>(1);
+    let base = vec2<i32>(id.xy) * 2;
+
+    var acc = vec3<f32>(0.0);
+    var w_sum = 0.0;
+    for (var dy = -1; dy <= 2; dy += 1) {
+        let wy = select(0.5, 1.0, dy == 0 || dy == 1);
+        for (var dx = -1; dx <= 2; dx += 1) {
+            let wx = select(0.5, 1.0, dx == 0 || dx == 1);
+            let p = clamp(base + vec2<i32>(dx, dy), vec2<i32>(0), max_src);
+            let c = max(textureLoad(src_tex, p, 0).rgb, vec3<f32>(0.0));
+            let w = wx * wy * karis_weight(c);
+            acc += c * w;
+            w_sum += w;
+        }
+    }
+    textureStore(dst_tex, vec2<i32>(id.xy), vec4<f32>(acc / max(w_sum, 1e-5), 1.0));
+}
+"#;
+        let water_planar_down_bgl =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("water planar reflection downsample"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::StorageTexture {
+                            access: wgpu::StorageTextureAccess::WriteOnly,
+                            format: HDR_FORMAT,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+        let water_planar_down_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("water planar reflection downsample"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(WATER_PLANAR_DOWNSAMPLE_WGSL)),
+        });
+        let water_planar_down_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("water planar reflection downsample"),
+                bind_group_layouts: &[Some(&water_planar_down_bgl)],
+                immediate_size: 0,
+            });
+        let water_planar_down_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("water planar reflection downsample"),
+                layout: Some(&water_planar_down_layout),
+                module: &water_planar_down_shader,
+                entry_point: Some("cs_planar_downsample"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+
+        let water_planar_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("water planar reflection uniform"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<
+                            crate::water_reflection::WaterFrameUniform,
+                        >() as u64),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(64),
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let water_planar_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("water planar reflection uniform"),
+            layout: &water_planar_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: water_frame_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: water_inv_planar_vp_buf.as_entire_binding(),
+                },
+            ],
+        });
+        let water_planar_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("water planar reflection"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Owned(water_planar_shader_source())),
+        });
+        let water_planar_chunk_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("water planar chunk"),
+                bind_group_layouts: &[
+                    Some(&globals_bgl),
+                    Some(&chunk_bgl),
+                    Some(&water_planar_bgl),
+                    Some(&sun_shadow_receiver_bgl),
+                ],
+                immediate_size: 0,
+            });
+        let water_planar_sky_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("water planar sky"),
+                layout: Some(&water_planar_chunk_layout),
+                vertex: wgpu::VertexState {
+                    module: &water_planar_shader,
+                    entry_point: Some("vs_planar_sky"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &water_planar_shader,
+                    entry_point: Some("fs_planar_sky"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: HDR_FORMAT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: Default::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::Equal),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+        let planar_full_vertex_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<SurfaceVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![
+                0 => Float32x3,
+                1 => Uint32,
+                2 => Uint8x4,
+            ],
+        };
+        let planar_packed_vertex_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<PackedSurfaceVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![
+                0 => Uint32,
+                1 => Uint32,
+                2 => Uint8x4,
+            ],
+        };
+        let make_water_planar_pipeline =
+            |label: &'static str,
+             vs_entry: &'static str,
+             fs_entry: &'static str,
+             vertex_layout: wgpu::VertexBufferLayout<'_>| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&water_planar_chunk_layout),
+                    vertex: wgpu::VertexState {
+                        module: &water_planar_shader,
+                        entry_point: Some(vs_entry),
+                        compilation_options: Default::default(),
+                        buffers: &[Some(vertex_layout)],
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &water_planar_shader,
+                        entry_point: Some(fs_entry),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: HDR_FORMAT,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    primitive: surface_primitive_state(true),
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: DEPTH_FORMAT,
+                        depth_write_enabled: Some(true),
+                        depth_compare: Some(wgpu::CompareFunction::Greater),
+                        stencil: Default::default(),
+                        bias: Default::default(),
+                    }),
+                    multisample: Default::default(),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
+        let water_planar_full_pipeline = make_water_planar_pipeline(
+            "water planar terrain full",
+            "vs_planar_full",
+            "fs_planar",
+            planar_full_vertex_layout.clone(),
+        );
+        let water_planar_packed_pipeline = make_water_planar_pipeline(
+            "water planar terrain packed",
+            "vs_planar_packed",
+            "fs_planar",
+            planar_packed_vertex_layout.clone(),
+        );
+        let water_planar_opaque_full_pipeline = make_water_planar_pipeline(
+            "water planar terrain full opaque",
+            "vs_planar_full",
+            "fs_planar_opaque",
+            planar_full_vertex_layout,
+        );
+        let water_planar_opaque_packed_pipeline = make_water_planar_pipeline(
+            "water planar terrain packed opaque",
+            "vs_planar_packed",
+            "fs_planar_opaque",
+            planar_packed_vertex_layout,
+        );
+
+        let water_scene_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("water surface scene snapshots"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<
+                            crate::water_reflection::WaterFrameUniform,
+                        >() as u64),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 9,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 10,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 11,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let water_surface_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("dedicated physical water surface"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Owned(water_surface_shader_source())),
+        });
+        let water_surface_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("dedicated physical water surface"),
+            bind_group_layouts: &[
+                Some(&globals_bgl),
+                Some(&chunk_bgl),
+                Some(&water_scene_bgl),
+                Some(&sun_shadow_receiver_bgl),
+            ],
+            immediate_size: 0,
+        });
+        let create_water_full_pipeline = |label, allow_discard: bool, ocean_fast: bool| {
+            const OPAQUE_WATER: &[(&str, f64)] = &[("WATER_ALLOW_DISCARD", 0.0)];
+            const OCEAN_FAST_WATER: &[(&str, f64)] =
+                &[("WATER_ALLOW_DISCARD", 0.0), ("OPEN_OCEAN_FAST", 1.0)];
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&water_surface_layout),
+                vertex: wgpu::VertexState {
+                    module: &water_surface_shader,
+                    entry_point: Some("vs_water_full"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<SurfaceVertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![
+                            0 => Float32x3,
+                            1 => Uint32,
+                            2 => Uint8x4,
+                        ],
+                    })],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &water_surface_shader,
+                    entry_point: Some("fs_water"),
+                    compilation_options: if allow_discard {
+                        Default::default()
+                    } else if ocean_fast {
+                        wgpu::PipelineCompilationOptions {
+                            constants: OCEAN_FAST_WATER,
+                            ..Default::default()
+                        }
+                    } else {
+                        wgpu::PipelineCompilationOptions {
+                            constants: OPAQUE_WATER,
+                            ..Default::default()
+                        }
+                    },
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: HDR_FORMAT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: surface_primitive_state(true),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Greater),
+                    stencil: Default::default(),
+                    bias: wgpu::DepthBiasState {
+                        constant: 4,
+                        slope_scale: 2.0,
+                        clamp: 0.0,
+                    },
+                }),
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let create_water_packed_pipeline = |label, allow_discard: bool, ocean_fast: bool| {
+            const OPAQUE_WATER: &[(&str, f64)] = &[("WATER_ALLOW_DISCARD", 0.0)];
+            const OCEAN_FAST_WATER: &[(&str, f64)] =
+                &[("WATER_ALLOW_DISCARD", 0.0), ("OPEN_OCEAN_FAST", 1.0)];
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&water_surface_layout),
+                vertex: wgpu::VertexState {
+                    module: &water_surface_shader,
+                    entry_point: Some("vs_water_packed"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<PackedSurfaceVertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![
+                            0 => Uint32,
+                            1 => Uint32,
+                            2 => Uint8x4,
+                        ],
+                    })],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &water_surface_shader,
+                    entry_point: Some("fs_water"),
+                    compilation_options: if allow_discard {
+                        Default::default()
+                    } else if ocean_fast {
+                        wgpu::PipelineCompilationOptions {
+                            constants: OCEAN_FAST_WATER,
+                            ..Default::default()
+                        }
+                    } else {
+                        wgpu::PipelineCompilationOptions {
+                            constants: OPAQUE_WATER,
+                            ..Default::default()
+                        }
+                    },
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: HDR_FORMAT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: surface_primitive_state(true),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Greater),
+                    stencil: Default::default(),
+                    bias: wgpu::DepthBiasState {
+                        constant: 4,
+                        slope_scale: 2.0,
+                        clamp: 0.0,
+                    },
+                }),
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let water_full_pipeline =
+            create_water_full_pipeline("dedicated physical water full", true, false);
+        let water_packed_pipeline =
+            create_water_packed_pipeline("dedicated physical water packed", true, false);
+        let water_opaque_full_pipeline =
+            create_water_full_pipeline("dedicated physical water opaque full", false, false);
+        let water_opaque_packed_pipeline =
+            create_water_packed_pipeline("dedicated physical water opaque packed", false, false);
+        let water_ocean_fast_full_pipeline =
+            create_water_full_pipeline("dedicated open-ocean fast water full", false, true);
+        let water_ocean_fast_packed_pipeline =
+            create_water_packed_pipeline("dedicated open-ocean fast water packed", false, true);
+
+        let waterfall_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("animated 3D waterfalls"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Owned(waterfall_shader_source())),
+        });
+        let waterfall_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("animated 3D waterfalls"),
+            bind_group_layouts: &[Some(&globals_bgl), Some(&chunk_bgl), Some(&water_scene_bgl)],
+            immediate_size: 0,
+        });
+        let waterfall_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
+        let waterfall_full_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("animated 3D waterfalls full"),
+                layout: Some(&waterfall_layout),
+                vertex: wgpu::VertexState {
+                    module: &waterfall_shader,
+                    entry_point: Some("vs_waterfall_full"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<SurfaceVertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![
+                            0 => Float32x3,
+                            1 => Uint32,
+                            2 => Uint8x4,
+                        ],
+                    })],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &waterfall_shader,
+                    entry_point: Some("fs_waterfall"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: HDR_FORMAT,
+                        blend: Some(waterfall_blend),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: surface_primitive_state(false),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::Greater),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+        let waterfall_packed_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("animated 3D waterfalls packed"),
+                layout: Some(&waterfall_layout),
+                vertex: wgpu::VertexState {
+                    module: &waterfall_shader,
+                    entry_point: Some("vs_waterfall_packed"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<PackedSurfaceVertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![
+                            0 => Uint32,
+                            1 => Uint32,
+                            2 => Uint8x4,
+                        ],
+                    })],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &waterfall_shader,
+                    entry_point: Some("fs_waterfall"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: HDR_FORMAT,
+                        blend: Some(waterfall_blend),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: surface_primitive_state(false),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::Greater),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+
         let gpu_timing = GpuTiming::new(&device, &queue);
         let indirect_supported = device
             .features()
@@ -6984,7 +10675,9 @@ impl Renderer {
             label: Some("terrain indirect draws"),
             size: (MAX_WORLD_COMMANDS * std::mem::size_of::<wgpu::util::DrawIndexedIndirectArgs>())
                 as u64,
-            usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::INDIRECT
+                | wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let light_indirect_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -7025,6 +10718,8 @@ impl Renderer {
             landmark_pipeline,
             packed_landmark_pipeline,
             tree_pipeline,
+            tree_impostors,
+            ground_cover,
             flora_pipeline,
             sun_shadows,
             night_pipeline,
@@ -7041,6 +10736,65 @@ impl Renderer {
             post_bg,
             world_aa,
             hdr: None,
+            bloom_bgl,
+            bloom_prefilter_pipeline,
+            bloom_downsample_pipeline,
+            bloom_upsample_pipeline,
+            gtao_compute_bgl,
+            gtao_blur_bgl,
+            gtao_apply_bgl,
+            gtao_compute_pipeline,
+            gtao_blur_pipeline,
+            gtao_apply_pipeline,
+            volumetric_rays_bgl,
+            volumetric_blur_bgl,
+            volumetric_apply_bgl,
+            volumetric_rays_pipeline,
+            volumetric_blur_pipeline,
+            volumetric_apply_pipeline,
+            taa_buf,
+            taa_bgl,
+            taa_pipeline,
+            taa_history: None,
+            taa_frame_index: 0,
+            taa_jitter_enabled: true,
+            ambient_life_buf,
+            ambient_life_bg,
+            ambient_motes_pipeline,
+            ambient_birds_pipeline,
+            _water_ripples_tex: water_ripples_tex,
+            water_ripples_view,
+            _water_foam_tex: water_foam_tex,
+            water_foam_view,
+            _water_dummy_cloud_tex: water_dummy_cloud_tex,
+            water_dummy_cloud_view,
+            water_linear_clamp_samp,
+            water_linear_repeat_samp,
+            water_frame_buf,
+            water_inv_planar_vp_buf,
+            water_depth_copy_bgl,
+            water_depth_copy_pipeline,
+            water_hiz_base_bgl,
+            water_hiz_down_bgl,
+            water_hiz_base_pipeline,
+            water_hiz_down_pipeline,
+            water_planar_down_bgl,
+            water_planar_down_pipeline,
+            water_planar_bg,
+            water_planar_sky_pipeline,
+            water_planar_full_pipeline,
+            water_planar_packed_pipeline,
+            water_planar_opaque_full_pipeline,
+            water_planar_opaque_packed_pipeline,
+            water_scene_bgl,
+            water_full_pipeline,
+            water_packed_pipeline,
+            water_opaque_full_pipeline,
+            water_opaque_packed_pipeline,
+            water_ocean_fast_full_pipeline,
+            water_ocean_fast_packed_pipeline,
+            waterfall_full_pipeline,
+            waterfall_packed_pipeline,
             _grade_lut_texture: grade_lut_texture,
             grade_lut_view,
             grade_sampler,
@@ -7057,8 +10811,17 @@ impl Renderer {
             atmo_lut_view,
             atmo_lut_sampler,
             sky_model_buf,
+            lookdev_buf,
             sky_environment,
             cloud_shadows,
+            aerial_lut,
+            water_prepass,
+            planar_feedback_gate,
+            world_hiz_culler,
+            terrain_atlas,
+            next_chunk_uid: 1,
+            hiz_depth_gen: 1,
+            hiz_scene_dirty: true,
             _climate_texture: climate_texture,
             climate_view,
             climate_sampler,
@@ -7099,12 +10862,19 @@ impl Renderer {
             buffer_uploads,
             indirect_buf,
             light_indirect_buf,
+            planar_indirect_buf: None,
             indirect_first_instance,
             resident: ResidentGpuStore::default(),
-            tree_assets: HashMap::new(),
-            tree_asset_users: HashMap::new(),
+            tree_assets: std::array::from_fn(|_| None),
+            tree_asset_users: [0; vearth_gen::vegetation::TREE_PROFILE_COUNT],
             tree_asset_requests,
             tree_asset_results,
+            uniforms_scratch: Vec::new(),
+            tree_uniforms_scratch: Vec::new(),
+            shadow_models_scratch: Vec::new(),
+            planar_main_visible_scratch: HashSet::new(),
+            planar_grouped_scratch: BTreeMap::new(),
+            planar_indirect_commands_scratch: Vec::new(),
             player_parts: Vec::new(),
             mesh_stats: GpuMeshStats::default(),
             pending_uploads: GpuUploadStats::default(),
@@ -7161,6 +10931,15 @@ impl Renderer {
 
     pub fn post_process_settings(&self) -> PostProcessSettings {
         self.post_process_settings
+    }
+
+    /// Enable or disable sub-pixel Halton(2, 3) TAA projection jitter.
+    pub fn set_taa_jitter_enabled(&mut self, enabled: bool) {
+        if self.taa_jitter_enabled != enabled {
+            self.taa_jitter_enabled = enabled;
+            self.taa_history = None;
+            self.taa_frame_index = 0;
+        }
     }
 
     pub fn set_post_process_settings(&mut self, settings: PostProcessSettings) {
@@ -7276,51 +11055,50 @@ impl Renderer {
     }
 
     fn retain_tree_profiles(&mut self, trees: &[TreeInstanceGpu]) {
-        let profiles: HashSet<_> = trees.iter().map(|tree| tree.profile).collect();
-        for profile in profiles {
-            let users = self.tree_asset_users.entry(profile).or_default();
-            *users += 1;
+        let mut seen = [false; vearth_gen::vegetation::TREE_PROFILE_COUNT];
+        for tree in trees {
+            let idx = tree.profile as usize;
+            if idx < seen.len() && !seen[idx] {
+                seen[idx] = true;
+                self.tree_asset_users[idx] += 1;
+            }
         }
     }
 
     fn request_tree_profile(&mut self, profile: TreeProfileId) {
-        if self.tree_assets.contains_key(&profile) {
+        let idx = profile as usize;
+        if idx >= self.tree_assets.len() || self.tree_assets[idx].is_some() {
             return;
         }
-        self.tree_assets.insert(profile, TreeAssetState::Pending);
+        self.tree_assets[idx] = Some(TreeAssetState::Pending);
         if self.tree_asset_requests.send(profile).is_err() {
-            self.tree_assets.remove(&profile);
+            self.tree_assets[idx] = None;
             log::warn!("near-tree asset worker stopped before {profile:?} could be built");
         }
     }
 
     fn release_tree_profiles(&mut self, trees: &[TreeInstanceGpu]) {
-        let profiles: HashSet<_> = trees.iter().map(|tree| tree.profile).collect();
-        for profile in profiles {
-            let remove = self
-                .tree_asset_users
-                .get_mut(&profile)
-                .is_some_and(|users| {
-                    *users = users.saturating_sub(1);
-                    *users == 0
-                });
-            if remove {
-                self.tree_asset_users.remove(&profile);
-                self.tree_assets.remove(&profile);
+        let mut seen = [false; vearth_gen::vegetation::TREE_PROFILE_COUNT];
+        for tree in trees {
+            let idx = tree.profile as usize;
+            if idx < seen.len() && !seen[idx] {
+                seen[idx] = true;
+                let users = &mut self.tree_asset_users[idx];
+                *users = users.saturating_sub(1);
+                if *users == 0 {
+                    self.tree_assets[idx] = None;
+                }
             }
         }
     }
 
     fn collect_tree_assets(&mut self) {
         while let Ok(built) = self.tree_asset_results.try_recv() {
-            if self
-                .tree_asset_users
-                .get(&built.profile)
-                .copied()
-                .unwrap_or_default()
-                == 0
-            {
-                self.tree_assets.remove(&built.profile);
+            let idx = built.profile as usize;
+            if idx >= self.tree_assets.len() || self.tree_asset_users[idx] == 0 {
+                if idx < self.tree_assets.len() {
+                    self.tree_assets[idx] = None;
+                }
                 continue;
             }
             let vbuf = self
@@ -7350,22 +11128,19 @@ impl Renderer {
                     wgpu::IndexFormat::Uint32,
                 ),
             };
-            let ready_at = match self.tree_assets.get(&built.profile) {
+            let ready_at = match &self.tree_assets[idx] {
                 Some(TreeAssetState::Ready(asset)) => asset.ready_at,
                 _ => Instant::now(),
             };
-            self.tree_assets.insert(
-                built.profile,
-                TreeAssetState::Ready(TreeAssetGpu {
-                    vbuf,
-                    ibuf,
-                    lod_indices: built.lod_indices,
-                    index_format,
-                    height_m: built.height_m,
-                    radius_m: built.radius_m,
-                    ready_at,
-                }),
-            );
+            self.tree_assets[idx] = Some(TreeAssetState::Ready(TreeAssetGpu {
+                vbuf,
+                ibuf,
+                lod_indices: built.lod_indices,
+                index_format,
+                height_m: built.height_m,
+                radius_m: built.radius_m,
+                ready_at,
+            }));
         }
     }
 
@@ -7374,8 +11149,8 @@ impl Renderer {
     pub fn pending_tree_assets(&mut self) -> usize {
         self.collect_tree_assets();
         self.tree_assets
-            .values()
-            .filter(|state| matches!(state, TreeAssetState::Pending))
+            .iter()
+            .filter(|state| matches!(state, Some(TreeAssetState::Pending)))
             .count()
     }
 
@@ -7392,12 +11167,15 @@ impl Renderer {
             .iter()
             .filter_map(|draw| self.resident.get(draw.resident))
             .filter(|cell| {
-                cell.trees
+                cell.trees_bound.is_some_and(|(center, radius)| {
+                    center.distance(cam_pos) - radius < NEAR_TREE_FADE_OUTER_M
+                }) && cell
+                    .trees
                     .iter()
                     .all(|tree| tree.origin.distance(cam_pos) < NEAR_TREE_FADE_OUTER_M)
             })
             .flat_map(|cell| &cell.trees)
-            .filter_map(|tree| match self.tree_assets.get(&tree.profile) {
+            .filter_map(|tree| match &self.tree_assets[tree.profile as usize] {
                 Some(TreeAssetState::Ready(asset)) => Some(
                     TREE_READINESS_FADE
                         .saturating_sub(now.saturating_duration_since(asset.ready_at)),
@@ -7412,14 +11190,31 @@ impl Renderer {
     /// Streaming may retain many distant cells; they must not create
     /// background asset work merely by becoming resident.
     pub fn prepare_near_tree_assets(&mut self, cam_pos: DVec3, draw_cells: &[DrawCell]) {
-        let needed: HashSet<_> = draw_cells
-            .iter()
-            .filter_map(|draw| self.resident.get(draw.resident))
-            .flat_map(|cell| &cell.trees)
-            .filter(|tree| tree.origin.distance(cam_pos) <= NEAR_TREE_FADE_OUTER_M)
-            .map(|tree| tree.profile)
-            .collect();
-        for profile in needed {
+        let mut needed = [false; vearth_gen::vegetation::TREE_PROFILE_COUNT];
+        let mut to_request = Vec::new();
+        let outer_sq = NEAR_TREE_FADE_OUTER_M * NEAR_TREE_FADE_OUTER_M;
+        for draw in draw_cells {
+            let Some(cell) = self.resident.get(draw.resident) else {
+                continue;
+            };
+            let Some((center, radius)) = cell.trees_bound else {
+                continue;
+            };
+            let max_dist = NEAR_TREE_FADE_OUTER_M + radius;
+            if center.distance_squared(cam_pos) > max_dist * max_dist {
+                continue;
+            }
+            for tree in &cell.trees {
+                if tree.origin.distance_squared(cam_pos) <= outer_sq {
+                    let idx = tree.profile as usize;
+                    if idx < needed.len() && !needed[idx] {
+                        needed[idx] = true;
+                        to_request.push(tree.profile);
+                    }
+                }
+            }
+        }
+        for profile in to_request {
             self.request_tree_profile(profile);
         }
         self.collect_tree_assets();
@@ -7439,6 +11234,7 @@ impl Renderer {
     /// never scans vertices, generates meshes, packs vertices, or narrows
     /// indices.
     pub fn upload_packed_cell(&mut self, resident: ResidentId, packed: &PackedRenderCell) -> u64 {
+        self.hiz_scene_dirty = true;
         let upload_started = Instant::now();
         let arena_pages_before = self.packed_arena.pages.len() + self.full_arena.pages.len();
         let light_pages_before = self.light_arena.pages.len();
@@ -7488,12 +11284,41 @@ impl Renderer {
                 )
             };
             let frame = ChunkFrame::of(chunk.addr);
+            let model_mat = frame.model_matrix();
+            let axes = frame.face_normals();
+            let normal_parameters =
+                world_normal_parameters(model_mat.to_cols_array().map(|value| value as f32));
+            let is_water_batch =
+                is_water_surface_batch(&chunk.vertices, chunk.has_calibration_landmark);
+            let is_deep_open_ocean_batch = is_deep_open_ocean_batch(
+                &chunk.vertices,
+                chunk.has_calibration_landmark,
+                is_water_batch,
+            );
+            let terrain_atlas_disabled = vearth_platform::env::var("VEARTH_TERRAIN_ATLAS")
+                .is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false"));
+            let horiz_half_m = chunk.local_bounds.half_extents[0]
+                .max(chunk.local_bounds.half_extents[2])
+                .max(1.0);
+            // Near-vertical cliff walls (> ~51 deg sustained relief across the
+            // tile) compress vertically under top-down XZ planar projection;
+            // route only those sheer walls to live triplanar terrain_only.
+            let has_sheer_cliff = chunk.local_bounds.half_extents[1] > 1.25 * horiz_half_m;
+            let terrain_atlas_eligible = !terrain_atlas_disabled
+                && chunk.is_terrain_only
+                && !chunk.has_rare_surface
+                && !chunk.has_calibration_landmark
+                && !chunk.has_fragment_feedback
+                && !is_water_batch
+                && !has_sheer_cliff
+                && packed.cell().level >= 11
+                && vertices_within_unit_tile_xz(&chunk.vertices);
+            let chunk_uid = self.next_chunk_uid;
+            self.next_chunk_uid = self.next_chunk_uid.wrapping_add(1).max(1);
             chunks.push(ChunkGpu {
                 detail: chunk.detail.map(|detail| {
                     (
-                        frame
-                            .model_matrix()
-                            .transform_point3(DVec3::from_array(detail.center.map(f64::from))),
+                        model_mat.transform_point3(DVec3::from_array(detail.center.map(f64::from))),
                         f64::from(detail.radius_m),
                         f64::from(detail.min_screen_px),
                     )
@@ -7509,29 +11334,35 @@ impl Renderer {
                 } else {
                     Vec::new()
                 },
-                shadow: chunk.shadow.as_ref().map(|shadow| ShadowIndexGpu {
-                    first_index: (index_stream_layout(
-                        index_data.len() as u64,
-                        shadow_data.len() as u64,
-                    )
-                    .0 / index_alignment) as u32,
-                    index_count: shadow.indices.len() as u32,
-                    ranges: shadow.ranges.clone(),
-                    max_deviation_m: shadow.max_deviation_m,
+                shadow: chunk.shadow.as_ref().map(|shadow| {
+                    if let Some(prefix_count) = chunk.shadow_index_prefix_count {
+                        ShadowIndexGpu {
+                            first_index: 0,
+                            index_count: prefix_count,
+                            ranges: Vec::new(),
+                            max_deviation_m: shadow.max_deviation_m,
+                        }
+                    } else {
+                        ShadowIndexGpu {
+                            first_index: (index_stream_layout(
+                                index_data.len() as u64,
+                                shadow_data.len() as u64,
+                            )
+                            .0 / index_alignment) as u32,
+                            index_count: shadow.indices.len() as u32,
+                            ranges: shadow.ranges.clone(),
+                            max_deviation_m: shadow.max_deviation_m,
+                        }
+                    }
                 }),
                 indices_u16,
                 packed_vertices,
-                model: frame.model_matrix(),
+                model: model_mat,
                 construction_height_phase: construction_material_origin(
-                    frame.model_matrix().w_axis.truncate(),
+                    model_mat.w_axis.truncate(),
                 )[1],
-                axes: frame.face_normals(),
-                normal_parameters: world_normal_parameters(
-                    frame
-                        .model_matrix()
-                        .to_cols_array()
-                        .map(|value| value as f32),
-                ),
+                axes,
+                normal_parameters,
                 bound_center: DVec3::from_array(chunk.bounds.center_ecef),
                 bound_radius: chunk.bounds.radius_m,
                 bound_box: (!chunk.has_calibration_landmark)
@@ -7539,6 +11370,22 @@ impl Renderer {
                 has_calibration_landmark: chunk.has_calibration_landmark,
                 has_fragment_feedback: chunk.has_fragment_feedback,
                 has_rare_surface: chunk.has_rare_surface,
+                is_terrain_only: chunk.is_terrain_only,
+                arch_only: chunk.arch_only,
+                chunk_uid,
+                terrain_atlas_eligible,
+                is_water_batch,
+                is_deep_open_ocean_batch,
+                is_waterfall_batch: is_waterfall_surface_batch(
+                    &chunk.vertices,
+                    chunk.has_calibration_landmark,
+                ),
+                water_altitude_m: if is_water_batch {
+                    sample_water_surface_altitude_m(&chunk.vertices, model_mat)
+                } else {
+                    0.0
+                },
+                water_area_m2: chunk.water_area_m2,
             });
         }
         let new_arena_pages =
@@ -7563,12 +11410,30 @@ impl Renderer {
             }
         });
         let new_light_pages = self.light_arena.pages.len() - light_pages_before;
-        let trees = packed
+        let trees: Vec<TreeInstanceGpu> = packed
             .tree_instances
             .iter()
             .copied()
             .map(live_tree_instance)
             .collect();
+        let trees_bound = if trees.is_empty() {
+            None
+        } else {
+            let mut lo = DVec3::splat(f64::INFINITY);
+            let mut hi = DVec3::splat(f64::NEG_INFINITY);
+            let mut max_h = 0.0_f64;
+            for tree in &trees {
+                lo = lo.min(tree.origin);
+                hi = hi.max(tree.origin);
+                max_h = max_h.max(f64::from(tree.height_m));
+            }
+            let center = (lo + hi) * 0.5;
+            let mut radius_sq = 0.0_f64;
+            for tree in &trees {
+                radius_sq = radius_sq.max(tree.origin.distance_squared(center));
+            }
+            Some((center, radius_sq.sqrt() + max_h * 1.2))
+        };
         let flora_frame = packed.flora_bounds.map(|bounds| {
             let frame = ChunkFrame::of(ChunkAddr {
                 cell: packed.cell(),
@@ -7582,14 +11447,111 @@ impl Renderer {
                 local_y_max: bounds.local_y_max,
             }
         });
+        let (impostor_handle, impostor_profiles_mask) =
+            if let (Some((trees_center, _)), false) = (trees_bound, trees.is_empty()) {
+                let mut mask = 0u64;
+                let mut records = Vec::with_capacity(trees.len());
+                for tree in &trees {
+                    let pid = tree.profile as usize;
+                    if pid < 64 {
+                        mask |= 1u64 << pid;
+                    }
+                    let canonical_h = self.tree_impostors.canonical_height(tree.profile);
+                    let scale = (f64::from(tree.height_m) / f64::from(canonical_h.max(0.1)))
+                        .clamp(0.35, 2.2) as f32;
+                    let local = tree.origin - trees_center;
+                    records.push(crate::tree_impostor::CompactTreeImpostorGpu {
+                        local_pos_scale: [local.x as f32, local.y as f32, local.z as f32, scale],
+                        axis_x_rnd: [
+                            tree.basis.x_axis.x as f32,
+                            tree.basis.x_axis.y as f32,
+                            tree.basis.x_axis.z as f32,
+                            tree.rnd,
+                        ],
+                        axis_y_color: [
+                            tree.basis.y_axis.x as f32,
+                            tree.basis.y_axis.y as f32,
+                            tree.basis.y_axis.z as f32,
+                            tree.color_scale,
+                        ],
+                        axis_z_meta: [
+                            tree.basis.z_axis.x as f32,
+                            tree.basis.z_axis.y as f32,
+                            tree.basis.z_axis.z as f32,
+                            crate::tree_impostor::TreeImpostorSystem::pack_meta(tree.profile),
+                        ],
+                    });
+                }
+                let handle = self
+                    .tree_impostors
+                    .allocate_cell(&self.device, &self.queue, &records);
+                (handle, mask)
+            } else {
+                (None, 0u64)
+            };
+        let ground_cover_bound = packed
+            .ground_cover_bound
+            .map(|(center, radius)| (center, f64::from(radius)));
+        let ground_cover_handle = if let (Some((gc_center, _)), false) =
+            (ground_cover_bound, packed.ground_cover.is_empty())
+        {
+            let gc_records =
+                crate::ground_cover::pack_compact_ground_cover(&packed.ground_cover, gc_center);
+            self.ground_cover
+                .allocate_cell(&self.device, &self.queue, &gc_records)
+        } else {
+            None
+        };
+        let planar_extra_bound = {
+            let mut lo = DVec3::splat(f64::INFINITY);
+            let mut hi = DVec3::splat(f64::NEG_INFINITY);
+            let mut count = 0usize;
+            for ch in &chunks {
+                if ch.index_count == 0
+                    || ch.is_water_batch
+                    || ch.is_waterfall_batch
+                    || ch.has_calibration_landmark
+                    || ch.detail.is_some()
+                {
+                    continue;
+                }
+                lo = lo.min(ch.bound_center);
+                hi = hi.max(ch.bound_center);
+                count += 1;
+            }
+            if count == 0 {
+                None
+            } else {
+                let center = (lo + hi) * 0.5;
+                let mut radius = 0.0_f64;
+                for ch in &chunks {
+                    if ch.index_count == 0
+                        || ch.is_water_batch
+                        || ch.is_waterfall_batch
+                        || ch.has_calibration_landmark
+                        || ch.detail.is_some()
+                    {
+                        continue;
+                    }
+                    radius = radius.max(center.distance(ch.bound_center) + ch.bound_radius);
+                }
+                Some((center, radius))
+            }
+        };
         let cell_gpu = CellGpu {
             upload_generation: 0,
             horizon: vearth_core::lod::CellHorizon::new(packed.cell()),
             chunks,
             lights,
             trees,
+            trees_bound,
+            impostor_handle,
+            impostor_profiles_mask,
+            ground_cover_handle,
+            ground_cover_bound,
             flora: packed.flora.clone(),
             flora_frame,
+            planar_extra_bound,
         };
         let footprint = MeshFootprint::from_cell(&cell_gpu);
         self.retain_tree_profiles(&cell_gpu.trees);
@@ -7627,6 +11589,9 @@ impl Renderer {
     fn release_cell(&mut self, cell: CellGpu) {
         let footprint = MeshFootprint::from_cell(&cell);
         for chunk in &cell.chunks {
+            if chunk.terrain_atlas_eligible {
+                self.terrain_atlas.release_chunk(chunk.chunk_uid);
+            }
             let released = if chunk.packed_vertices {
                 self.packed_arena.free(chunk.allocation)
             } else {
@@ -7642,12 +11607,21 @@ impl Renderer {
         {
             self.mesh_stats.vertex_buffers -= 1;
         }
+        if let Some(handle) = cell.impostor_handle {
+            self.tree_impostors.free_cell(handle);
+        }
+        if let Some(handle) = cell.ground_cover_handle {
+            self.ground_cover.free_cell(handle);
+        }
         self.release_tree_profiles(&cell.trees);
         self.mesh_stats.remove_world_cell(footprint);
         self.refresh_arena_capacity();
     }
 
     pub fn evict(&mut self, residents: &[ResidentId]) {
+        if !residents.is_empty() {
+            self.hiz_scene_dirty = true;
+        }
         for &resident in residents {
             if let Some(old) = self.resident.remove(resident) {
                 self.release_cell(old);
@@ -7690,6 +11664,30 @@ impl Renderer {
         weather: WeatherRenderState,
         player: Option<&PlayerDraw>,
     ) -> FrameStats {
+        self.render_with_display_size(
+            target, depth, width, height, width, height, cam_pos, view_rot, fov_y, draw_cells,
+            lighting, weather, player,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_with_display_size(
+        &mut self,
+        target: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        display_width: u32,
+        display_height: u32,
+        cam_pos: DVec3,
+        view_rot: DMat4,
+        fov_y: f64,
+        draw_cells: &[DrawCell],
+        lighting: Lighting,
+        weather: WeatherRenderState,
+        player: Option<&PlayerDraw>,
+    ) -> FrameStats {
+        self.water_prepass.poll_readback(&self.device);
         self.prepare_near_tree_assets(cam_pos, draw_cells);
         let timing_slot = self
             .gpu_timing
@@ -7701,12 +11699,23 @@ impl Renderer {
             .as_ref()
             .and_then(|timing| timing.latest.map(|_| timing.latest_frame_id));
         let cloud_active = self.clouds_visible && weather.surface[3] >= 0.0;
+        let disp_w = display_width.max(1);
+        let disp_h = display_height.max(1);
 
-        let hdr_rebuilt = self
-            .hdr
-            .as_ref()
-            .is_none_or(|hdr| hdr.width != width || hdr.height != height || hdr.depth != *depth);
+        let hdr_rebuilt = self.hdr.as_ref().is_none_or(|hdr| {
+            hdr.width != width
+                || hdr.height != height
+                || hdr.display_width != disp_w
+                || hdr.display_height != disp_h
+                || hdr.depth != *depth
+        });
         if hdr_rebuilt {
+            self.hiz_depth_gen = self.hiz_depth_gen.wrapping_add(1);
+            self.water_prepass
+                .resize(&self.device, width.max(1), height.max(1));
+            self.world_hiz_culler
+                .resize(&self.device, &self.queue, width.max(1), height.max(1));
+            self.world_hiz_culler.invalidate_depth_views();
             let texture = self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("HDR scene"),
                 size: wgpu::Extent3d {
@@ -7719,32 +11728,582 @@ impl Renderer {
                 dimension: wgpu::TextureDimension::D2,
                 format: HDR_FORMAT,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
             });
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            let tone_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("tone-map resources"),
-                layout: &self.tone_bgl,
+            let scene_w = width.max(1);
+            let scene_h = height.max(1);
+            let hiz_width = (scene_w / 2).max(1);
+            let hiz_height = (scene_h / 2).max(1);
+            let hiz_mip_count = 7u32.min(hiz_width.max(hiz_height).ilog2() + 1);
+            let scene_color_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("water opaque scene color snapshot"),
+                size: wgpu::Extent3d {
+                    width: scene_w,
+                    height: scene_h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: HDR_FORMAT,
+                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let scene_color_view =
+                scene_color_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let scene_depth_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("water opaque scene depth snapshot"),
+                size: wgpu::Extent3d {
+                    width: scene_w,
+                    height: scene_h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: DEPTH_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let scene_depth_view =
+                scene_depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let depth_copy_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("water scene depth copy"),
+                layout: &self.water_depth_copy_bgl,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(depth),
+                }],
+            });
+            let scene_hiz_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("water 7-mip conservative Hi-Z"),
+                size: wgpu::Extent3d {
+                    width: hiz_width,
+                    height: hiz_height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: hiz_mip_count,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R32Float,
+                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let scene_hiz_view = scene_hiz_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let hiz_mip_views: Vec<wgpu::TextureView> = (0..hiz_mip_count)
+                .map(|mip| {
+                    scene_hiz_tex.create_view(&wgpu::TextureViewDescriptor {
+                        label: Some("water Hi-Z mip view"),
+                        base_mip_level: mip,
+                        mip_level_count: Some(1),
+                        ..Default::default()
+                    })
+                })
+                .collect();
+            let hiz_base_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("water Hi-Z base"),
+                layout: &self.water_hiz_base_bgl,
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&view),
+                        resource: wgpu::BindingResource::TextureView(&scene_depth_view),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&self.grade_lut_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&self.grade_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(depth),
+                        resource: wgpu::BindingResource::TextureView(&hiz_mip_views[0]),
                     },
                 ],
             });
+            let mut hiz_down_bgs = Vec::with_capacity(hiz_mip_count.saturating_sub(1) as usize);
+            for mip in 1..hiz_mip_count {
+                let mw = (hiz_width >> mip).max(1);
+                let mh = (hiz_height >> mip).max(1);
+                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("water Hi-Z downsample"),
+                    layout: &self.water_hiz_down_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(
+                                &hiz_mip_views[mip as usize],
+                            ),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(
+                                &hiz_mip_views[(mip - 1) as usize],
+                            ),
+                        },
+                    ],
+                });
+                hiz_down_bgs.push((mw, mh, bg));
+            }
+            let planar_w = (scene_w / 3).max(1);
+            let planar_h = (scene_h / 3).max(1);
+            let planar_mip_count = (planar_w.min(planar_h).ilog2().min(4) + 1).max(1);
+            let planar_refl_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("water third-res planar reflection"),
+                size: wgpu::Extent3d {
+                    width: planar_w,
+                    height: planar_h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: planar_mip_count,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: HDR_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::STORAGE_BINDING,
+                view_formats: &[],
+            });
+            let planar_refl_view =
+                planar_refl_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let planar_mip_views: Vec<wgpu::TextureView> = (0..planar_mip_count)
+                .map(|mip| {
+                    planar_refl_tex.create_view(&wgpu::TextureViewDescriptor {
+                        label: Some("water planar reflection mip"),
+                        base_mip_level: mip,
+                        mip_level_count: Some(1),
+                        ..Default::default()
+                    })
+                })
+                .collect();
+            let planar_refl_mip0_view = planar_mip_views[0].clone();
+            let mut planar_down_bgs =
+                Vec::with_capacity(planar_mip_count.saturating_sub(1) as usize);
+            for mip in 1..planar_mip_count {
+                let mw = (planar_w >> mip).max(1);
+                let mh = (planar_h >> mip).max(1);
+                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("water planar reflection downsample"),
+                    layout: &self.water_planar_down_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(
+                                &planar_mip_views[(mip - 1) as usize],
+                            ),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(
+                                &planar_mip_views[mip as usize],
+                            ),
+                        },
+                    ],
+                });
+                planar_down_bgs.push((mw, mh, bg));
+            }
+            let planar_refl_depth_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("water fifth-res planar reflection depth"),
+                size: wgpu::Extent3d {
+                    width: planar_w,
+                    height: planar_h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: DEPTH_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            let planar_refl_depth_view =
+                planar_refl_depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let dummy_scene_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("water surface scene (no clouds)"),
+                layout: &self.water_scene_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.water_frame_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&scene_color_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&scene_depth_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(&scene_hiz_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(&planar_refl_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::TextureView(&self.water_dummy_cloud_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::TextureView(&self.water_ripples_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: wgpu::BindingResource::Sampler(&self.water_linear_clamp_samp),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: wgpu::BindingResource::Sampler(&self.water_linear_repeat_samp),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 9,
+                        resource: wgpu::BindingResource::TextureView(&self.water_foam_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 10,
+                        resource: wgpu::BindingResource::TextureView(
+                            self.water_prepass.shore_sdf_view(),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 11,
+                        resource: wgpu::BindingResource::TextureView(self.water_prepass.ssr_view()),
+                    },
+                ],
+            });
+            let water = WaterTargets {
+                scene_color_tex,
+                scene_color_view,
+                _scene_depth_tex: scene_depth_tex,
+                scene_depth_view,
+                depth_copy_bg,
+                _scene_hiz_tex: scene_hiz_tex,
+                scene_hiz_view,
+                hiz_width,
+                hiz_height,
+                hiz_mip_count,
+                hiz_base_bg,
+                hiz_down_bgs,
+                _planar_refl_tex: planar_refl_tex,
+                planar_refl_view,
+                planar_refl_mip0_view,
+                planar_down_bgs,
+                _planar_refl_depth_tex: planar_refl_depth_tex,
+                planar_refl_depth_view,
+                dummy_scene_bg,
+                cloud_scene_bgs: [None, None],
+            };
+            let gtao_w = (scene_w / 2).max(1);
+            let gtao_h = (scene_h / 2).max(1);
+            let gtao_raw_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("half-res GTAO raw"),
+                size: wgpu::Extent3d {
+                    width: gtao_w,
+                    height: gtao_h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: HDR_FORMAT,
+                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let gtao_raw_view = gtao_raw_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let gtao_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("half-res GTAO blurred"),
+                size: wgpu::Extent3d {
+                    width: gtao_w,
+                    height: gtao_h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: HDR_FORMAT,
+                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let gtao_view = gtao_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let gtao_compute_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("gtao compute"),
+                layout: &self.gtao_compute_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(depth),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&gtao_raw_view),
+                    },
+                ],
+            });
+            let gtao_blur_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("gtao blur"),
+                layout: &self.gtao_blur_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&gtao_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&gtao_raw_view),
+                    },
+                ],
+            });
+            let gtao_apply_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("gtao apply"),
+                layout: &self.gtao_apply_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(depth),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&gtao_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Sampler(&self.water_linear_clamp_samp),
+                    },
+                ],
+            });
+            let gtao = GtaoTargets {
+                _raw_tex: gtao_raw_tex,
+                _tex: gtao_tex,
+                width: gtao_w,
+                height: gtao_h,
+                compute_bg: gtao_compute_bg,
+                blur_bg: gtao_blur_bg,
+                apply_bg: gtao_apply_bg,
+            };
+
+            let vol_w = (scene_w / 4).max(1);
+            let vol_h = (scene_h / 4).max(1);
+            let vol_raw_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("quarter-res volumetric rays raw"),
+                size: wgpu::Extent3d {
+                    width: vol_w,
+                    height: vol_h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: HDR_FORMAT,
+                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let vol_raw_view = vol_raw_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let vol_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("quarter-res volumetric rays blurred"),
+                size: wgpu::Extent3d {
+                    width: vol_w,
+                    height: vol_h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: HDR_FORMAT,
+                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let vol_view = vol_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let vol_rays_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("volumetric rays"),
+                layout: &self.volumetric_rays_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(depth),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&vol_raw_view),
+                    },
+                ],
+            });
+            let vol_blur_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("volumetric blur"),
+                layout: &self.volumetric_blur_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&vol_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&vol_raw_view),
+                    },
+                ],
+            });
+            let vol_apply_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("volumetric apply"),
+                layout: &self.volumetric_apply_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&vol_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Sampler(&self.water_linear_clamp_samp),
+                    },
+                ],
+            });
+            let volumetric = VolumetricTargets {
+                _raw_tex: vol_raw_tex,
+                _tex: vol_tex,
+                width: vol_w,
+                height: vol_h,
+                rays_bg: vol_rays_bg,
+                blur_bg: vol_blur_bg,
+                apply_bg: vol_apply_bg,
+            };
+
+            let taa_history_textures: [wgpu::Texture; 2] = std::array::from_fn(|idx| {
+                self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some(if idx == 0 {
+                        "taa history 0"
+                    } else {
+                        "taa history 1"
+                    }),
+                    size: wgpu::Extent3d {
+                        width: disp_w,
+                        height: disp_h,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: HDR_FORMAT,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::STORAGE_BINDING
+                        | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                })
+            });
+            let taa_history_views: [wgpu::TextureView; 2] = std::array::from_fn(|idx| {
+                taa_history_textures[idx].create_view(&wgpu::TextureViewDescriptor::default())
+            });
+            let taa_resolve_bgs: [wgpu::BindGroup; 2] = std::array::from_fn(|read_idx| {
+                let write_idx = 1 - read_idx;
+                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("taa resolve"),
+                    layout: &self.taa_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(
+                                &taa_history_views[read_idx],
+                            ),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(depth),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(
+                                &taa_history_views[write_idx],
+                            ),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::Sampler(&self.water_linear_clamp_samp),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: self.taa_buf.as_entire_binding(),
+                        },
+                    ],
+                })
+            });
+
+            let bloom_textures: [wgpu::Texture; BLOOM_MIPS] = std::array::from_fn(|mip| {
+                let bw = (width >> (mip + 1)).max(1);
+                let bh = (height >> (mip + 1)).max(1);
+                self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("hdr bloom mip"),
+                    size: wgpu::Extent3d {
+                        width: bw,
+                        height: bh,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: HDR_FORMAT,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+            });
+            let bloom_views: [wgpu::TextureView; BLOOM_MIPS] = std::array::from_fn(|mip| {
+                bloom_textures[mip].create_view(&wgpu::TextureViewDescriptor::default())
+            });
+            let make_bloom_bg = |src: &wgpu::TextureView| {
+                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("bloom source"),
+                    layout: &self.bloom_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(src),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&self.grade_sampler),
+                        },
+                    ],
+                })
+            };
+            let prefilter_bgs: [wgpu::BindGroup; 2] =
+                std::array::from_fn(|idx| make_bloom_bg(&taa_history_views[idx]));
+            let mip_bgs: [wgpu::BindGroup; BLOOM_MIPS] =
+                std::array::from_fn(|mip| make_bloom_bg(&bloom_views[mip]));
+            let tone_bgs: [wgpu::BindGroup; 2] = std::array::from_fn(|idx| {
+                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("tone-map resources"),
+                    layout: &self.tone_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&taa_history_views[idx]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&self.grade_lut_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(&self.grade_sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(depth),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::TextureView(&bloom_views[0]),
+                        },
+                    ],
+                })
+            });
+            let taa = TaaTargets {
+                _history_textures: taa_history_textures,
+                history_views: taa_history_views,
+                resolve_bgs: taa_resolve_bgs,
+                read_index: 0,
+            };
             self.hdr = Some(HdrTarget {
                 multisample: self.world_aa.targets(
                     &self.device,
@@ -7755,9 +12314,21 @@ impl Renderer {
                 ),
                 width,
                 height,
-                _texture: texture,
+                display_width: disp_w,
+                display_height: disp_h,
+                texture,
                 view,
-                tone_bg,
+                water,
+                gtao,
+                volumetric,
+                taa,
+                bloom: BloomTargets {
+                    _textures: bloom_textures,
+                    views: bloom_views,
+                    prefilter_bgs,
+                    mip_bgs,
+                },
+                tone_bgs,
                 depth: depth.clone(),
             });
         }
@@ -7766,12 +12337,6 @@ impl Renderer {
             .as_ref()
             .expect("HDR target initialized")
             .view
-            .clone();
-        let tone_bg = self
-            .hdr
-            .as_ref()
-            .expect("HDR target initialized")
-            .tone_bg
             .clone();
 
         let (cloud_width, cloud_height) = cloud_target_dimensions(width, height);
@@ -7848,7 +12413,37 @@ impl Renderer {
         let aspect = width as f64 / height as f64;
         let proj =
             glam::dcamera::rh::proj::directx::perspective_infinite_reverse(fov_y, aspect, 0.05);
-        let view_proj = proj * view_rot;
+        let unjittered_view_proj = proj * view_rot;
+        let taa_history_valid = !hdr_rebuilt
+            && self.taa_history.is_some_and(|prev| {
+                let moved_m = cam_pos.distance(prev.camera_ecef);
+                let prev_fwd = prev.view_rot.row(2).truncate();
+                let cur_fwd = view_rot.row(2).truncate();
+                moved_m < 500.0 && prev_fwd.dot(cur_fwd) > 0.5
+            });
+        // Scale Halton(2, 3) jitter sequence to 16 phases when temporally
+        // upscaling so sub-pixel display coverage converges crisply.
+        let upscaling = disp_w != width.max(1) || disp_h != height.max(1);
+        let [taa_ndc_jitter_x, taa_ndc_jitter_y] = if self.taa_jitter_enabled && taa_history_valid {
+            let sample = (self.taa_frame_index
+                % if upscaling {
+                    16
+                } else {
+                    TAA_HALTON_SAMPLES as u32
+                })
+                + 1;
+            let jx = halton_radical_inverse(sample, 2) - 0.5;
+            let jy = halton_radical_inverse(sample, 3) - 0.5;
+            [
+                jx * 2.0 / width.max(1) as f64,
+                -jy * 2.0 / height.max(1) as f64,
+            ]
+        } else {
+            [0.0, 0.0]
+        };
+        let view_proj =
+            DMat4::from_translation(DVec3::new(taa_ndc_jitter_x, taa_ndc_jitter_y, 0.0))
+                * unjittered_view_proj;
         let vp32 = Mat4::from_cols_array(&view_proj.to_cols_array().map(|v| v as f32));
 
         let previous_cloud_state = self.cloud_history;
@@ -7858,7 +12453,7 @@ impl Renderer {
                 cloud_history_compatible(previous, cam_pos, weather, lighting)
             });
         let previous_view_proj =
-            previous_cloud_state.map_or(view_proj, |previous| previous.view_proj);
+            previous_cloud_state.map_or(unjittered_view_proj, |previous| previous.view_proj);
         let camera_to_previous =
             previous_cloud_state.map_or(DVec3::ZERO, |previous| cam_pos - previous.camera_ecef);
         let drift_elapsed = self
@@ -8021,25 +12616,30 @@ impl Renderer {
             weather.weather5[0],
         );
         let sky_visibility = SkyVisibility::at(cam_pos, lighting);
-        let base_exposure = {
-            let x = ((observer_up.dot(lighting.direction_ecef) + 0.10) / 0.30).clamp(0.0, 1.0);
-            let daylight = x * x * (3.0 - 2.0 * x);
-            // A pristine moonless site permits more visual adaptation than a
-            // city or moonlit sky. Keep the range restrained: this is an
-            // unaided-eye simulation, not a long-exposure camera response.
-            let dark_quality =
-                f64::from(((sky_visibility.limiting_magnitude - 4.5) / 3.1).clamp(0.0, 1.0));
-            let dark_exposure = 1.55 + 0.58 * dark_quality;
-            dark_exposure + (0.88 - dark_exposure) * daylight
-        };
-        // Bright aerosol and humid haze prompt visual/camera adaptation. A
-        // small exposure reduction preserves chromatic contrast instead of
-        // letting the filmic shoulder compress every wavelength toward white.
-        let visibility_haze =
-            (18_000.0 / f64::from(weather.weather0[2]).max(120.0)).clamp(0.0, 1.0);
-        let haze_adaptation = f64::from(weather.surface[2]) * 0.14
-            + f64::from(weather.weather0[1]) * visibility_haze * 0.11;
-        let exposure = base_exposure * (1.0 - haze_adaptation.clamp(0.0, 0.22));
+        let dark_quality = ((sky_visibility.limiting_magnitude - 4.5) / 3.1).clamp(0.0, 1.0);
+        let solar_elevation_deg = (observer_up.dot(lighting.direction_ecef).clamp(-1.0, 1.0))
+            .asin()
+            .to_degrees() as f32;
+        let overcast = smoothstep_f32(2.4, 8.5, weather.weather5[3]);
+        let mut lookdev = evaluate_lookdev(
+            solar_elevation_deg,
+            overcast,
+            weather.weather0[1],
+            weather.weather6[0],
+            weather.weather1[1],
+            weather.weather0[2],
+            dark_quality,
+        );
+        apply_lookdev_aerosol(
+            &mut lookdev,
+            weather.surface[2],
+            weather.weather6[0],
+            weather.weather0[1],
+            solar_elevation_deg,
+        );
+        self.queue
+            .write_buffer(&self.lookdev_buf, 0, bytemuck::bytes_of(&lookdev));
+        let exposure = f64::from(lookdev.sky_zenith[3]);
         // The catalog is magnitude-sorted. Avoid processing tens of thousands
         // of faint vertices when the current city/Moon/twilight budget could
         // not reveal them; directional domes only reduce this upper bound.
@@ -8121,8 +12721,20 @@ impl Renderer {
                     cam_pos.z.rem_euclid(8192.0) as f32,
                     f32::from(cloud_active),
                 ],
-                aerial_sunward: sky_lighting.horizon_radiance[0],
-                aerial_side: sky_lighting.horizon_radiance[1],
+                // Pack TAA NDC jitter into unused `.w` lanes of aerial_sunward/aerial_side
+                // so temporal cloud reprojection computes zero motion on stationary cameras.
+                aerial_sunward: [
+                    sky_lighting.horizon_radiance[0][0],
+                    sky_lighting.horizon_radiance[0][1],
+                    sky_lighting.horizon_radiance[0][2],
+                    taa_ndc_jitter_x as f32,
+                ],
+                aerial_side: [
+                    sky_lighting.horizon_radiance[1][0],
+                    sky_lighting.horizon_radiance[1][1],
+                    sky_lighting.horizon_radiance[1][2],
+                    taa_ndc_jitter_y as f32,
+                ],
                 aerial_away: sky_lighting.horizon_radiance[2],
                 cloud_drift: [
                     self.cloud_drift.x as f32,
@@ -8141,8 +12753,36 @@ impl Renderer {
             }),
         );
 
-        let planes = frustum_planes(&view_proj);
+        let planes = frustum_planes(&unjittered_view_proj);
         let tree_pixel_scale = f64::from(height) / (2.0 * (fov_y * 0.5).tan());
+
+        let taa_prev_vp = self
+            .taa_history
+            .map_or(unjittered_view_proj, |prev| prev.unjittered_view_proj);
+        let taa_cam_delta = self
+            .taa_history
+            .map_or(DVec3::ZERO, |prev| cam_pos - prev.camera_ecef);
+        self.queue.write_buffer(
+            &self.taa_buf,
+            0,
+            bytemuck::bytes_of(&TaaUniform {
+                unjittered_view_proj: unjittered_view_proj.to_cols_array().map(|v| v as f32),
+                prev_unjittered_view_proj: taa_prev_vp.to_cols_array().map(|v| v as f32),
+                inv_jittered_view_proj: inv_vp.to_cols_array().map(|v| v as f32),
+                camera_to_prev_valid: [
+                    taa_cam_delta.x as f32,
+                    taa_cam_delta.y as f32,
+                    taa_cam_delta.z as f32,
+                    if taa_history_valid { 1.0 } else { 0.0 },
+                ],
+                jitter_inv_size: [
+                    taa_ndc_jitter_x as f32,
+                    taa_ndc_jitter_y as f32,
+                    1.0 / disp_w as f32,
+                    1.0 / disp_h as f32,
+                ],
+            }),
+        );
 
         struct VisibleChunk<'a> {
             cell: CellId,
@@ -8161,7 +12801,7 @@ impl Renderer {
 
         struct VisibleTree<'a> {
             cell: CellId,
-            tree_index: usize,
+            is_primary: bool,
             lod: usize,
             lod_alpha: f32,
             profile: TreeProfileId,
@@ -8172,6 +12812,24 @@ impl Renderer {
             near_blend: f32,
             color_scale: f32,
             distance_sq: f64,
+        }
+
+        struct ImpostorCellCandidate {
+            cell: CellId,
+            fade: f32,
+            impostor_blend: f32,
+            dist_sq: f64,
+            center_rel: DVec3,
+            handle: crate::tree_impostor::ImpostorArenaHandle,
+            profiles_mask: u64,
+        }
+
+        struct GroundCoverCellCandidate {
+            fade: f32,
+            dist_sq: f64,
+            fully_inside: bool,
+            center_rel: DVec3,
+            handle: crate::ground_cover::GroundCoverArenaHandle,
         }
 
         struct ShadowChunk<'a> {
@@ -8212,7 +12870,31 @@ impl Renderer {
                 false,
             ) | receiver_refresh_mask
         });
+        let shadow_max_cam_dist = match (&desired_sun_shadow_cascades, &population_cascades) {
+            (Some(desired), Some(rendered)) if possible_shadow_updates != 0 => desired
+                .iter()
+                .chain(rendered.iter())
+                .enumerate()
+                .filter(|(i, _)| possible_shadow_updates & (1 << (i % SUN_SHADOW_CASCADES)) != 0)
+                .map(|(_, c)| {
+                    let c_dist = (c.center_ecef - cam_pos).length();
+                    let z_extent = c.depth_extent_m.max(c.radius_m);
+                    let box_diag = (2.0 * c.radius_m * c.radius_m + z_extent * z_extent).sqrt();
+                    c_dist + box_diag
+                })
+                .fold(0.0_f64, f64::max),
+            _ => 0.0,
+        };
         let mut near_tree_cells: HashMap<CellId, f32> = HashMap::new();
+        let mut impostor_cells: Vec<ImpostorCellCandidate> = Vec::new();
+        let mut ground_cover_cells: Vec<GroundCoverCellCandidate> = Vec::new();
+        let mut needed_impostor_profiles: Vec<TreeProfileId> = Vec::new();
+        let mut seen_impostor_profiles = [false; vearth_gen::vegetation::TREE_PROFILE_COUNT];
+        let mut tree_instance_count = 0usize;
+        let track_ambient_life = camera_altitude_m < AMBIENT_LIFE_MAX_ALT_M;
+        let mut ambient_best_surface_dist_sq = f64::INFINITY;
+        let mut ambient_local_surface_alt_m = 0.0_f64;
+        let mut ambient_near_land_present = false;
         let mut resident_draw_cells = 0usize;
         let mut missing_draw_cells = 0usize;
         let mut candidate_chunks = 0usize;
@@ -8252,49 +12934,147 @@ impl Renderer {
                     });
                 }
             }
-            let near_blend = tree_cell_readiness_blend(&cg.trees, cam_pos, |profile| {
-                match self.tree_assets.get(&profile) {
-                    Some(TreeAssetState::Ready(asset)) => {
-                        Some(visibility_started.saturating_duration_since(asset.ready_at))
-                    }
-                    _ => None,
-                }
-            });
-            if near_blend > 0.0 {
-                near_tree_cells.insert(dc.cell, near_blend);
-                for (tree_index, tree) in cg.trees.iter().enumerate() {
-                    let Some(TreeAssetState::Ready(asset)) = self.tree_assets.get(&tree.profile)
-                    else {
-                        continue;
+            if let Some((trees_center, trees_radius)) = cg.trees_bound {
+                let trees_rel = trees_center - cam_pos;
+                let trees_dist_sq = trees_rel.length_squared();
+                let imp_reach = IMPOSTOR_TREE_OUTER_M + trees_radius;
+                if trees_dist_sq < imp_reach * imp_reach
+                    && sphere_visible(&planes, trees_rel, trees_radius)
+                {
+                    let trees_fully_inside = sphere_fully_inside(&planes, trees_rel, trees_radius);
+                    let near_reach = NEAR_TREE_FADE_OUTER_M + trees_radius;
+                    let near_blend = if trees_dist_sq < near_reach * near_reach {
+                        tree_cell_readiness_blend(&cg.trees, cam_pos, |profile| {
+                            match &self.tree_assets[profile as usize] {
+                                Some(TreeAssetState::Ready(asset)) => Some(
+                                    visibility_started.saturating_duration_since(asset.ready_at),
+                                ),
+                                _ => None,
+                            }
+                        })
+                    } else {
+                        0.0
                     };
-                    let (model, scale) = live_tree_model(tree, asset);
-                    let height = f64::from(asset.height_m) * scale;
-                    let center = tree.origin + tree.basis.y_axis * (height * 0.5);
-                    let radius = (f64::from(asset.radius_m) * scale).hypot(height * 0.5);
-                    let rel = center - cam_pos;
-                    if sphere_visible(&planes, rel, radius) {
-                        let projected_height = height * tree_pixel_scale / rel.length().max(1.0);
-                        let (assignments, count) = tree_lod_assignments(projected_height);
-                        for assignment in &assignments[..count] {
-                            visible_trees.push(VisibleTree {
+                    if near_blend > 0.0 {
+                        near_tree_cells.insert(dc.cell, near_blend);
+                        for tree in &cg.trees {
+                            let Some(TreeAssetState::Ready(asset)) =
+                                &self.tree_assets[tree.profile as usize]
+                            else {
+                                continue;
+                            };
+                            let scale = live_tree_scale(tree, asset);
+                            let height = f64::from(asset.height_m) * scale;
+                            let center = tree.origin + tree.basis.y_axis * (height * 0.5);
+                            let rel = center - cam_pos;
+                            let is_visible = if trees_fully_inside {
+                                true
+                            } else {
+                                let radius =
+                                    (f64::from(asset.radius_m) * scale).hypot(height * 0.5);
+                                sphere_visible(&planes, rel, radius)
+                            };
+                            if is_visible {
+                                let model = live_tree_model_with_scale(tree, scale);
+                                let rel_dist_sq = rel.length_squared();
+                                let projected_height =
+                                    height * tree_pixel_scale / rel_dist_sq.sqrt().max(1.0);
+                                let (assignments, count) = tree_lod_assignments(projected_height);
+                                tree_instance_count += 1;
+                                for (ai, assignment) in assignments[..count].iter().enumerate() {
+                                    visible_trees.push(VisibleTree {
+                                        cell: dc.cell,
+                                        is_primary: ai == 0,
+                                        lod: assignment.lod,
+                                        lod_alpha: assignment.alpha,
+                                        profile: tree.profile,
+                                        asset,
+                                        model,
+                                        axes: [
+                                            tree.basis.x_axis,
+                                            tree.basis.y_axis,
+                                            tree.basis.z_axis,
+                                        ],
+                                        fade: dc.fade,
+                                        near_blend,
+                                        color_scale: tree.color_scale,
+                                        distance_sq: rel_dist_sq,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    // Queue every cell with an impostor arena handle before
+                    // `admit_tree_cells` runs; cells whose 3D near trees are
+                    // admitted at `near_blend >= 1.0` are filtered afterward so
+                    // `MAX_TREE_DRAWS` overflow falls back seamlessly to
+                    // impostors instead of leaving bare holes.
+                    if let Some(handle) = cg.impostor_handle {
+                        let impostor_blend =
+                            impostor_tree_blend(trees_dist_sq.sqrt() + trees_radius);
+                        if impostor_blend > 0.0 {
+                            impostor_cells.push(ImpostorCellCandidate {
                                 cell: dc.cell,
-                                tree_index,
-                                lod: assignment.lod,
-                                lod_alpha: assignment.alpha,
-                                profile: tree.profile,
-                                asset,
-                                model,
-                                axes: [tree.basis.x_axis, tree.basis.y_axis, tree.basis.z_axis],
                                 fade: dc.fade,
-                                near_blend,
-                                color_scale: tree.color_scale,
-                                distance_sq: rel.length_squared(),
+                                impostor_blend,
+                                dist_sq: trees_dist_sq,
+                                center_rel: trees_rel,
+                                handle,
+                                profiles_mask: cg.impostor_profiles_mask,
                             });
                         }
                     }
                 }
             }
+            if let (Some((gc_center, gc_radius)), Some(gc_handle)) =
+                (cg.ground_cover_bound, cg.ground_cover_handle)
+            {
+                let gc_rel = gc_center - cam_pos;
+                let gc_dist_sq = gc_rel.length_squared();
+                let gc_reach = crate::ground_cover::GROUND_COVER_OUTER_M + gc_radius;
+                if gc_dist_sq < gc_reach * gc_reach && sphere_visible(&planes, gc_rel, gc_radius) {
+                    ground_cover_cells.push(GroundCoverCellCandidate {
+                        fade: dc.fade,
+                        dist_sq: gc_dist_sq,
+                        fully_inside: sphere_fully_inside(&planes, gc_rel, gc_radius),
+                        center_rel: gc_rel,
+                        handle: gc_handle,
+                    });
+                }
+            }
+            let cell_has_flora = track_ambient_life
+                && (!cg.trees.is_empty()
+                    || cg.ground_cover_handle.is_some()
+                    || !cg.flora.is_empty());
             for (chunk_index, ch) in cg.chunks.iter().enumerate() {
+                if track_ambient_life && ch.detail.is_none() {
+                    let rel_amb = ch.bound_center - cam_pos;
+                    let horiz = rel_amb - observer_up * rel_amb.dot(observer_up);
+                    let d_horiz_sq = horiz.length_squared();
+                    let need_best = d_horiz_sq < ambient_best_surface_dist_sq;
+                    let near_reach = ch.bound_radius + 600.0;
+                    let need_near_land =
+                        !ambient_near_land_present && d_horiz_sq <= near_reach * near_reach;
+                    if need_near_land && cell_has_flora && !need_best {
+                        ambient_near_land_present = true;
+                    } else if need_best
+                        || (need_near_land && !ch.is_water_batch && !ch.is_waterfall_batch)
+                    {
+                        let chunk_alt_m = ch.bound_center.length() - ground_r;
+                        if need_best {
+                            ambient_best_surface_dist_sq = d_horiz_sq;
+                            ambient_local_surface_alt_m = chunk_alt_m.max(0.0);
+                        }
+                        if need_near_land
+                            && (cell_has_flora
+                                || (!ch.is_water_batch
+                                    && !ch.is_waterfall_batch
+                                    && chunk_alt_m > 1.5))
+                        {
+                            ambient_near_land_present = true;
+                        }
+                    }
+                }
                 if !ch.admit_detail(cam_pos, tree_pixel_scale) {
                     continue;
                 }
@@ -8307,17 +13087,22 @@ impl Renderer {
                 let projection_padding =
                     camera_relative_render_padding(bound_center, bound_radius, cam_pos);
                 let bound_radius = bound_radius + projection_padding;
+                let rel = bound_center - cam_pos;
+                let rel_dist_sq = rel.length_squared();
                 if let (Some(desired), Some(rendered)) =
                     (&desired_sun_shadow_cascades, &population_cascades)
                     && ch.index_count != 0
+                    && !ch.is_water_batch
+                    && !ch.is_waterfall_batch
                     && possible_shadow_updates != 0
+                    && rel_dist_sq <= (shadow_max_cam_dist + bound_radius).powi(2)
                 {
                     let key = SunShadowCasterKey {
                         resident: dc.resident,
                         upload_generation: cg.upload_generation,
                         chunk_index,
                     };
-                    let rendered_mask = sun_shadow_box_mask_for_updates(
+                    let mut rendered_mask = sun_shadow_box_mask_for_updates(
                         rendered,
                         bound_center,
                         bound_radius,
@@ -8325,6 +13110,9 @@ impl Renderer {
                         projection_padding,
                         possible_shadow_updates,
                     );
+                    if ch.detail.is_some() {
+                        rendered_mask &= !0b10;
+                    }
                     let rendered_mask = sun_shadow_receiver_mask(
                         &self.sun_shadows.rendered_receiver_support,
                         bound_center,
@@ -8343,7 +13131,7 @@ impl Renderer {
                             );
                         }
                     }
-                    let cascade_mask = sun_shadow_box_mask_for_updates(
+                    let mut cascade_mask = sun_shadow_box_mask_for_updates(
                         desired,
                         bound_center,
                         bound_radius,
@@ -8351,6 +13139,12 @@ impl Renderer {
                         projection_padding,
                         possible_shadow_updates,
                     );
+                    // Sub-texel building detail ledges cannot resolve in the far
+                    // cascade; excluding them avoids wasted shadow triangles in
+                    // dense cities while keeping every terrain/cliff caster intact.
+                    if ch.detail.is_some() {
+                        cascade_mask &= !0b10;
+                    }
                     let cascade_mask = sun_shadow_receiver_mask(
                         &receiver_plan.supports,
                         bound_center,
@@ -8364,11 +13158,10 @@ impl Renderer {
                             key,
                             cell: dc.cell,
                             cascade_mask,
-                            distance_sq: bound_center.distance_squared(cam_pos),
+                            distance_sq: rel_dist_sq,
                         });
                     }
                 }
-                let rel = bound_center - cam_pos;
                 if !sphere_visible(&planes, rel, bound_radius)
                     || ch
                         .bound_box
@@ -8383,7 +13176,7 @@ impl Renderer {
                     chunk_index,
                     chunk: ch,
                     fade: dc.fade,
-                    distance_sq: rel.length_squared(),
+                    distance_sq: rel_dist_sq,
                 });
             }
         }
@@ -8448,6 +13241,11 @@ impl Renderer {
             let near_end = cascades[0].split_far_m as f32;
             let far_end = cascades[1].split_far_m as f32;
             let inverse_near_depth = (2.0 * cascades[0].depth_extent_m).recip() as f32;
+            let inverse_far_depth = (2.0 * cascades[1].depth_extent_m).recip() as f32;
+            let near_texel_m =
+                ((2.0 * cascades[0].radius_m) / f64::from(SUN_SHADOW_RESOLUTION)) as f32;
+            let far_texel_m =
+                ((2.0 * cascades[1].radius_m) / f64::from(SUN_SHADOW_RESOLUTION)) as f32;
             let near_matrix = sun_shadow_matrix(
                 cascades[0].center_ecef - cam_pos,
                 cascades[0].right,
@@ -8467,12 +13265,18 @@ impl Renderer {
             SunShadowU {
                 light_view_proj_0: near_matrix.to_cols_array().map(|value| value as f32),
                 light_view_proj_1: far_matrix.to_cols_array().map(|value| value as f32),
-                splits: [near_end, far_end, near_end * 0.84, far_end * 0.90],
+                splits: [near_end, far_end, near_end * 0.84, far_end * 0.88],
                 tuning: [
                     1.0 / SUN_SHADOW_RESOLUTION as f32,
                     self.shadows.strength(),
                     0.35 * inverse_near_depth,
                     0.75 * inverse_near_depth,
+                ],
+                normal_bias: [
+                    near_texel_m,
+                    far_texel_m,
+                    inverse_near_depth,
+                    inverse_far_depth,
                 ],
             }
         } else {
@@ -8481,6 +13285,7 @@ impl Renderer {
                 light_view_proj_1: DMat4::IDENTITY.to_cols_array().map(|value| value as f32),
                 splits: [0.0; 4],
                 tuning: [1.0 / SUN_SHADOW_RESOLUTION as f32, 0.0, 0.0, 0.0],
+                normal_bias: [0.0; 4],
             }
         };
         self.queue.write_buffer(
@@ -8509,37 +13314,39 @@ impl Renderer {
         sun_shadow_preparation_ns += shadow_caster_selection_started.elapsed().as_nanos();
 
         let flora_preparation_started = Instant::now();
+        let resident_flora_cells = self.mesh_stats.flora_cells;
         let mut visible_flora: Vec<VisibleFloraUnit<'_>> = Vec::new();
-        for &(dc, cg) in &horizon_draws {
-            let Some(frame) = cg.flora_frame else {
-                continue;
-            };
-            let rel = frame.bound_center - cam_pos;
-            if !sphere_visible(&planes, rel, frame.bound_radius) {
-                continue;
-            }
-            // Distance to the closest point in the flora-bearing cell prism
-            // admits an intersecting edge without treating a large cell's
-            // horizontal bound as if vegetation extended upward to camera.
-            let distance_m = flora_frame_distance(frame, cam_pos);
-            let (assignments, assignment_count) = flora_lod_assignments(distance_m);
-            if assignment_count == 0 {
-                continue;
-            }
-            for (descriptor_index, descriptor) in cg.flora.iter().enumerate() {
-                visible_flora.push(VisibleFloraUnit {
-                    cell: dc.cell,
-                    descriptor_index,
-                    descriptor,
-                    frame,
-                    terrain_fade: dc.fade,
-                    distance_m,
-                    assignments,
-                    assignment_count,
-                });
+        if resident_flora_cells > 0 {
+            for &(dc, cg) in &horizon_draws {
+                let Some(frame) = cg.flora_frame else {
+                    continue;
+                };
+                let rel = frame.bound_center - cam_pos;
+                if !sphere_visible(&planes, rel, frame.bound_radius) {
+                    continue;
+                }
+                // Distance to the closest point in the flora-bearing cell prism
+                // admits an intersecting edge without treating a large cell's
+                // horizontal bound as if vegetation extended upward to camera.
+                let distance_m = flora_frame_distance(frame, cam_pos);
+                let (assignments, assignment_count) = flora_lod_assignments(distance_m);
+                if assignment_count == 0 {
+                    continue;
+                }
+                for (descriptor_index, descriptor) in cg.flora.iter().enumerate() {
+                    visible_flora.push(VisibleFloraUnit {
+                        cell: dc.cell,
+                        descriptor_index,
+                        descriptor,
+                        frame,
+                        terrain_fade: dc.fade,
+                        distance_m,
+                        assignments,
+                        assignment_count,
+                    });
+                }
             }
         }
-        let resident_flora_cells = self.mesh_stats.flora_cells;
         let mut prepared_flora = prepare_flora(visible_flora, cam_pos, resident_flora_cells);
         prepared_flora.stats.cpu_preparation_ms =
             flora_preparation_started.elapsed().as_secs_f64() * 1e3;
@@ -8610,6 +13417,72 @@ impl Renderer {
                 admit_tree_cells(visible_trees.iter().map(|tree| tree.cell), MAX_TREE_DRAWS);
             near_tree_cells.retain(|cell, _| accepted.contains(cell));
             visible_trees.retain(|tree| accepted.contains(&tree.cell));
+            tree_instance_count = visible_trees.iter().filter(|tree| tree.is_primary).count();
+        }
+        // Sort qualifying impostor cells front-to-back (~200-800 cells) and build
+        // a tiny cell table (~10-35 KB) for GPU compute culling + draw_indirect,
+        // eliminating per-frame CPU tree iteration and multi-MB buffer re-uploads.
+        impostor_cells.sort_unstable_by(|a, b| {
+            a.dist_sq
+                .total_cmp(&b.dist_sq)
+                .then_with(|| a.cell.cmp(&b.cell))
+        });
+        let mut active_impostor_cells =
+            Vec::<crate::tree_impostor::ActiveImpostorCellGpu>::with_capacity(impostor_cells.len());
+        let mut combined_impostor_profiles_mask = 0u64;
+        for cand in &impostor_cells {
+            let near_blend = near_tree_cells.get(&cand.cell).copied().unwrap_or(0.0);
+            if near_blend >= 1.0 {
+                continue;
+            }
+            combined_impostor_profiles_mask |= cand.profiles_mask;
+            active_impostor_cells.push(crate::tree_impostor::ActiveImpostorCellGpu {
+                cell_center_rel_fade: [
+                    cand.center_rel.x as f32,
+                    cand.center_rel.y as f32,
+                    cand.center_rel.z as f32,
+                    cand.fade,
+                ],
+                blend_and_range: [
+                    cand.impostor_blend,
+                    near_blend,
+                    f32::from_bits(cand.handle.offset),
+                    f32::from_bits(cand.handle.count),
+                ],
+                prefix_pad: [0; 4],
+            });
+            near_tree_cells
+                .entry(cand.cell)
+                .and_modify(|existing| *existing = existing.max(cand.impostor_blend))
+                .or_insert(cand.impostor_blend);
+        }
+        for (pid, seen) in seen_impostor_profiles.iter_mut().enumerate() {
+            if pid < 64 && (combined_impostor_profiles_mask & (1u64 << pid)) != 0 && !*seen {
+                *seen = true;
+                needed_impostor_profiles.push(vearth_gen::vegetation::TREE_PROFILES[pid].id);
+            }
+        }
+        ground_cover_cells.sort_unstable_by(|a, b| a.dist_sq.total_cmp(&b.dist_sq));
+        let mut active_ground_cover_cells =
+            Vec::<crate::ground_cover::ActiveGroundCoverCellGpu>::with_capacity(
+                ground_cover_cells.len(),
+            );
+        for cand in &ground_cover_cells {
+            active_ground_cover_cells.push(crate::ground_cover::ActiveGroundCoverCellGpu {
+                cell_center_rel_fade: [
+                    cand.center_rel.x as f32,
+                    cand.center_rel.y as f32,
+                    cand.center_rel.z as f32,
+                    cand.fade,
+                ],
+                range_and_flags: [
+                    f32::from_bits(cand.handle.offset),
+                    f32::from_bits(cand.handle.count),
+                    if cand.fully_inside { 1.0 } else { 0.0 },
+                    0.0,
+                ],
+                prefix_pad: [0; 4],
+            });
         }
         let dropped_light_cells = visible_lights.len().saturating_sub(MAX_LIGHT_DRAWS);
         if dropped_light_cells > 0 {
@@ -8682,6 +13555,12 @@ impl Renderer {
         let draw_construction_started = Instant::now();
         let mut draws: Vec<WorldDrawRange<'_>> =
             Vec::with_capacity(visible.len().saturating_mul(6));
+        let mut water_draws: Vec<WorldDrawRange<'_>> = Vec::new();
+        let mut waterfall_draws: Vec<WorldDrawRange<'_>> = Vec::new();
+        let mut planar_candidates: Vec<crate::water_reflection::PlanarWaterCandidate> = Vec::new();
+        let mut water_screen_coverage_est = 0.0_f32;
+        let tan_half_fov = (fov_y * 0.5).tan();
+        let water_screen_area_denom = (4.0 * tan_half_fov * tan_half_fov * aspect).max(1e-6);
         let mut prepared_visible = Vec::with_capacity(visible.len());
         let mut ordinary_slot = 0u32;
         let mut landmark_slot = 0u32;
@@ -8698,29 +13577,122 @@ impl Renderer {
             };
             // Spatial ranges share the admitted parent model slot. Culling
             // them here cannot displace another parent at the draw limit.
-            append_world_draw_ranges(
-                &mut draws,
-                candidate.chunk,
-                slot,
-                landmark,
-                opaque_world_eligible(candidate.chunk, candidate.fade),
-                |range| {
-                    let (center, radius) = render_range_bounds(range, cam_pos);
-                    sphere_visible(&planes, center - cam_pos, radius)
-                },
-            );
+            if candidate.chunk.is_water_batch {
+                append_world_draw_ranges(
+                    &mut water_draws,
+                    candidate.chunk,
+                    slot,
+                    false,
+                    candidate.fade >= 1.0,
+                    |range| {
+                        let (center, radius) = render_range_bounds(range, cam_pos);
+                        sphere_visible(&planes, center - cam_pos, radius)
+                    },
+                );
+                let bound_ecef = candidate.chunk.bound_center;
+                let normal_ecef = vearth_core::ellipsoid::geodetic_normal(bound_ecef);
+                let surface_pt = vearth_core::ellipsoid::surface_point_along(bound_ecef);
+                let altitude_m = candidate.chunk.water_altitude_m;
+                let origin_ecef = surface_pt + normal_ecef * altitude_m;
+                let to_water = origin_ecef - cam_pos;
+                let dist_m = to_water.length().max(1.0);
+                let view_dot_n = (to_water / dist_m).dot(normal_ecef);
+                let cov = crate::water_reflection::foreshortened_water_coverage(
+                    candidate.chunk.water_area_m2,
+                    dist_m,
+                    view_dot_n,
+                    water_screen_area_denom,
+                );
+                water_screen_coverage_est = (water_screen_coverage_est + cov).min(1.0);
+                planar_candidates.push(crate::water_reflection::PlanarWaterCandidate {
+                    origin_ecef,
+                    normal_ecef,
+                    altitude_m,
+                    weight: f64::from(cov) * (1.0 + 400.0 / (dist_m + 50.0)),
+                });
+            } else if candidate.chunk.is_waterfall_batch {
+                append_world_draw_ranges(
+                    &mut waterfall_draws,
+                    candidate.chunk,
+                    slot,
+                    false,
+                    false,
+                    |range| {
+                        let (center, radius) = render_range_bounds(range, cam_pos);
+                        sphere_visible(&planes, center - cam_pos, radius)
+                    },
+                );
+            } else {
+                let draw_start = draws.len();
+                append_world_draw_ranges(
+                    &mut draws,
+                    candidate.chunk,
+                    slot,
+                    landmark,
+                    opaque_world_eligible(candidate.chunk, candidate.fade),
+                    |range| {
+                        let (center, radius) = render_range_bounds(range, cam_pos);
+                        sphere_visible(&planes, center - cam_pos, radius)
+                    },
+                );
+                for draw in &mut draws[draw_start..] {
+                    draw.distance_sq = candidate.distance_sq;
+                    draw.fade = candidate.fade;
+                }
+            }
             prepared_visible.push((candidate, slot, landmark));
         }
-        debug_assert!(draws.len() <= MAX_WORLD_COMMANDS);
-        let world_material_indices = self
-            .material_stats_enabled
-            .then(|| submitted_material_indices(&draws));
+        debug_assert!(
+            draws.len() + water_draws.len() + waterfall_draws.len() <= MAX_WORLD_COMMANDS
+        );
+        let world_material_indices = self.material_stats_enabled.then(|| {
+            let mut counts = submitted_material_indices(&draws);
+            let water_counts = submitted_material_indices(&water_draws);
+            for (dst, src) in counts.0.iter_mut().zip(water_counts.0) {
+                *dst += src;
+            }
+            counts
+        });
         let cpu_world_draw_construction_ms =
             draw_construction_started.elapsed().as_secs_f64() * 1e3;
 
         let uniforms_started = Instant::now();
-        let admitted_draws = submitted_chunks + admitted_player_parts.len();
-        let mut uniforms: Vec<u8> = Vec::with_capacity(admitted_draws * TERRAIN_U_SIZE as usize);
+        // Always select the dominant water plane independently of the planar
+        // render-pass gate so the water prepass (visible-water feedback counter,
+        // shoreline JFA SDF, and half-res Hi-Z SSR) never deadlocks when planar
+        // reflections are temporarily gated off.
+        let prepass_dominant_plane = (!water_draws.is_empty())
+            .then(|| {
+                crate::water_reflection::select_dominant_water_plane(&planar_candidates, cam_pos)
+            })
+            .flatten();
+        let planar_plane = if prepass_dominant_plane.is_some()
+            && self.planar_feedback_gate.evaluate(
+                camera_altitude_m,
+                water_screen_coverage_est,
+                self.water_prepass.last_visible_water_fraction(),
+            ) {
+            prepass_dominant_plane
+        } else {
+            None
+        };
+        const PLANAR_EXTRA_CAP: usize = 256;
+        let admitted_draws = submitted_chunks
+            + admitted_player_parts.len()
+            + if planar_plane.is_some() {
+                PLANAR_EXTRA_CAP
+            } else {
+                0
+            };
+        self.terrain_atlas.begin_frame(
+            weather.surface[0],
+            weather.weather0[0],
+            weather.weather1[0],
+            weather.weather4[0],
+        );
+        let mut uniforms = std::mem::take(&mut self.uniforms_scratch);
+        uniforms.clear();
+        uniforms.reserve(admitted_draws * TERRAIN_U_SIZE as usize);
         let mut landmark_uniforms: Vec<u8> = Vec::new();
         for (candidate, slot, landmark) in prepared_visible {
             let ch = candidate.chunk;
@@ -8735,11 +13707,61 @@ impl Renderer {
                 ch.axes[0].z as f32,
                 0.0,
             ];
+            let by_w = if ch.terrain_atlas_eligible {
+                let stride = if ch.packed_vertices {
+                    self.packed_arena.vertex_stride
+                } else {
+                    self.full_arena.vertex_stride
+                };
+                let index_alignment = if ch.indices_u16 { 2u64 } else { 4u64 };
+                match self
+                    .terrain_atlas
+                    .touch_or_enqueue(ch.chunk_uid, |atlas_slot| {
+                        let u = TerrainU {
+                            model: [0.0; 16],
+                            bx,
+                            by: [
+                                ch.axes[1].x as f32,
+                                ch.axes[1].y as f32,
+                                ch.axes[1].z as f32,
+                                0.0,
+                            ],
+                            bz: [
+                                ch.axes[2].x as f32,
+                                ch.axes[2].y as f32,
+                                ch.axes[2].z as f32,
+                                0.0,
+                            ],
+                            fade: [1.0, 0.0, 0.0, 0.0],
+                        }
+                        .with_world_normal_parameters(ch.normal_parameters);
+                        crate::terrain_atlas::TerrainBakeJob {
+                            chunk_uid: ch.chunk_uid,
+                            slot: atlas_slot,
+                            packed: ch.packed_vertices,
+                            indices_u16: ch.indices_u16,
+                            page: ch.allocation.page,
+                            first_index: (ch.allocation.index_offset / index_alignment) as u32,
+                            index_count: ch.index_count,
+                            base_vertex: (ch.allocation.vertex_offset / stride) as i32,
+                            model: ch.model,
+                            bx: u.bx,
+                            by: u.by,
+                            bz: u.bz,
+                            fade: u.fade,
+                        }
+                    }) {
+                    Some(atlas_slot) => atlas_slot as f32,
+                    None => ch.construction_height_phase,
+                }
+            } else {
+                ch.construction_height_phase
+            };
             let by = [
                 ch.axes[1].x as f32,
                 ch.axes[1].y as f32,
                 ch.axes[1].z as f32,
-                ch.construction_height_phase,
+                by_w,
             ];
             let bz = [
                 ch.axes[2].x as f32,
@@ -8827,6 +13849,286 @@ impl Renderer {
                 player_draws.push((pi, slot));
             }
         }
+        let main_uniforms_len = uniforms.len();
+
+        // Self-gating quarter-res planar reflection setup (< 4000 m altitude & dominant flat water).
+        let (hiz_w, hiz_h, hiz_mips) = {
+            let water_targets = &self.hdr.as_ref().expect("HDR target initialized").water;
+            (
+                water_targets.hiz_width,
+                water_targets.hiz_height,
+                water_targets.hiz_mip_count,
+            )
+        };
+        let mut planar_grouped = std::mem::take(&mut self.planar_grouped_scratch);
+        for draws in planar_grouped.values_mut() {
+            draws.clear();
+        }
+        let mut planar_main_visible = std::mem::take(&mut self.planar_main_visible_scratch);
+        planar_main_visible.clear();
+        let (water_frame_uniform, inv_planar_vp_f32) = if let Some(plane) = planar_plane {
+            let camera_to_world = view_rot.inverse();
+            let cam_forward = camera_to_world.transform_vector3(DVec3::NEG_Z).normalize();
+            let cam_up = camera_to_world.transform_vector3(DVec3::Y).normalize();
+            let (refl_pos, refl_forward, refl_up) =
+                crate::water_reflection::compute_planar_reflection_camera(
+                    cam_pos,
+                    cam_forward,
+                    cam_up,
+                    plane.origin_ecef,
+                    plane.normal_ecef,
+                );
+            let planar_view =
+                glam::dcamera::rh::view::look_to_mat4(refl_pos - cam_pos, refl_forward, refl_up);
+            let planar_vp_dmat = proj * planar_view;
+            let planar_vp_cols = planar_vp_dmat.as_mat4().to_cols_array_2d();
+            let inv_planar = planar_vp_dmat.inverse().as_mat4().to_cols_array();
+            let planar_planes = frustum_planes(&planar_vp_dmat);
+
+            // CPU-cull main-view chunks that lie below/hugging the water plane,
+            // exceed reflection distance caps, project too small in the
+            // downsampled planar target, are fine building details, or fall
+            // outside the mirrored reflection frustum. When a chunk has a
+            // precomputed `shadow` index subset (stripping fine trim/glazing
+            // inside the same arena allocation), submit it once per chunk.
+            let mut last_planar_shadow_slot: Option<u32> = None;
+            for &draw in &draws {
+                if draw.landmark_pipeline {
+                    continue;
+                }
+                let ch = draw.chunk;
+                if ch.detail.is_some() {
+                    continue;
+                }
+                let signed_center = (ch.bound_center - plane.origin_ecef).dot(plane.normal_ecef);
+                let Some(opaque) = classify_planar_chunk(
+                    signed_center,
+                    ch.bound_radius,
+                    draw.distance_sq,
+                    draw.fade,
+                ) else {
+                    continue;
+                };
+                if !sphere_visible(&planar_planes, ch.bound_center - cam_pos, ch.bound_radius) {
+                    continue;
+                }
+                let stride = if ch.packed_vertices {
+                    self.packed_arena.vertex_stride
+                } else {
+                    self.full_arena.vertex_stride
+                };
+                let index_stride = if ch.indices_u16 { 2u64 } else { 4u64 };
+                let (first_index, index_count, base_vertex) = if let Some(shadow) = &ch.shadow {
+                    if last_planar_shadow_slot == Some(draw.slot) {
+                        continue;
+                    }
+                    last_planar_shadow_slot = Some(draw.slot);
+                    if shadow.index_count == 0 {
+                        continue;
+                    }
+                    (
+                        (ch.allocation.index_offset / index_stride) as u32 + shadow.first_index,
+                        shadow.index_count,
+                        (ch.allocation.vertex_offset / stride) as i32,
+                    )
+                } else {
+                    (
+                        (ch.allocation.index_offset / index_stride) as u32 + draw.first_index,
+                        draw.index_count,
+                        (ch.allocation.vertex_offset / stride) as i32 + draw.base_vertex,
+                    )
+                };
+                planar_grouped
+                    .entry((
+                        opaque,
+                        ch.packed_vertices,
+                        ch.indices_u16,
+                        ch.allocation.page,
+                    ))
+                    .or_default()
+                    .push((
+                        draw.distance_sq,
+                        wgpu::util::DrawIndexedIndirectArgs {
+                            index_count,
+                            instance_count: 1,
+                            first_index,
+                            base_vertex,
+                            first_instance: draw.slot,
+                        },
+                    ));
+            }
+
+            // Include off-screen peaks above the main viewport that are visible in
+            // the mirrored reflection frustum so mountain silhouettes stay complete.
+            let used_slots = (uniforms.len() as u64 / TERRAIN_U_SIZE) as usize;
+            let extra_budget = MAX_DRAWS.saturating_sub(used_slots).min(PLANAR_EXTRA_CAP);
+            if extra_budget > 0 {
+                planar_main_visible.extend(
+                    visible
+                        .iter()
+                        .map(|candidate| (candidate.cell, candidate.chunk_index)),
+                );
+                let mut extra_count = 0usize;
+                'planar_collect: for &(dc, cg) in &horizon_draws {
+                    let Some((cell_center, cell_radius)) = cg.planar_extra_bound else {
+                        continue;
+                    };
+                    let cell_top =
+                        (cell_center - plane.origin_ecef).dot(plane.normal_ecef) + cell_radius;
+                    if cell_top < PLANAR_MIN_TOP_M {
+                        continue;
+                    }
+                    let cell_rel = cell_center - cam_pos;
+                    let cell_max_dist = if cell_top < PLANAR_LOW_TOP_M {
+                        PLANAR_LOW_MAX_DIST_M
+                    } else {
+                        PLANAR_PEAK_MAX_DIST_M
+                    };
+                    let cell_reach = cell_max_dist + cell_radius;
+                    if cell_rel.length_squared() > cell_reach * cell_reach
+                        || !sphere_visible(&planar_planes, cell_rel, cell_radius)
+                    {
+                        continue;
+                    }
+                    for (chunk_index, ch) in cg.chunks.iter().enumerate() {
+                        if ch.index_count == 0
+                            || ch.is_water_batch
+                            || ch.is_waterfall_batch
+                            || ch.has_calibration_landmark
+                            || ch.detail.is_some()
+                            || planar_main_visible.contains(&(dc.cell, chunk_index))
+                        {
+                            continue;
+                        }
+                        if ch.shadow.as_ref().is_some_and(|s| s.index_count == 0) {
+                            continue;
+                        }
+                        let signed_center =
+                            (ch.bound_center - plane.origin_ecef).dot(plane.normal_ecef);
+                        let rel = ch.bound_center - cam_pos;
+                        let dist_sq = rel.length_squared();
+                        let Some(opaque) =
+                            classify_planar_chunk(signed_center, ch.bound_radius, dist_sq, dc.fade)
+                        else {
+                            continue;
+                        };
+                        if !sphere_visible(&planar_planes, rel, ch.bound_radius) {
+                            continue;
+                        }
+                        let mut model_rel = ch.model;
+                        model_rel.w_axis.x -= cam_pos.x;
+                        model_rel.w_axis.y -= cam_pos.y;
+                        model_rel.w_axis.z -= cam_pos.z;
+                        let u = TerrainU {
+                            model: model_rel.to_cols_array().map(|v| v as f32),
+                            bx: [
+                                ch.axes[0].x as f32,
+                                ch.axes[0].y as f32,
+                                ch.axes[0].z as f32,
+                                0.0,
+                            ],
+                            by: [
+                                ch.axes[1].x as f32,
+                                ch.axes[1].y as f32,
+                                ch.axes[1].z as f32,
+                                ch.construction_height_phase,
+                            ],
+                            bz: [
+                                ch.axes[2].x as f32,
+                                ch.axes[2].y as f32,
+                                ch.axes[2].z as f32,
+                                0.0,
+                            ],
+                            fade: [dc.fade, 0.0, 0.0, 0.0],
+                        }
+                        .with_world_normal_parameters(ch.normal_parameters);
+                        let slot = (uniforms.len() as u64 / TERRAIN_U_SIZE) as u32;
+                        uniforms.extend_from_slice(bytemuck::bytes_of(&u));
+                        let stride = if ch.packed_vertices {
+                            self.packed_arena.vertex_stride
+                        } else {
+                            self.full_arena.vertex_stride
+                        };
+                        let index_stride = if ch.indices_u16 { 2u64 } else { 4u64 };
+                        let (first_index, index_count) = if let Some(shadow) = &ch.shadow {
+                            (
+                                (ch.allocation.index_offset / index_stride) as u32
+                                    + shadow.first_index,
+                                shadow.index_count,
+                            )
+                        } else {
+                            (
+                                (ch.allocation.index_offset / index_stride) as u32,
+                                ch.index_count,
+                            )
+                        };
+                        planar_grouped
+                            .entry((
+                                opaque,
+                                ch.packed_vertices,
+                                ch.indices_u16,
+                                ch.allocation.page,
+                            ))
+                            .or_default()
+                            .push((
+                                dist_sq,
+                                wgpu::util::DrawIndexedIndirectArgs {
+                                    index_count,
+                                    instance_count: 1,
+                                    first_index,
+                                    base_vertex: (ch.allocation.vertex_offset / stride) as i32,
+                                    first_instance: slot,
+                                },
+                            ));
+                        extra_count += 1;
+                        if extra_count >= extra_budget {
+                            break 'planar_collect;
+                        }
+                    }
+                }
+            }
+
+            let origin_rel = plane.origin_ecef - cam_pos;
+            let fw = width.max(1) as f32;
+            let fh = height.max(1) as f32;
+            (
+                crate::water_reflection::WaterFrameUniform {
+                    planar_view_proj: planar_vp_cols,
+                    plane_origin_enabled: [
+                        origin_rel.x as f32,
+                        origin_rel.y as f32,
+                        origin_rel.z as f32,
+                        1.0,
+                    ],
+                    plane_normal_pad: [
+                        plane.normal_ecef.x as f32,
+                        plane.normal_ecef.y as f32,
+                        plane.normal_ecef.z as f32,
+                        0.0,
+                    ],
+                    screen_params: [fw, fh, 1.0 / fw, 1.0 / fh],
+                    hiz_params: [
+                        hiz_w as f32,
+                        hiz_h as f32,
+                        hiz_mips as f32,
+                        proj.y_axis.y as f32,
+                    ],
+                },
+                inv_planar,
+            )
+        } else {
+            (
+                crate::water_reflection::WaterFrameUniform::disabled(
+                    width.max(1),
+                    height.max(1),
+                    hiz_w,
+                    hiz_h,
+                    hiz_mips,
+                    proj.y_axis.y as f32,
+                ),
+                Mat4::IDENTITY.to_cols_array(),
+            )
+        };
         let shadow_models_started = Instant::now();
         for cascade in 0..SUN_SHADOW_CASCADES {
             if sun_shadow_update_mask & (1 << cascade) != 0 {
@@ -8836,8 +14138,9 @@ impl Renderer {
                 population.had_player = false;
             }
         }
-        let mut shadow_models =
-            Vec::with_capacity(shadow_chunks.len() + usize::from(player.is_some()));
+        let mut shadow_models = std::mem::take(&mut self.shadow_models_scratch);
+        shadow_models.clear();
+        shadow_models.reserve(shadow_chunks.len() + usize::from(player.is_some()));
         let mut shadow_draws: [Vec<WorldDrawRange<'_>>; SUN_SHADOW_CASCADES] =
             std::array::from_fn(|_| Vec::new());
         let mut submitted_shadow_parent_chunks = 0;
@@ -8928,11 +14231,6 @@ impl Renderer {
         debug_assert!(shadow_models.len() <= MAX_SHADOW_MODELS);
         sun_shadow_preparation_ns += shadow_models_started.elapsed().as_nanos();
         let tree_submission_count = visible_trees.len();
-        let tree_instance_count = distinct_tree_instance_count(
-            visible_trees
-                .iter()
-                .map(|tree| (tree.cell, tree.tree_index)),
-        );
         let mut tree_groups: BTreeMap<(u16, u8, usize), Vec<&VisibleTree<'_>>> = BTreeMap::new();
         if tree_submission_count >= TREE_INSTANCE_BATCH_THRESHOLD {
             for candidate in &visible_trees {
@@ -8949,8 +14247,9 @@ impl Renderer {
         // keeps unusually heterogeneous stands on the simpler ordered path.
         let tree_instancing_active =
             should_batch_tree_instances(tree_submission_count, tree_groups.len());
-        let mut tree_uniforms: Vec<u8> =
-            Vec::with_capacity(tree_submission_count * TREE_U_SIZE as usize);
+        let mut tree_uniforms = std::mem::take(&mut self.tree_uniforms_scratch);
+        tree_uniforms.clear();
+        tree_uniforms.reserve(tree_submission_count * TREE_U_SIZE as usize);
         let mut tree_draws: Vec<(&TreeAssetGpu, std::ops::Range<u32>, std::ops::Range<u32>)> =
             Vec::with_capacity(tree_submission_count);
         let mut append_tree = |candidate: &VisibleTree<'_>| {
@@ -9064,6 +14363,16 @@ impl Renderer {
         }
         let cpu_uniform_construction_ms = uniforms_started.elapsed().as_secs_f64() * 1e3;
         let queue_writes_started = Instant::now();
+        self.queue.write_buffer(
+            &self.water_frame_buf,
+            0,
+            bytemuck::bytes_of(&water_frame_uniform),
+        );
+        self.queue.write_buffer(
+            &self.water_inv_planar_vp_buf,
+            0,
+            bytemuck::bytes_of(&inv_planar_vp_f32),
+        );
         if !uniforms.is_empty() {
             self.queue.write_buffer(&self.chunk_buf, 0, &uniforms);
         }
@@ -9078,6 +14387,14 @@ impl Renderer {
         if !tree_uniforms.is_empty() {
             self.queue
                 .write_buffer(&self.tree_chunk_buf, 0, &tree_uniforms);
+        }
+        if !needed_impostor_profiles.is_empty() {
+            self.tree_impostors.ensure_profiles_baked(
+                &self.device,
+                &self.queue,
+                &self.atlas_bg,
+                &needed_impostor_profiles,
+            );
         }
         if !shadow_models.is_empty() {
             self.queue.write_buffer(
@@ -9101,10 +14418,31 @@ impl Renderer {
         let grouping_started = Instant::now();
         let mut grouped: BTreeMap<WorldGroupKey, Vec<WorldDrawRange<'_>>> = BTreeMap::new();
         for &draw in &draws {
+            let spec = if draw.opaque_pipeline && !draw.landmark_pipeline {
+                if !draw.chunk.has_rare_surface && draw.chunk.is_terrain_only {
+                    if draw.chunk.terrain_atlas_eligible
+                        && self
+                            .terrain_atlas
+                            .ready_slot_for_chunk(draw.chunk.chunk_uid)
+                            .is_some()
+                    {
+                        WorldSurfaceSpec::TerrainBaked
+                    } else {
+                        WorldSurfaceSpec::TerrainOnly
+                    }
+                } else if draw.chunk.arch_only {
+                    WorldSurfaceSpec::ArchOnly
+                } else {
+                    WorldSurfaceSpec::General
+                }
+            } else {
+                WorldSurfaceSpec::General
+            };
             grouped
                 .entry((
                     draw.landmark_pipeline,
                     draw.chunk.has_rare_surface,
+                    spec,
                     draw.chunk.packed_vertices,
                     draw.chunk.indices_u16,
                     draw.chunk.allocation.page,
@@ -9138,12 +14476,142 @@ impl Renderer {
         sun_shadow_preparation_ns += shadow_grouping_started.elapsed().as_nanos();
         let cpu_grouping_ms = grouping_started.elapsed().as_secs_f64() * 1e3;
         let indirect_started = Instant::now();
-        let (indirect_commands, arena_batches, opaque_world_indices) = build_world_indirect_batches(
-            grouped,
-            draws.len(),
-            self.full_arena.vertex_stride,
-            self.packed_arena.vertex_stride,
-        );
+        let (mut indirect_commands, world_draw_bounds, mut arena_batches, opaque_world_indices) =
+            build_world_indirect_batches(
+                grouped,
+                draws.len() + water_draws.len() + waterfall_draws.len(),
+                self.full_arena.vertex_stride,
+                self.packed_arena.vertex_stride,
+                cam_pos,
+            );
+        // Sort opaque HSR batches strictly before any feedback/discard batches,
+        // then front-to-back within each group to maximize Apple TBDR HSR.
+        arena_batches.sort_unstable_by(|a, b| {
+            b.opaque
+                .cmp(&a.opaque)
+                .then_with(|| a.min_distance_sq.total_cmp(&b.min_distance_sq))
+        });
+        let allow_ocean_fast = weather.weather0[0] > 2.0 && weather.weather0[3] < 0.01;
+        let mut water_grouped: BTreeMap<(bool, bool, bool, bool, usize), Vec<WorldDrawRange<'_>>> =
+            BTreeMap::new();
+        for &draw in &water_draws {
+            let ocean_fast =
+                allow_ocean_fast && draw.opaque_pipeline && draw.chunk.is_deep_open_ocean_batch;
+            water_grouped
+                .entry((
+                    draw.opaque_pipeline,
+                    ocean_fast,
+                    draw.chunk.packed_vertices,
+                    draw.chunk.indices_u16,
+                    draw.chunk.allocation.page,
+                ))
+                .or_default()
+                .push(draw);
+        }
+        let mut water_arena_batches = Vec::with_capacity(water_grouped.len());
+        for ((opaque, ocean_fast, packed, indices_u16, page), chunks) in water_grouped {
+            let command_start = indirect_commands.len();
+            let stride = if packed {
+                self.packed_arena.vertex_stride
+            } else {
+                self.full_arena.vertex_stride
+            };
+            let index_stride = if indices_u16 { 2 } else { 4 };
+            for draw in chunks {
+                indirect_commands.push(wgpu::util::DrawIndexedIndirectArgs {
+                    index_count: draw.index_count,
+                    instance_count: 1,
+                    first_index: (draw.chunk.allocation.index_offset / index_stride) as u32
+                        + draw.first_index,
+                    base_vertex: (draw.chunk.allocation.vertex_offset / stride) as i32
+                        + draw.base_vertex,
+                    first_instance: draw.slot,
+                });
+            }
+            water_arena_batches.push(WaterArenaBatch {
+                opaque,
+                ocean_fast,
+                packed,
+                indices_u16,
+                page,
+                command_start,
+                command_count: (indirect_commands.len() - command_start) as u32,
+            });
+        }
+        let mut waterfall_grouped: BTreeMap<(bool, bool, usize), Vec<WorldDrawRange<'_>>> =
+            BTreeMap::new();
+        for &draw in &waterfall_draws {
+            waterfall_grouped
+                .entry((
+                    draw.chunk.packed_vertices,
+                    draw.chunk.indices_u16,
+                    draw.chunk.allocation.page,
+                ))
+                .or_default()
+                .push(draw);
+        }
+        let mut waterfall_arena_batches = Vec::with_capacity(waterfall_grouped.len());
+        for ((packed, indices_u16, page), chunks) in waterfall_grouped {
+            let command_start = indirect_commands.len();
+            let stride = if packed {
+                self.packed_arena.vertex_stride
+            } else {
+                self.full_arena.vertex_stride
+            };
+            let index_stride = if indices_u16 { 2 } else { 4 };
+            for draw in chunks {
+                indirect_commands.push(wgpu::util::DrawIndexedIndirectArgs {
+                    index_count: draw.index_count,
+                    instance_count: 1,
+                    first_index: (draw.chunk.allocation.index_offset / index_stride) as u32
+                        + draw.first_index,
+                    base_vertex: (draw.chunk.allocation.vertex_offset / stride) as i32
+                        + draw.base_vertex,
+                    first_instance: draw.slot,
+                });
+            }
+            waterfall_arena_batches.push(WaterArenaBatch {
+                opaque: false,
+                ocean_fast: false,
+                packed,
+                indices_u16,
+                page,
+                command_start,
+                command_count: (indirect_commands.len() - command_start) as u32,
+            });
+        }
+        let mut planar_indirect_commands =
+            std::mem::take(&mut self.planar_indirect_commands_scratch);
+        planar_indirect_commands.clear();
+        let mut planar_arena_batches = Vec::with_capacity(planar_grouped.len());
+        if planar_plane.is_some() {
+            for (&(opaque, packed, indices_u16, page), cmds) in &mut planar_grouped {
+                if cmds.is_empty() {
+                    continue;
+                }
+                cmds.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                let min_distance_sq = cmds[0].0;
+                let command_start = planar_indirect_commands.len();
+                planar_indirect_commands.extend(cmds.iter().map(|&(_, cmd)| cmd));
+                planar_arena_batches.push(PlanarArenaBatch {
+                    opaque,
+                    packed,
+                    indices_u16,
+                    page,
+                    command_start,
+                    command_count: cmds.len() as u32,
+                    min_distance_sq,
+                });
+            }
+            // Submit discard-free opaque batches front-to-back first so Early-Z
+            // / TBDR HSR rejects occluded reflection buildings before any
+            // waterline-clipping or fading discard batches execute.
+            planar_arena_batches.sort_unstable_by(|a, b| {
+                b.opaque
+                    .cmp(&a.opaque)
+                    .then_with(|| a.min_distance_sq.total_cmp(&b.min_distance_sq))
+            });
+        }
         let shadow_indirect_started = Instant::now();
         let mut shadow_indirect_commands =
             Vec::with_capacity(shadow_draws.iter().map(Vec::len).sum::<usize>());
@@ -9217,18 +14685,53 @@ impl Renderer {
                 bytemuck::cast_slice(&shadow_indirect_commands),
             );
         }
+        if self.indirect_first_instance && !planar_indirect_commands.is_empty() {
+            let needed_bytes = std::mem::size_of_val(planar_indirect_commands.as_slice()) as u64;
+            let needs_alloc = self
+                .planar_indirect_buf
+                .as_ref()
+                .is_none_or(|buf| buf.size() < needed_bytes);
+            if needs_alloc {
+                let size = needed_bytes.max(64 * 1024).next_power_of_two();
+                self.planar_indirect_buf =
+                    Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("water planar reflection indirect draws"),
+                        size,
+                        usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }));
+            }
+            if let Some(planar_buf) = &self.planar_indirect_buf {
+                self.queue.write_buffer(
+                    planar_buf,
+                    0,
+                    bytemuck::cast_slice(&planar_indirect_commands),
+                );
+            }
+        }
         let cpu_indirect_construction_ms = indirect_started.elapsed().as_secs_f64() * 1e3;
         let cpu_sun_shadow_preparation_ms = sun_shadow_preparation_ns as f64 * 1e-6;
 
         let mut triangles = 0u64;
-        let world_triangles;
+        let mut world_triangles;
         let mut tree_triangles = 0u64;
         // Streaming mesh copies were accumulated while the application
         // admitted cells. Submit them before the render passes in this same
         // command buffer, then immediately replace the encoder for uploads
         // admitted ahead of the next frame.
         let mut encoder = self.buffer_uploads.take_encoder(&self.device);
+        let mut active_timing_mask: u32 = 0;
+        let timing_query_set = timing_slot.map(|_| {
+            &self
+                .gpu_timing
+                .as_ref()
+                .expect("a timing slot requires GPU timing resources")
+                .query_set
+        });
         if sun_shadow_update_mask != 0 {
+            if timing_query_set.is_some() {
+                active_timing_mask |= 1u32 << SHADOW_PAIR;
+            }
             let command_size = std::mem::size_of::<wgpu::util::DrawIndexedIndirectArgs>() as u64;
             let first_updated_cascade = (0..SUN_SHADOW_CASCADES)
                 .find(|cascade| sun_shadow_update_mask & (1 << cascade) != 0)
@@ -9252,16 +14755,14 @@ impl Renderer {
                         }),
                         stencil_ops: None,
                     }),
-                    timestamp_writes: timing_slot.map(|_| wgpu::RenderPassTimestampWrites {
-                        query_set: &self
-                            .gpu_timing
-                            .as_ref()
-                            .expect("a timing slot requires GPU timing resources")
-                            .query_set,
-                        beginning_of_pass_write_index: (cascade == first_updated_cascade)
-                            .then_some(SHADOW_BEGIN_QUERY),
-                        end_of_pass_write_index: (cascade == last_updated_cascade)
-                            .then_some(SHADOW_END_QUERY),
+                    timestamp_writes: timing_query_set.map(|query_set| {
+                        wgpu::RenderPassTimestampWrites {
+                            query_set,
+                            beginning_of_pass_write_index: (cascade == first_updated_cascade)
+                                .then_some(SHADOW_BEGIN_QUERY),
+                            end_of_pass_write_index: (cascade == last_updated_cascade)
+                                .then_some(SHADOW_END_QUERY),
+                        }
                     }),
                     ..Default::default()
                 });
@@ -9321,47 +14822,242 @@ impl Renderer {
                     }
                 }
             }
-        } else if timing_slot.is_some() {
-            // Publish an exact zero-work sample without touching either
-            // cached shadow layer or clearing a full-resolution color target.
-            let _rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("inactive Sun shadow timing"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.sun_shadows.timing_view,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Discard,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: Some(wgpu::RenderPassTimestampWrites {
-                    query_set: &self
-                        .gpu_timing
-                        .as_ref()
-                        .expect("a timing slot requires GPU timing resources")
-                        .query_set,
-                    beginning_of_pass_write_index: Some(SHADOW_BEGIN_QUERY),
-                    end_of_pass_write_index: Some(SHADOW_END_QUERY),
-                }),
-                ..Default::default()
-            });
+        }
+        if timing_query_set.is_some() {
+            active_timing_mask |= 1u32 << SKY_ENV_PAIR;
         }
         self.sky_environment.encode(
             &mut encoder,
-            timing_slot.map(|_| wgpu::ComputePassTimestampWrites {
-                query_set: &self
-                    .gpu_timing
-                    .as_ref()
-                    .expect("a timing slot requires GPU timing resources")
-                    .query_set,
-                beginning_of_pass_write_index: Some(WORLD_BEGIN_QUERY),
-                end_of_pass_write_index: None,
+            timing_query_set.map(|query_set| wgpu::ComputePassTimestampWrites {
+                query_set,
+                beginning_of_pass_write_index: Some(SKY_ENV_BEGIN_QUERY),
+                end_of_pass_write_index: Some(SKY_ENV_END_QUERY),
             }),
         );
         self.cloud_shadows.encode(&mut encoder);
+        self.aerial_lut.encode(&mut encoder);
+        if self.terrain_atlas.has_pending_bakes() {
+            let packed_arena = &self.packed_arena;
+            let full_arena = &self.full_arena;
+            self.terrain_atlas.encode_bakes(
+                &self.queue,
+                &mut encoder,
+                &self.globals_bg,
+                &self.sun_shadows.receiver_bg,
+                cam_pos,
+                |packed, page| {
+                    let arena = if packed { packed_arena } else { full_arena };
+                    arena
+                        .pages
+                        .slots
+                        .get(page)
+                        .and_then(|slot| slot.as_ref())
+                        .map(|(p, _)| (&p.vertex, &p.index))
+                },
+            );
+        }
+
+        let frustum_planes_f32: [[f32; 4]; 6] = [
+            [
+                planes[0].0.x as f32,
+                planes[0].0.y as f32,
+                planes[0].0.z as f32,
+                planes[0].1 as f32,
+            ],
+            [
+                planes[1].0.x as f32,
+                planes[1].0.y as f32,
+                planes[1].0.z as f32,
+                planes[1].1 as f32,
+            ],
+            [
+                planes[2].0.x as f32,
+                planes[2].0.y as f32,
+                planes[2].0.z as f32,
+                planes[2].1 as f32,
+            ],
+            [
+                planes[3].0.x as f32,
+                planes[3].0.y as f32,
+                planes[3].0.z as f32,
+                planes[3].1 as f32,
+            ],
+            [0.0; 4],
+            [0.0; 4],
+        ];
+        let (impostor_candidates, impostor_cull_upload_bytes) = if !active_impostor_cells.is_empty()
         {
+            self.tree_impostors.encode_cull(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                &active_impostor_cells,
+                frustum_planes_f32,
+                IMPOSTOR_TREE_OUTER_M as f32,
+                IMPOSTOR_MIN_SCREEN_PX as f32,
+                height.max(1) as f32,
+                proj.y_axis.y as f32,
+            )
+        } else {
+            (0, 0)
+        };
+        let (gc_candidates, gc_cull_upload_bytes) = if !active_ground_cover_cells.is_empty() {
+            self.ground_cover.encode_cull(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                &active_ground_cover_cells,
+                frustum_planes_f32,
+            )
+        } else {
+            (0, 0)
+        };
+        // Single-pass front-to-back TBDR HSR is faster on Apple Silicon than
+        // paying two Hi-Z pyramids + a second HDR+Depth load/store pass; keep
+        // two-pass Hi-Z available via `VEARTH_HIZ_CULL=1`.
+        let hiz_env_enabled = vearth_platform::env::var("VEARTH_HIZ_CULL")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let use_hiz_cull = hiz_env_enabled
+            && self.world_aa.samples == 1
+            && self.indirect_first_instance
+            && !arena_batches.is_empty()
+            && !world_draw_bounds.is_empty();
+        let run_hiz_pass2 = use_hiz_cull
+            && self.world_hiz_culler.needs_disocclusion_pass(
+                vp32.to_cols_array(),
+                cam_pos,
+                self.hiz_scene_dirty,
+            );
+        self.hiz_scene_dirty = false;
+        if use_hiz_cull {
+            self.world_hiz_culler.encode_pass1(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                &self.indirect_buf,
+                1,
+                &world_draw_bounds,
+                cam_pos,
+                0.05,
+            );
+        }
+        // Self-gated quarter-resolution planar reflection pass for dominant flat lakes,
+        // fjords, and coastlines (< 4000 m observer altitude). Below-plane chunks and
+        // detailed 3D tree meshes are skipped.
+        if planar_plane.is_some() {
+            if timing_query_set.is_some() {
+                active_timing_mask |= 1u32 << PLANAR_REFL_PAIR;
+            }
+            let hdr_ref = self.hdr.as_ref().expect("HDR target initialized");
+            {
+                let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("quarter-res planar water reflection"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &hdr_ref.water.planar_refl_mip0_view,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &hdr_ref.water.planar_refl_depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(0.0), // reversed-Z far
+                            store: wgpu::StoreOp::Discard,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: timing_query_set.map(|query_set| {
+                        wgpu::RenderPassTimestampWrites {
+                            query_set,
+                            beginning_of_pass_write_index: Some(PLANAR_REFL_BEGIN_QUERY),
+                            end_of_pass_write_index: Some(PLANAR_REFL_END_QUERY),
+                        }
+                    }),
+                    ..Default::default()
+                });
+                rp.set_bind_group(0, &self.globals_bg, &[]);
+                rp.set_bind_group(1, &self.chunk_bg, &[]);
+                rp.set_bind_group(2, &self.water_planar_bg, &[]);
+                rp.set_bind_group(3, &self.sun_shadows.receiver_bg, &[]);
+                let command_size =
+                    std::mem::size_of::<wgpu::util::DrawIndexedIndirectArgs>() as u64;
+                for batch in &planar_arena_batches {
+                    rp.set_pipeline(match (batch.opaque, batch.packed) {
+                        (true, true) => &self.water_planar_opaque_packed_pipeline,
+                        (true, false) => &self.water_planar_opaque_full_pipeline,
+                        (false, true) => &self.water_planar_packed_pipeline,
+                        (false, false) => &self.water_planar_full_pipeline,
+                    });
+                    let arena = if batch.packed {
+                        &self.packed_arena
+                    } else {
+                        &self.full_arena
+                    };
+                    let page = &arena.pages[batch.page];
+                    rp.set_vertex_buffer(0, page.vertex.slice(..));
+                    rp.set_index_buffer(
+                        page.index.slice(..),
+                        if batch.indices_u16 {
+                            wgpu::IndexFormat::Uint16
+                        } else {
+                            wgpu::IndexFormat::Uint32
+                        },
+                    );
+                    if self.indirect_first_instance {
+                        rp.multi_draw_indexed_indirect(
+                            self.planar_indirect_buf
+                                .as_ref()
+                                .expect("planar indirect buffer allocated for non-empty batches"),
+                            batch.command_start as u64 * command_size,
+                            batch.command_count,
+                        );
+                    } else {
+                        for command in &planar_indirect_commands[batch.command_start
+                            ..batch.command_start + batch.command_count as usize]
+                        {
+                            rp.draw_indexed(
+                                command.first_index..command.first_index + command.index_count,
+                                command.base_vertex,
+                                command.first_instance..command.first_instance + 1,
+                            );
+                        }
+                    }
+                }
+                // Sky fills only uncovered reversed-Z far (depth == 0.0) pixels.
+                rp.set_pipeline(&self.water_planar_sky_pipeline);
+                rp.draw(0..3, 0..1);
+            }
+            if !hdr_ref.water.planar_down_bgs.is_empty() {
+                let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("water planar reflection mip downsample"),
+                    timestamp_writes: None,
+                });
+                cp.set_pipeline(&self.water_planar_down_pipeline);
+                for (mw, mh, bg) in &hdr_ref.water.planar_down_bgs {
+                    cp.set_bind_group(0, bg, &[]);
+                    cp.dispatch_workgroups(mw.div_ceil(8), mh.div_ceil(8), 1);
+                }
+            }
+        }
+        // Merge foliage/trees/impostors/lights/flora directly into the active
+        // final world render pass (Pass 1 when steady or Hi-Z disabled, Pass 2
+        // when Hi-Z disocclusion runs), eliminating a full-res HDR+Depth TBDR
+        // store/reload round-trip every frame.
+        // Match aurora.wgsl MAGNETIC_AXIS so mid-latitude observers (south of
+        // ~50.4 deg geomagnetic latitude, e.g. Manhattan at 50.1 deg) skip the
+        // aurora curtains cleanly once atmospheric extinction has faded them out.
+        let magnetic_axis = glam::DVec3::new(0.0480, -0.1545, 0.9868).normalize();
+        let magnetic_lat_sin = observer_up.dot(magnetic_axis).abs();
+        let aurora_visible =
+            camera_altitude_m > 40_000.0 || (magnetic_lat_sin > 0.77 && solar_sine < 0.12);
+        let end_world_on_pass1 = !run_hiz_pass2;
+        {
+            if timing_query_set.is_some() {
+                active_timing_mask |= 1u32 << WORLD_PAIR;
+            }
             let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("world and procedural flora"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -9402,14 +15098,12 @@ impl Renderer {
                     }),
                     stencil_ops: None,
                 }),
-                timestamp_writes: timing_slot.map(|_| wgpu::RenderPassTimestampWrites {
-                    query_set: &self
-                        .gpu_timing
-                        .as_ref()
-                        .expect("a timing slot requires GPU timing resources")
-                        .query_set,
-                    beginning_of_pass_write_index: None,
-                    end_of_pass_write_index: Some(WORLD_END_QUERY),
+                timestamp_writes: timing_query_set.map(|query_set| {
+                    wgpu::RenderPassTimestampWrites {
+                        query_set,
+                        beginning_of_pass_write_index: Some(WORLD_BEGIN_QUERY),
+                        end_of_pass_write_index: end_world_on_pass1.then_some(WORLD_END_QUERY),
+                    }
                 }),
                 ..Default::default()
             });
@@ -9417,14 +15111,22 @@ impl Renderer {
             rp.set_bind_group(2, &self.atlas_bg, &[]);
             rp.set_bind_group(3, &self.sun_shadows.receiver_bg, &[]);
             let command_size = std::mem::size_of::<wgpu::util::DrawIndexedIndirectArgs>() as u64;
+            let pass1_indirect_buf = if use_hiz_cull {
+                &self.world_hiz_culler.pass1_indirect_buf
+            } else {
+                &self.indirect_buf
+            };
             for batch in &arena_batches {
                 rp.set_pipeline(match (batch.landmark, batch.packed) {
                     (true, false) => &self.landmark_pipeline,
                     (true, true) => &self.packed_landmark_pipeline,
                     (false, packed) if batch.rare_surfaces => {
-                        self.rare_surfaces.select(packed, batch.opaque)
+                        self.rare_surfaces.select(packed, batch.opaque, batch.spec)
                     }
-                    (false, packed) => self.common_surfaces.select(packed, batch.opaque),
+                    (false, packed) => {
+                        self.common_surfaces
+                            .select(packed, batch.opaque, batch.spec)
+                    }
                 });
                 rp.set_bind_group(
                     1,
@@ -9454,7 +15156,7 @@ impl Renderer {
                     [batch.command_start..batch.command_start + batch.command_count as usize];
                 if self.indirect_first_instance {
                     rp.multi_draw_indexed_indirect(
-                        &self.indirect_buf,
+                        pass1_indirect_buf,
                         batch.command_start as u64 * command_size,
                         batch.command_count,
                     );
@@ -9473,74 +15175,300 @@ impl Renderer {
                     .sum::<u64>();
             }
             world_triangles = triangles;
-            rp.set_bind_group(1, &self.tree_chunk_bg, &[]);
-            rp.set_pipeline(&self.tree_pipeline);
-            for (tree, indices, instances) in &tree_draws {
-                rp.set_vertex_buffer(0, tree.vbuf.slice(..));
-                rp.set_index_buffer(tree.ibuf.slice(..), tree.index_format);
-                rp.draw_indexed(indices.clone(), 0, instances.clone());
-                let count = indices.len() as u64 / 3 * instances.len() as u64;
-                triangles += count;
-                tree_triangles += count;
+            if gc_candidates > 0 {
+                self.ground_cover.draw_indirect(
+                    &mut rp,
+                    &self.globals_bg,
+                    &self.sun_shadows.receiver_bg,
+                );
+                triangles += u64::from(
+                    gc_candidates.min(crate::ground_cover::MAX_GROUND_COVER_INSTANCES as u32),
+                ) * crate::ground_cover::TRIANGLES_PER_TUFT;
             }
-            if !light_draws.is_empty() {
-                rp.set_pipeline(&self.night_pipeline);
-                rp.set_bind_group(0, &self.globals_bg, &[]);
-                rp.set_bind_group(1, &self.light_chunk_bg, &[]);
-                let light_command_size = std::mem::size_of::<wgpu::util::DrawIndirectArgs>() as u64;
-                for batch in &light_arena_batches {
-                    rp.set_vertex_buffer(0, self.light_arena.pages[batch.page].buffer.slice(..));
-                    let commands = &light_indirect_commands
-                        [batch.command_start..batch.command_start + batch.command_count as usize];
-                    if self.indirect_first_instance {
-                        rp.multi_draw_indirect(
-                            &self.light_indirect_buf,
-                            batch.command_start as u64 * light_command_size,
+            if !run_hiz_pass2 {
+                if !tree_draws.is_empty() {
+                    rp.set_bind_group(0, &self.globals_bg, &[]);
+                    rp.set_bind_group(1, &self.tree_chunk_bg, &[]);
+                    rp.set_bind_group(2, &self.atlas_bg, &[]);
+                    rp.set_bind_group(3, &self.sun_shadows.receiver_bg, &[]);
+                    rp.set_pipeline(&self.tree_pipeline);
+                    for (tree, indices, instances) in &tree_draws {
+                        rp.set_vertex_buffer(0, tree.vbuf.slice(..));
+                        rp.set_index_buffer(tree.ibuf.slice(..), tree.index_format);
+                        rp.draw_indexed(indices.clone(), 0, instances.clone());
+                        let count = indices.len() as u64 / 3 * instances.len() as u64;
+                        triangles += count;
+                        tree_triangles += count;
+                    }
+                }
+                if impostor_candidates > 0 {
+                    self.tree_impostors.draw_indirect(
+                        &mut rp,
+                        &self.globals_bg,
+                        &self.sun_shadows.receiver_bg,
+                    );
+                    let count = u64::from(
+                        impostor_candidates.min(crate::tree_impostor::MAX_TREE_IMPOSTORS as u32),
+                    ) * 2;
+                    triangles += count;
+                    tree_triangles += count;
+                }
+                if !light_draws.is_empty() {
+                    rp.set_pipeline(&self.night_pipeline);
+                    rp.set_bind_group(0, &self.globals_bg, &[]);
+                    rp.set_bind_group(1, &self.light_chunk_bg, &[]);
+                    let light_command_size =
+                        std::mem::size_of::<wgpu::util::DrawIndirectArgs>() as u64;
+                    for batch in &light_arena_batches {
+                        rp.set_vertex_buffer(
+                            0,
+                            self.light_arena.pages[batch.page].buffer.slice(..),
+                        );
+                        let commands = &light_indirect_commands[batch.command_start
+                            ..batch.command_start + batch.command_count as usize];
+                        if self.indirect_first_instance {
+                            rp.multi_draw_indirect(
+                                &self.light_indirect_buf,
+                                batch.command_start as u64 * light_command_size,
+                                batch.command_count,
+                            );
+                        } else {
+                            for command in commands {
+                                rp.draw(
+                                    command.first_vertex
+                                        ..command.first_vertex + command.vertex_count,
+                                    command.first_instance..command.first_instance + 1,
+                                );
+                            }
+                        }
+                        triangles += commands
+                            .iter()
+                            .map(|command| u64::from(command.vertex_count) / 3)
+                            .sum::<u64>();
+                    }
+                }
+                if aurora_visible {
+                    rp.set_pipeline(&self.aurora_pipeline);
+                    rp.set_bind_group(0, &self.globals_bg, &[]);
+                    rp.draw(0..(AURORA_SEGMENTS + 1) * 2, 0..AURORA_CURTAINS);
+                    triangles += u64::from(AURORA_SEGMENTS) * 2 * u64::from(AURORA_CURTAINS);
+                }
+                if !prepared_flora.draws.is_empty() {
+                    rp.set_pipeline(&self.flora_pipeline);
+                    rp.set_bind_group(0, &self.globals_bg, &[]);
+                    rp.set_bind_group(1, &self.flora_instance_bg, &[]);
+                    rp.set_bind_group(2, &self.sun_shadows.receiver_bg, &[]);
+                    rp.set_bind_group(3, &self.atlas_bg, &[]);
+                    rp.set_index_buffer(self.flora_index_buf.slice(..), wgpu::IndexFormat::Uint16);
+                    for draw in &prepared_flora.draws {
+                        rp.draw_indexed(
+                            flora_index_range(draw.topology, draw.lod),
+                            0,
+                            draw.instances.clone(),
+                        );
+                    }
+                }
+            }
+        }
+        if use_hiz_cull {
+            let curr_hiz_idx = self.world_hiz_culler.curr_index();
+            let depth_key = self.hiz_depth_gen;
+            self.world_hiz_culler.build_pyramid(
+                &self.device,
+                &mut encoder,
+                depth,
+                depth_key,
+                curr_hiz_idx,
+            );
+            if run_hiz_pass2 {
+                self.world_hiz_culler.encode_pass2(
+                    &self.device,
+                    &self.queue,
+                    &mut encoder,
+                    &self.indirect_buf,
+                    1,
+                    world_draw_bounds.len(),
+                    vp32.to_cols_array(),
+                    0.05,
+                );
+                {
+                    let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("world hiz disocclusion pass2 and foliage"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &hdr_view,
+                            resolve_target: None,
+                            depth_slice: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: depth,
+                            depth_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            }),
+                            stencil_ops: None,
+                        }),
+                        timestamp_writes: timing_query_set.map(|query_set| {
+                            wgpu::RenderPassTimestampWrites {
+                                query_set,
+                                beginning_of_pass_write_index: None,
+                                end_of_pass_write_index: Some(WORLD_END_QUERY),
+                            }
+                        }),
+                        ..Default::default()
+                    });
+                    rp.set_bind_group(0, &self.globals_bg, &[]);
+                    rp.set_bind_group(2, &self.atlas_bg, &[]);
+                    rp.set_bind_group(3, &self.sun_shadows.receiver_bg, &[]);
+                    let command_size =
+                        std::mem::size_of::<wgpu::util::DrawIndexedIndirectArgs>() as u64;
+                    for batch in &arena_batches {
+                        if !batch.opaque || batch.landmark {
+                            continue;
+                        }
+                        rp.set_pipeline(match (batch.rare_surfaces, batch.packed) {
+                            (true, packed) => self.rare_surfaces.select(packed, true, batch.spec),
+                            (false, packed) => {
+                                self.common_surfaces.select(packed, true, batch.spec)
+                            }
+                        });
+                        rp.set_bind_group(1, &self.chunk_bg, &[]);
+                        let arena = if batch.packed {
+                            &self.packed_arena
+                        } else {
+                            &self.full_arena
+                        };
+                        let page = &arena.pages[batch.page];
+                        rp.set_vertex_buffer(0, page.vertex.slice(..));
+                        rp.set_index_buffer(
+                            page.index.slice(..),
+                            if batch.indices_u16 {
+                                wgpu::IndexFormat::Uint16
+                            } else {
+                                wgpu::IndexFormat::Uint32
+                            },
+                        );
+                        rp.multi_draw_indexed_indirect(
+                            &self.world_hiz_culler.pass2_indirect_buf,
+                            batch.command_start as u64 * command_size,
                             batch.command_count,
                         );
-                    } else {
-                        for command in commands {
-                            rp.draw(
-                                command.first_vertex..command.first_vertex + command.vertex_count,
-                                command.first_instance..command.first_instance + 1,
+                    }
+                    if !tree_draws.is_empty() {
+                        rp.set_bind_group(0, &self.globals_bg, &[]);
+                        rp.set_bind_group(1, &self.tree_chunk_bg, &[]);
+                        rp.set_bind_group(2, &self.atlas_bg, &[]);
+                        rp.set_bind_group(3, &self.sun_shadows.receiver_bg, &[]);
+                        rp.set_pipeline(&self.tree_pipeline);
+                        for (tree, indices, instances) in &tree_draws {
+                            rp.set_vertex_buffer(0, tree.vbuf.slice(..));
+                            rp.set_index_buffer(tree.ibuf.slice(..), tree.index_format);
+                            rp.draw_indexed(indices.clone(), 0, instances.clone());
+                            let count = indices.len() as u64 / 3 * instances.len() as u64;
+                            triangles += count;
+                            tree_triangles += count;
+                        }
+                    }
+                    if impostor_candidates > 0 {
+                        self.tree_impostors.draw_indirect(
+                            &mut rp,
+                            &self.globals_bg,
+                            &self.sun_shadows.receiver_bg,
+                        );
+                        let count = u64::from(
+                            impostor_candidates
+                                .min(crate::tree_impostor::MAX_TREE_IMPOSTORS as u32),
+                        ) * 2;
+                        triangles += count;
+                        tree_triangles += count;
+                    }
+                    if !light_draws.is_empty() {
+                        rp.set_pipeline(&self.night_pipeline);
+                        rp.set_bind_group(0, &self.globals_bg, &[]);
+                        rp.set_bind_group(1, &self.light_chunk_bg, &[]);
+                        let light_command_size =
+                            std::mem::size_of::<wgpu::util::DrawIndirectArgs>() as u64;
+                        for batch in &light_arena_batches {
+                            rp.set_vertex_buffer(
+                                0,
+                                self.light_arena.pages[batch.page].buffer.slice(..),
+                            );
+                            let commands = &light_indirect_commands[batch.command_start
+                                ..batch.command_start + batch.command_count as usize];
+                            rp.multi_draw_indirect(
+                                &self.light_indirect_buf,
+                                batch.command_start as u64 * light_command_size,
+                                batch.command_count,
+                            );
+                            triangles += commands
+                                .iter()
+                                .map(|command| u64::from(command.vertex_count) / 3)
+                                .sum::<u64>();
+                        }
+                    }
+                    if aurora_visible {
+                        rp.set_pipeline(&self.aurora_pipeline);
+                        rp.set_bind_group(0, &self.globals_bg, &[]);
+                        rp.draw(0..(AURORA_SEGMENTS + 1) * 2, 0..AURORA_CURTAINS);
+                        triangles += u64::from(AURORA_SEGMENTS) * 2 * u64::from(AURORA_CURTAINS);
+                    }
+                    if !prepared_flora.draws.is_empty() {
+                        rp.set_pipeline(&self.flora_pipeline);
+                        rp.set_bind_group(0, &self.globals_bg, &[]);
+                        rp.set_bind_group(1, &self.flora_instance_bg, &[]);
+                        rp.set_bind_group(2, &self.sun_shadows.receiver_bg, &[]);
+                        rp.set_bind_group(3, &self.atlas_bg, &[]);
+                        rp.set_index_buffer(
+                            self.flora_index_buf.slice(..),
+                            wgpu::IndexFormat::Uint16,
+                        );
+                        for draw in &prepared_flora.draws {
+                            rp.draw_indexed(
+                                flora_index_range(draw.topology, draw.lod),
+                                0,
+                                draw.instances.clone(),
                             );
                         }
                     }
-                    triangles += commands
-                        .iter()
-                        .map(|command| u64::from(command.vertex_count) / 3)
-                        .sum::<u64>();
                 }
+                // Refresh current Hi-Z with any Pass 2 disoccluded geometry for next frame.
+                self.world_hiz_culler.build_pyramid(
+                    &self.device,
+                    &mut encoder,
+                    depth,
+                    depth_key,
+                    curr_hiz_idx,
+                );
             }
-            rp.set_pipeline(&self.aurora_pipeline);
-            rp.set_bind_group(0, &self.globals_bg, &[]);
-            rp.draw(0..(AURORA_SEGMENTS + 1) * 2, 0..AURORA_CURTAINS);
-            triangles += u64::from(AURORA_SEGMENTS) * 2 * u64::from(AURORA_CURTAINS);
-            // Flora remains after aurora in draw order and uses these same
-            // HDR/depth attachments without sampling them. Store once before
-            // atmosphere samples depth; no intermediate attachment reload.
-            if !prepared_flora.draws.is_empty() {
-                rp.set_pipeline(&self.flora_pipeline);
-                rp.set_bind_group(0, &self.globals_bg, &[]);
-                rp.set_bind_group(1, &self.flora_instance_bg, &[]);
-                rp.set_bind_group(2, &self.sun_shadows.receiver_bg, &[]);
-                rp.set_bind_group(3, &self.atlas_bg, &[]);
-                rp.set_index_buffer(self.flora_index_buf.slice(..), wgpu::IndexFormat::Uint16);
-                for draw in &prepared_flora.draws {
-                    rp.draw_indexed(
-                        flora_index_range(draw.topology, draw.lod),
-                        0,
-                        draw.instances.clone(),
-                    );
-                }
-            }
+            self.world_hiz_culler
+                .commit_frame(vp32.to_cols_array(), cam_pos);
+        } else {
+            self.world_hiz_culler.invalidate();
         }
         triangles += prepared_flora.stats.triangles;
         if let Some(targets) = &self.hdr.as_ref().unwrap().multisample {
-            self.world_aa.resolve_depth(&mut encoder, targets, depth);
+            if timing_query_set.is_some() {
+                active_timing_mask |= 1u32 << DEPTH_RESOLVE_PAIR;
+            }
+            self.world_aa.resolve_depth(
+                &mut encoder,
+                targets,
+                depth,
+                timing_query_set.map(|query_set| wgpu::RenderPassTimestampWrites {
+                    query_set,
+                    beginning_of_pass_write_index: Some(DEPTH_RESOLVE_BEGIN_QUERY),
+                    end_of_pass_write_index: Some(DEPTH_RESOLVE_END_QUERY),
+                }),
+            );
         }
         // Atmosphere: separate pass so the depth buffer can be sampled.
         {
+            if timing_query_set.is_some() {
+                active_timing_mask |= 1u32 << ATMOSPHERE_PAIR;
+            }
             let depth_bg = &self
                 .atmo_depth_bg
                 .as_ref()
@@ -9558,14 +15486,12 @@ impl Renderer {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: timing_slot.map(|_| wgpu::RenderPassTimestampWrites {
-                    query_set: &self
-                        .gpu_timing
-                        .as_ref()
-                        .expect("a timing slot requires GPU timing resources")
-                        .query_set,
-                    beginning_of_pass_write_index: Some(ATMOSPHERE_BEGIN_QUERY),
-                    end_of_pass_write_index: Some(ATMOSPHERE_END_QUERY),
+                timestamp_writes: timing_query_set.map(|query_set| {
+                    wgpu::RenderPassTimestampWrites {
+                        query_set,
+                        beginning_of_pass_write_index: Some(ATMOSPHERE_BEGIN_QUERY),
+                        end_of_pass_write_index: Some(ATMOSPHERE_END_QUERY),
+                    }
                 }),
                 ..Default::default()
             });
@@ -9583,12 +15509,166 @@ impl Renderer {
                 triangles += u64::from(star_draw_count) * 2;
             }
         }
+        // Half-resolution GTAO + screen-space contact shadows applied right after
+        // opaque world + atmosphere and BEFORE water snapshot/pass & clouds so
+        // water and clouds stay untouched while opaque geometry gets physical grounding.
+        if camera_altitude_m < 12_000.0
+            && let Some(hdr) = self.hdr.as_ref()
+        {
+            if timing_query_set.is_some() {
+                active_timing_mask |= 1u32 << GTAO_PAIR;
+            }
+            let gtao = &hdr.gtao;
+            {
+                let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("half-res GTAO + contact shadows"),
+                    timestamp_writes: timing_query_set.map(|query_set| {
+                        wgpu::ComputePassTimestampWrites {
+                            query_set,
+                            beginning_of_pass_write_index: Some(GTAO_BEGIN_QUERY),
+                            end_of_pass_write_index: None,
+                        }
+                    }),
+                });
+                cp.set_pipeline(&self.gtao_compute_pipeline);
+                cp.set_bind_group(0, &self.globals_bg, &[]);
+                cp.set_bind_group(1, &gtao.compute_bg, &[]);
+                cp.dispatch_workgroups(gtao.width.div_ceil(8), gtao.height.div_ceil(8), 1);
+            }
+            {
+                let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("half-res GTAO bilateral blur"),
+                    timestamp_writes: None,
+                });
+                cp.set_pipeline(&self.gtao_blur_pipeline);
+                cp.set_bind_group(0, &self.globals_bg, &[]);
+                cp.set_bind_group(1, &gtao.blur_bg, &[]);
+                cp.dispatch_workgroups(gtao.width.div_ceil(8), gtao.height.div_ceil(8), 1);
+            }
+            {
+                let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("GTAO multiplicative apply"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &hdr_view,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: timing_query_set.map(|query_set| {
+                        wgpu::RenderPassTimestampWrites {
+                            query_set,
+                            beginning_of_pass_write_index: None,
+                            end_of_pass_write_index: Some(GTAO_END_QUERY),
+                        }
+                    }),
+                    ..Default::default()
+                });
+                rp.set_pipeline(&self.gtao_apply_pipeline);
+                rp.set_bind_group(0, &self.globals_bg, &[]);
+                rp.set_bind_group(1, &gtao.apply_bg, &[]);
+                rp.draw(0..3, 0..1);
+            }
+        }
+        // Snapshot opaque scene color + resolved depth and build the 7-mip
+        // conservative max-depth Hi-Z pyramid before water & waterfall shading.
+        if (!water_arena_batches.is_empty() || !waterfall_arena_batches.is_empty())
+            && let Some(hdr) = self.hdr.as_ref()
+        {
+            if timing_query_set.is_some() {
+                active_timing_mask |= 1u32 << WATER_PREP_PAIR;
+            }
+            encoder.copy_texture_to_texture(
+                hdr.texture.as_image_copy(),
+                hdr.water.scene_color_tex.as_image_copy(),
+                wgpu::Extent3d {
+                    width: hdr.width.max(1),
+                    height: hdr.height.max(1),
+                    depth_or_array_layers: 1,
+                },
+            );
+            {
+                let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("water opaque scene depth snapshot"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &hdr.water.scene_depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(0.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: timing_query_set.map(|query_set| {
+                        wgpu::RenderPassTimestampWrites {
+                            query_set,
+                            beginning_of_pass_write_index: Some(WATER_PREP_BEGIN_QUERY),
+                            end_of_pass_write_index: None,
+                        }
+                    }),
+                    ..Default::default()
+                });
+                rp.set_pipeline(&self.water_depth_copy_pipeline);
+                rp.set_bind_group(0, &hdr.water.depth_copy_bg, &[]);
+                rp.draw(0..3, 0..1);
+            }
+            let hiz_down_len = hdr.water.hiz_down_bgs.len();
+            {
+                let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("water Hi-Z mip 0"),
+                    timestamp_writes: if hiz_down_len == 0 {
+                        timing_query_set.map(|query_set| wgpu::ComputePassTimestampWrites {
+                            query_set,
+                            beginning_of_pass_write_index: None,
+                            end_of_pass_write_index: Some(WATER_PREP_END_QUERY),
+                        })
+                    } else {
+                        None
+                    },
+                });
+                cp.set_pipeline(&self.water_hiz_base_pipeline);
+                cp.set_bind_group(0, &hdr.water.hiz_base_bg, &[]);
+                cp.dispatch_workgroups(
+                    hdr.water.hiz_width.div_ceil(8),
+                    hdr.water.hiz_height.div_ceil(8),
+                    1,
+                );
+            }
+            for (idx, (mw, mh, bg)) in hdr.water.hiz_down_bgs.iter().enumerate() {
+                let is_last = idx + 1 == hiz_down_len;
+                let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("water Hi-Z downsample"),
+                    timestamp_writes: if is_last {
+                        timing_query_set.map(|query_set| wgpu::ComputePassTimestampWrites {
+                            query_set,
+                            beginning_of_pass_write_index: None,
+                            end_of_pass_write_index: Some(WATER_PREP_END_QUERY),
+                        })
+                    } else {
+                        None
+                    },
+                });
+                cp.set_pipeline(&self.water_hiz_down_pipeline);
+                cp.set_bind_group(0, bg, &[]);
+                cp.dispatch_workgroups(mw.div_ceil(8), mh.div_ceil(8), 1);
+            }
+        }
         // One phase of a 4x4 pattern receives a deep cloud march each frame.
         // A cheap half-resolution pass reprojects the other fifteen phases
-        // and resolves the new samples into ping-ponged history. The result
-        // is then reconstructed at full resolution against opaque scene depth.
+        // and resolves the new samples into ping-ponged history. Dedicated
+        // physical water renders next (reading resolved clouds and writing
+        // water depth), and full-res cloud composite follows so clouds cleanly
+        // depth-test against both terrain and water.
         let mut cloud_write_index = None;
+        let mut cloud_write_bg_for_composite = None;
+        let mut cloud_write_color_for_water = None;
         if cloud_active {
+            if timing_query_set.is_some() {
+                active_timing_mask |= 1u32 << CLOUD_MARCH_PAIR;
+            }
             let cloud_targets = self
                 .cloud_targets
                 .as_ref()
@@ -9632,14 +15712,12 @@ impl Renderer {
                     }),
                 ],
                 depth_stencil_attachment: None,
-                timestamp_writes: timing_slot.map(|_| wgpu::RenderPassTimestampWrites {
-                    query_set: &self
-                        .gpu_timing
-                        .as_ref()
-                        .expect("a timing slot requires GPU timing resources")
-                        .query_set,
-                    beginning_of_pass_write_index: Some(CLOUD_BEGIN_QUERY),
-                    end_of_pass_write_index: None,
+                timestamp_writes: timing_query_set.map(|query_set| {
+                    wgpu::RenderPassTimestampWrites {
+                        query_set,
+                        beginning_of_pass_write_index: Some(CLOUD_MARCH_BEGIN_QUERY),
+                        end_of_pass_write_index: None,
+                    }
                 }),
                 ..Default::default()
             });
@@ -9673,7 +15751,13 @@ impl Renderer {
                     }),
                 ],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: timing_query_set.map(|query_set| {
+                    wgpu::RenderPassTimestampWrites {
+                        query_set,
+                        beginning_of_pass_write_index: None,
+                        end_of_pass_write_index: Some(CLOUD_MARCH_END_QUERY),
+                    }
+                }),
                 ..Default::default()
             });
             rp.set_pipeline(&self.cloud_resolve_pipeline);
@@ -9684,6 +15768,321 @@ impl Renderer {
             rp.draw(0..3, 0..1);
             drop(rp);
 
+            cloud_write_bg_for_composite = Some(cloud_write_bg);
+            cloud_write_color_for_water = Some(cloud_write_color);
+        }
+        // Dedicated physical water pass & animated 3D waterfalls pass share
+        // the opaque scene depth / ripple bind group (`water_scene_bg`).
+        if !water_arena_batches.is_empty() || !waterfall_arena_batches.is_empty() {
+            if let (Some(write_index), Some(cloud_color_view)) =
+                (cloud_write_index, cloud_write_color_for_water.as_ref())
+            {
+                let water_targets = &mut self.hdr.as_mut().expect("HDR target initialized").water;
+                let needs_rebuild = water_targets.cloud_scene_bgs[write_index]
+                    .as_ref()
+                    .is_none_or(|(cached_view, _)| cached_view != cloud_color_view);
+                if needs_rebuild {
+                    let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("water surface scene (with clouds)"),
+                        layout: &self.water_scene_bgl,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: self.water_frame_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(
+                                    &water_targets.scene_color_view,
+                                ),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::TextureView(
+                                    &water_targets.scene_depth_view,
+                                ),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: wgpu::BindingResource::TextureView(
+                                    &water_targets.scene_hiz_view,
+                                ),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: wgpu::BindingResource::TextureView(
+                                    &water_targets.planar_refl_view,
+                                ),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 5,
+                                resource: wgpu::BindingResource::TextureView(cloud_color_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 6,
+                                resource: wgpu::BindingResource::TextureView(
+                                    &self.water_ripples_view,
+                                ),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 7,
+                                resource: wgpu::BindingResource::Sampler(
+                                    &self.water_linear_clamp_samp,
+                                ),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 8,
+                                resource: wgpu::BindingResource::Sampler(
+                                    &self.water_linear_repeat_samp,
+                                ),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 9,
+                                resource: wgpu::BindingResource::TextureView(&self.water_foam_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 10,
+                                resource: wgpu::BindingResource::TextureView(
+                                    self.water_prepass.shore_sdf_view(),
+                                ),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 11,
+                                resource: wgpu::BindingResource::TextureView(
+                                    self.water_prepass.ssr_view(),
+                                ),
+                            },
+                        ],
+                    });
+                    water_targets.cloud_scene_bgs[write_index] =
+                        Some((cloud_color_view.clone(), bg));
+                }
+            }
+            if !water_arena_batches.is_empty() {
+                let water_targets = &self.hdr.as_ref().expect("HDR target initialized").water;
+                let cloud_view_for_prepass = cloud_write_color_for_water
+                    .as_ref()
+                    .unwrap_or(&self.water_dummy_cloud_view);
+                let dominant_plane = prepass_dominant_plane.map(|plane| {
+                    (
+                        plane.origin_ecef - cam_pos,
+                        plane.normal_ecef,
+                        plane.altitude_m,
+                    )
+                });
+                let inv_vp32 = Mat4::from_cols_array(&inv_vp.to_cols_array().map(|v| v as f32));
+                let prepass_uniform = crate::water_prepass::WaterPrepassUniform::build(
+                    vp32.to_cols_array_2d(),
+                    inv_vp32.to_cols_array_2d(),
+                    [
+                        -cam_pos.x as f32,
+                        -cam_pos.y as f32,
+                        -cam_pos.z as f32,
+                        ground_r as f32,
+                    ],
+                    &water_frame_uniform,
+                    dominant_plane,
+                    width.max(1),
+                    height.max(1),
+                    0.05,
+                );
+                let prepass_inputs = crate::water_prepass::WaterPrepassInputs {
+                    scene_depth_view: &water_targets.scene_depth_view,
+                    scene_hiz_view: &water_targets.scene_hiz_view,
+                    scene_color_view: &water_targets.scene_color_view,
+                    cloud_color_view: cloud_view_for_prepass,
+                    linear_clamp_sampler: &self.water_linear_clamp_samp,
+                };
+                self.water_prepass.encode(
+                    &self.device,
+                    &self.queue,
+                    &mut encoder,
+                    &prepass_uniform,
+                    &prepass_inputs,
+                );
+            }
+            let water_targets = &self.hdr.as_ref().expect("HDR target initialized").water;
+            let water_scene_bg = match cloud_write_index {
+                Some(write_index) => {
+                    &water_targets.cloud_scene_bgs[write_index]
+                        .as_ref()
+                        .expect("water cloud scene bind group initialized above")
+                        .1
+                }
+                None => &water_targets.dummy_scene_bg,
+            };
+            let command_size = std::mem::size_of::<wgpu::util::DrawIndexedIndirectArgs>() as u64;
+            if !water_arena_batches.is_empty() {
+                if timing_query_set.is_some() {
+                    active_timing_mask |= 1u32 << WATER_PAIR;
+                }
+                let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("dedicated physical water surface"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &hdr_view,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: depth,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: timing_query_set.map(|query_set| {
+                        wgpu::RenderPassTimestampWrites {
+                            query_set,
+                            beginning_of_pass_write_index: Some(WATER_BEGIN_QUERY),
+                            end_of_pass_write_index: Some(WATER_END_QUERY),
+                        }
+                    }),
+                    ..Default::default()
+                });
+                rp.set_bind_group(0, &self.globals_bg, &[]);
+                rp.set_bind_group(1, &self.chunk_bg, &[]);
+                rp.set_bind_group(2, water_scene_bg, &[]);
+                rp.set_bind_group(3, &self.sun_shadows.receiver_bg, &[]);
+                for batch in &water_arena_batches {
+                    rp.set_pipeline(match (batch.opaque, batch.ocean_fast, batch.packed) {
+                        (true, true, true) => &self.water_ocean_fast_packed_pipeline,
+                        (true, true, false) => &self.water_ocean_fast_full_pipeline,
+                        (true, false, true) => &self.water_opaque_packed_pipeline,
+                        (true, false, false) => &self.water_opaque_full_pipeline,
+                        (false, _, true) => &self.water_packed_pipeline,
+                        (false, _, false) => &self.water_full_pipeline,
+                    });
+                    let arena = if batch.packed {
+                        &self.packed_arena
+                    } else {
+                        &self.full_arena
+                    };
+                    let page = &arena.pages[batch.page];
+                    rp.set_vertex_buffer(0, page.vertex.slice(..));
+                    rp.set_index_buffer(
+                        page.index.slice(..),
+                        if batch.indices_u16 {
+                            wgpu::IndexFormat::Uint16
+                        } else {
+                            wgpu::IndexFormat::Uint32
+                        },
+                    );
+                    let commands = &indirect_commands
+                        [batch.command_start..batch.command_start + batch.command_count as usize];
+                    if self.indirect_first_instance {
+                        rp.multi_draw_indexed_indirect(
+                            &self.indirect_buf,
+                            batch.command_start as u64 * command_size,
+                            batch.command_count,
+                        );
+                    } else {
+                        for command in commands {
+                            rp.draw_indexed(
+                                command.first_index..command.first_index + command.index_count,
+                                command.base_vertex,
+                                command.first_instance..command.first_instance + 1,
+                            );
+                        }
+                    }
+                    let count = commands
+                        .iter()
+                        .map(|command| u64::from(command.index_count) / 3)
+                        .sum::<u64>();
+                    triangles += count;
+                    world_triangles += count;
+                }
+            }
+            if !waterfall_arena_batches.is_empty() {
+                if timing_query_set.is_some() {
+                    active_timing_mask |= 1u32 << WATERFALL_PAIR;
+                }
+                let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("animated 3D waterfalls"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &hdr_view,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: depth,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: timing_query_set.map(|query_set| {
+                        wgpu::RenderPassTimestampWrites {
+                            query_set,
+                            beginning_of_pass_write_index: Some(WATERFALL_BEGIN_QUERY),
+                            end_of_pass_write_index: Some(WATERFALL_END_QUERY),
+                        }
+                    }),
+                    ..Default::default()
+                });
+                rp.set_bind_group(0, &self.globals_bg, &[]);
+                rp.set_bind_group(1, &self.chunk_bg, &[]);
+                rp.set_bind_group(2, water_scene_bg, &[]);
+                for batch in &waterfall_arena_batches {
+                    rp.set_pipeline(if batch.packed {
+                        &self.waterfall_packed_pipeline
+                    } else {
+                        &self.waterfall_full_pipeline
+                    });
+                    let arena = if batch.packed {
+                        &self.packed_arena
+                    } else {
+                        &self.full_arena
+                    };
+                    let page = &arena.pages[batch.page];
+                    rp.set_vertex_buffer(0, page.vertex.slice(..));
+                    rp.set_index_buffer(
+                        page.index.slice(..),
+                        if batch.indices_u16 {
+                            wgpu::IndexFormat::Uint16
+                        } else {
+                            wgpu::IndexFormat::Uint32
+                        },
+                    );
+                    let commands = &indirect_commands
+                        [batch.command_start..batch.command_start + batch.command_count as usize];
+                    if self.indirect_first_instance {
+                        rp.multi_draw_indexed_indirect(
+                            &self.indirect_buf,
+                            batch.command_start as u64 * command_size,
+                            batch.command_count,
+                        );
+                    } else {
+                        for command in commands {
+                            rp.draw_indexed(
+                                command.first_index..command.first_index + command.index_count,
+                                command.base_vertex,
+                                command.first_instance..command.first_instance + 1,
+                            );
+                        }
+                    }
+                    let count = commands
+                        .iter()
+                        .map(|command| u64::from(command.index_count) / 3)
+                        .sum::<u64>();
+                    triangles += count;
+                    world_triangles += count;
+                }
+            }
+        }
+        if let Some(cloud_write_bg) = cloud_write_bg_for_composite.as_ref() {
+            if timing_query_set.is_some() {
+                active_timing_mask |= 1u32 << CLOUD_COMPOSITE_PAIR;
+            }
             let depth_bg = &self
                 .atmo_depth_bg
                 .as_ref()
@@ -9701,48 +16100,20 @@ impl Renderer {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: timing_slot.map(|_| wgpu::RenderPassTimestampWrites {
-                    query_set: &self
-                        .gpu_timing
-                        .as_ref()
-                        .expect("a timing slot requires GPU timing resources")
-                        .query_set,
-                    beginning_of_pass_write_index: None,
-                    end_of_pass_write_index: Some(CLOUD_END_QUERY),
+                timestamp_writes: timing_query_set.map(|query_set| {
+                    wgpu::RenderPassTimestampWrites {
+                        query_set,
+                        beginning_of_pass_write_index: Some(CLOUD_COMPOSITE_BEGIN_QUERY),
+                        end_of_pass_write_index: Some(CLOUD_COMPOSITE_END_QUERY),
+                    }
                 }),
                 ..Default::default()
             });
             rp.set_pipeline(&self.cloud_composite_pipeline);
             rp.set_bind_group(0, &self.globals_bg, &[]);
             rp.set_bind_group(1, depth_bg, &[]);
-            rp.set_bind_group(2, &cloud_write_bg, &[]);
+            rp.set_bind_group(2, cloud_write_bg, &[]);
             rp.draw(0..3, 0..1);
-        } else if timing_slot.is_some() {
-            // Preserve a valid timing pair without touching cloud targets or
-            // executing either cloud shader while clouds are clear/hidden.
-            let _rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("inactive cloud timing"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &hdr_view,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: Some(wgpu::RenderPassTimestampWrites {
-                    query_set: &self
-                        .gpu_timing
-                        .as_ref()
-                        .expect("a timing slot requires GPU timing resources")
-                        .query_set,
-                    beginning_of_pass_write_index: Some(CLOUD_BEGIN_QUERY),
-                    end_of_pass_write_index: Some(CLOUD_END_QUERY),
-                }),
-                ..Default::default()
-            });
         }
         // The player is a dynamic foreground object, not part of the static
         // world depth used to reproject clouds. Drawing it before the cloud
@@ -9805,17 +16176,207 @@ impl Renderer {
                 .expect("scene depth initialized")
                 .1,
         );
-        // Near rain/snow is independently bounded and measured.
+        // Quarter-resolution volumetric god-rays / crepuscular light shafts
+        // additively composited onto HDR right before Bloom & Tone Mapping.
+        if camera_altitude_m < 8_000.0
+            && lookdev.sun_color_intensity[3] > 0.05
+            && let Some(hdr) = self.hdr.as_ref()
         {
+            if timing_query_set.is_some() {
+                active_timing_mask |= 1u32 << VOLUMETRIC_PAIR;
+            }
+            let vol = &hdr.volumetric;
+            {
+                let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("quarter-res volumetric god-rays"),
+                    timestamp_writes: timing_query_set.map(|query_set| {
+                        wgpu::ComputePassTimestampWrites {
+                            query_set,
+                            beginning_of_pass_write_index: Some(VOLUMETRIC_BEGIN_QUERY),
+                            end_of_pass_write_index: None,
+                        }
+                    }),
+                });
+                cp.set_pipeline(&self.volumetric_rays_pipeline);
+                cp.set_bind_group(0, &self.globals_bg, &[]);
+                cp.set_bind_group(1, &self.sun_shadows.receiver_bg, &[]);
+                cp.set_bind_group(2, &vol.rays_bg, &[]);
+                cp.dispatch_workgroups(vol.width.div_ceil(8), vol.height.div_ceil(8), 1);
+            }
+            {
+                let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("quarter-res volumetric bilateral blur"),
+                    timestamp_writes: None,
+                });
+                cp.set_pipeline(&self.volumetric_blur_pipeline);
+                cp.set_bind_group(0, &self.globals_bg, &[]);
+                cp.set_bind_group(1, &self.sun_shadows.receiver_bg, &[]);
+                cp.set_bind_group(2, &vol.blur_bg, &[]);
+                cp.dispatch_workgroups(vol.width.div_ceil(8), vol.height.div_ceil(8), 1);
+            }
+            {
+                let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("volumetric god-rays additive composite"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &hdr_view,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: timing_query_set.map(|query_set| {
+                        wgpu::RenderPassTimestampWrites {
+                            query_set,
+                            beginning_of_pass_write_index: None,
+                            end_of_pass_write_index: Some(VOLUMETRIC_END_QUERY),
+                        }
+                    }),
+                    ..Default::default()
+                });
+                rp.set_pipeline(&self.volumetric_apply_pipeline);
+                rp.set_bind_group(0, &self.globals_bg, &[]);
+                rp.set_bind_group(1, &self.sun_shadows.receiver_bg, &[]);
+                rp.set_bind_group(2, &vol.apply_bg, &[]);
+                rp.draw(0..3, 0..1);
+            }
+        }
+        // Zero-CPU-per-frame GPU-instanced ambient micro-life (golden dusk fireflies /
+        // sunlit pollen motes + soaring fjord/coastal birds) runs at internal render
+        // resolution right before TAAU so its depth attachment matches `hdr_view`.
+        if track_ambient_life {
+            let solar_alt_rad = f64::from(solar_sine.clamp(-1.0, 1.0)).asin() as f32;
+            let local_agl_m = (camera_altitude_m - ambient_local_surface_alt_m).max(0.0) as f32;
+            let draw_motes = ambient_near_land_present && local_agl_m < 120.0;
+            let draw_birds = solar_alt_rad > 0.02;
+            if draw_motes || draw_birds {
+                let north_ref = if observer_up.z.abs() < 0.99 {
+                    DVec3::Z
+                } else {
+                    DVec3::X
+                };
+                let local_east = north_ref.cross(observer_up).normalize();
+                let local_north = observer_up.cross(local_east).normalize();
+                let mote_land_density = if ambient_near_land_present { 1.0 } else { 0.0 };
+                let time_s = lighting.utc_seconds.rem_euclid(86_400.0) as f32;
+
+                self.queue.write_buffer(
+                    &self.ambient_life_buf,
+                    0,
+                    bytemuck::bytes_of(&AmbientLifeUniform {
+                        east_solar: [
+                            local_east.x as f32,
+                            local_east.y as f32,
+                            local_east.z as f32,
+                            solar_alt_rad,
+                        ],
+                        north_agl: [
+                            local_north.x as f32,
+                            local_north.y as f32,
+                            local_north.z as f32,
+                            local_agl_m,
+                        ],
+                        up_mote_density: [
+                            observer_up.x as f32,
+                            observer_up.y as f32,
+                            observer_up.z as f32,
+                            mote_land_density,
+                        ],
+                        cam_mod_alt: [
+                            cam_pos.x.rem_euclid(4096.0) as f32,
+                            cam_pos.y.rem_euclid(4096.0) as f32,
+                            cam_pos.z.rem_euclid(4096.0) as f32,
+                            camera_altitude_m.rem_euclid(22.0) as f32,
+                        ],
+                        params: [local_agl_m, time_s, 0.0, 0.0],
+                    }),
+                );
+
+                let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("ambient micro-life"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &hdr_view,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: depth,
+                        depth_ops: None,
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    ..Default::default()
+                });
+                rp.set_bind_group(0, &self.globals_bg, &[]);
+                rp.set_bind_group(1, &self.ambient_life_bg, &[]);
+                if draw_motes {
+                    rp.set_pipeline(&self.ambient_motes_pipeline);
+                    rp.draw(0..6, 0..AMBIENT_MOTE_INSTANCES);
+                }
+                if draw_birds {
+                    rp.set_pipeline(&self.ambient_birds_pipeline);
+                    rp.draw(0..12, 0..AMBIENT_BIRD_INSTANCES);
+                }
+            }
+        }
+        // Spatial-temporal anti-aliasing & upscaling (TAA / TAAU) compute resolve
+        // into display-resolution HDR right before Near Precipitation, Bloom & Tonemap.
+        let post_taa_idx = {
+            let hdr = self.hdr.as_mut().expect("HDR target initialized");
+            let read_idx = hdr.taa.read_index;
+            let write_idx = 1 - read_idx;
+            if timing_query_set.is_some() {
+                active_timing_mask |= 1u32 << TAA_PAIR;
+            }
+            {
+                let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("taa resolve"),
+                    timestamp_writes: timing_query_set.map(|query_set| {
+                        wgpu::ComputePassTimestampWrites {
+                            query_set,
+                            beginning_of_pass_write_index: Some(TAA_BEGIN_QUERY),
+                            end_of_pass_write_index: Some(TAA_END_QUERY),
+                        }
+                    }),
+                });
+                cp.set_pipeline(&self.taa_pipeline);
+                cp.set_bind_group(0, &hdr.taa.resolve_bgs[read_idx], &[]);
+                cp.dispatch_workgroups(
+                    hdr.display_width.div_ceil(8),
+                    hdr.display_height.div_ceil(8),
+                    1,
+                );
+            }
+            hdr.taa.read_index = write_idx;
+            write_idx
+        };
+        // Near rain/snow draws onto `post_taa_view` right beside ambient micro-life
+        // (after TAA, before Bloom & Tonemap) so TAA never smears fast streaks.
+        if self.precipitation_visible && weather.surface[3] >= 0.0 && weather.weather0[3] > 0.03 {
+            if timing_query_set.is_some() {
+                active_timing_mask |= 1u32 << PRECIPITATION_PAIR;
+            }
             let depth_bg = &self
                 .atmo_depth_bg
                 .as_ref()
                 .expect("atmosphere depth bind group initialized above")
                 .1;
+            let post_taa_view = &self
+                .hdr
+                .as_ref()
+                .expect("HDR target initialized")
+                .taa
+                .history_views[post_taa_idx];
             let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("near precipitation"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &hdr_view,
+                    view: post_taa_view,
                     resolve_target: None,
                     depth_slice: None,
                     ops: wgpu::Operations {
@@ -9824,28 +16385,108 @@ impl Renderer {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: timing_slot.map(|_| wgpu::RenderPassTimestampWrites {
-                    query_set: &self
-                        .gpu_timing
-                        .as_ref()
-                        .expect("a timing slot requires GPU timing resources")
-                        .query_set,
-                    beginning_of_pass_write_index: Some(PRECIPITATION_BEGIN_QUERY),
-                    end_of_pass_write_index: Some(PRECIPITATION_END_QUERY),
+                timestamp_writes: timing_query_set.map(|query_set| {
+                    wgpu::RenderPassTimestampWrites {
+                        query_set,
+                        beginning_of_pass_write_index: Some(PRECIPITATION_BEGIN_QUERY),
+                        end_of_pass_write_index: Some(PRECIPITATION_END_QUERY),
+                    }
                 }),
                 ..Default::default()
             });
             rp.set_pipeline(&self.precipitation_pipeline);
             rp.set_bind_group(0, &self.globals_bg, &[]);
             rp.set_bind_group(1, depth_bg, &[]);
-            if self.precipitation_visible && weather.surface[3] >= 0.0 && weather.weather0[3] > 0.03
+            rp.draw(0..4, 0..PRECIPITATION_INSTANCES);
+        }
+        // Clamped 5-mip HDR bloom pyramid before filmic tone mapping.
+        if let Some(hdr) = self.hdr.as_ref() {
+            if timing_query_set.is_some() {
+                active_timing_mask |= 1u32 << BLOOM_PAIR;
+            }
+            let bloom = &hdr.bloom;
             {
-                rp.draw(0..4, 0..PRECIPITATION_INSTANCES);
+                let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("bloom prefilter"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &bloom.views[0],
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: timing_query_set.map(|query_set| {
+                        wgpu::RenderPassTimestampWrites {
+                            query_set,
+                            beginning_of_pass_write_index: Some(BLOOM_BEGIN_QUERY),
+                            end_of_pass_write_index: None,
+                        }
+                    }),
+                    ..Default::default()
+                });
+                rp.set_pipeline(&self.bloom_prefilter_pipeline);
+                rp.set_bind_group(0, &bloom.prefilter_bgs[post_taa_idx], &[]);
+                rp.draw(0..3, 0..1);
+            }
+            for mip in 1..BLOOM_MIPS {
+                let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("bloom downsample"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &bloom.views[mip],
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    ..Default::default()
+                });
+                rp.set_pipeline(&self.bloom_downsample_pipeline);
+                rp.set_bind_group(0, &bloom.mip_bgs[mip - 1], &[]);
+                rp.draw(0..3, 0..1);
+            }
+            for mip in (0..BLOOM_MIPS - 1).rev() {
+                let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("bloom upsample"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &bloom.views[mip],
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: if mip == 0 {
+                        timing_query_set.map(|query_set| wgpu::RenderPassTimestampWrites {
+                            query_set,
+                            beginning_of_pass_write_index: None,
+                            end_of_pass_write_index: Some(BLOOM_END_QUERY),
+                        })
+                    } else {
+                        None
+                    },
+                    ..Default::default()
+                });
+                rp.set_pipeline(&self.bloom_upsample_pipeline);
+                rp.set_bind_group(0, &bloom.mip_bgs[mip + 1], &[]);
+                rp.draw(0..3, 0..1);
             }
         }
         // Filmic HDR resolve, 3D creative grade and perceptual saturation run
         // together in the existing tone-map pass.
         {
+            if timing_query_set.is_some() {
+                active_timing_mask |= 1u32 << TONEMAP_PAIR;
+            }
+            let tone_bg =
+                &self.hdr.as_ref().expect("HDR target initialized").tone_bgs[post_taa_idx];
             let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("tone map"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -9858,28 +16499,27 @@ impl Renderer {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: timing_slot.map(|_| wgpu::RenderPassTimestampWrites {
-                    query_set: &self
-                        .gpu_timing
-                        .as_ref()
-                        .expect("a timing slot requires GPU timing resources")
-                        .query_set,
-                    beginning_of_pass_write_index: Some(TONEMAP_BEGIN_QUERY),
-                    end_of_pass_write_index: Some(TONEMAP_END_QUERY),
+                timestamp_writes: timing_query_set.map(|query_set| {
+                    wgpu::RenderPassTimestampWrites {
+                        query_set,
+                        beginning_of_pass_write_index: Some(TONEMAP_BEGIN_QUERY),
+                        end_of_pass_write_index: Some(TONEMAP_END_QUERY),
+                    }
                 }),
                 ..Default::default()
             });
             rp.set_pipeline(&self.tone_pipeline);
             rp.set_bind_group(0, &self.globals_bg, &[]);
-            rp.set_bind_group(1, &tone_bg, &[]);
+            rp.set_bind_group(1, tone_bg, &[]);
             rp.set_bind_group(2, &self.post_bg, &[]);
             rp.draw(0..3, 0..1);
         }
         if let Some(slot_index) = timing_slot {
             let timing = self
                 .gpu_timing
-                .as_ref()
+                .as_mut()
                 .expect("a timing slot requires GPU timing resources");
+            timing.slots[slot_index].active_mask = active_timing_mask;
             let slot = &timing.slots[slot_index];
             encoder.resolve_query_set(&timing.query_set, 0..GPU_QUERY_COUNT, &slot.resolve, 0);
             encoder.copy_buffer_to_buffer(&slot.resolve, 0, &slot.readback, 0, GPU_QUERY_BYTES);
@@ -9890,6 +16530,16 @@ impl Renderer {
         self.queue.submit([encoder.finish()]);
         frame_queue_upload_ns =
             frame_queue_upload_ns.saturating_add(submit_started.elapsed().as_nanos() as u64);
+        self.taa_history = Some(TaaHistoryState {
+            camera_ecef: cam_pos,
+            view_rot,
+            unjittered_view_proj,
+        });
+        self.taa_frame_index = if taa_history_valid {
+            self.taa_frame_index.wrapping_add(1)
+        } else {
+            0
+        };
         if cloud_active {
             self.cloud_targets
                 .as_mut()
@@ -9897,7 +16547,7 @@ impl Renderer {
                 .history_index = cloud_write_index.expect("active clouds wrote a target");
             self.cloud_history = Some(CloudHistoryState {
                 camera_ecef: cam_pos,
-                view_proj,
+                view_proj: unjittered_view_proj,
                 weather_time: weather.weather2[0],
                 lightning_flash: weather.weather2[3],
                 weather,
@@ -9959,7 +16609,20 @@ impl Renderer {
                 .sum::<u64>()
         });
         sun_shadow_caster_indices_by_cascade[0] += sun_shadow_player_indices;
+        let tree_instance_upload_bytes = tree_uniforms.len();
+        let submitted_tree_impostors =
+            (impostor_candidates as usize).min(crate::tree_impostor::MAX_TREE_IMPOSTORS);
+        let impostor_upload_bytes = impostor_cull_upload_bytes as usize;
+        let submitted_ground_cover_instances =
+            (gc_candidates as usize).min(crate::ground_cover::MAX_GROUND_COVER_INSTANCES);
+        let ground_cover_upload_bytes = gc_cull_upload_bytes as usize;
         self.sun_shadows.candidate_scratch = shadow_candidates;
+        self.uniforms_scratch = uniforms;
+        self.tree_uniforms_scratch = tree_uniforms;
+        self.shadow_models_scratch = shadow_models;
+        self.planar_main_visible_scratch = planar_main_visible;
+        self.planar_grouped_scratch = planar_grouped;
+        self.planar_indirect_commands_scratch = planar_indirect_commands;
         FrameStats {
             requested_cells: draw_cells.len(),
             resident_draw_cells,
@@ -9972,11 +16635,13 @@ impl Renderer {
             opaque_world_indices,
             feedback_world_indices: submitted_world_indices - opaque_world_indices,
             submitted_world_vertices,
-            submitted_world_batches: arena_batches.len(),
+            submitted_world_batches: arena_batches.len()
+                + water_arena_batches.len()
+                + waterfall_arena_batches.len(),
             indirect_world_batches: self.indirect_first_instance,
             submitted_landmark_chunks,
             submitted_u16_index_chunks,
-            world_draw_upload_bytes: uniforms.len() + landmark_uniforms.len(),
+            world_draw_upload_bytes: main_uniforms_len + landmark_uniforms.len(),
             dropped_chunks,
             dropped_player_parts,
             invalid_player_parts,
@@ -9984,7 +16649,11 @@ impl Renderer {
             submitted_tree_instances: tree_instance_count,
             submitted_tree_batches: tree_draws.len(),
             tree_instancing_active,
-            tree_instance_upload_bytes: tree_uniforms.len(),
+            tree_instance_upload_bytes,
+            submitted_tree_impostors,
+            impostor_upload_bytes,
+            submitted_ground_cover_instances,
+            ground_cover_upload_bytes,
             submitted_light_cells: light_draws.len(),
             submitted_light_batches: light_arena_batches.len(),
             dropped_light_cells,
@@ -10011,11 +16680,23 @@ impl Renderer {
                 .map(|slot| self.gpu_timing.as_ref().unwrap().slots[slot].frame_id),
             gpu_total_ms: gpu_timings.map(|timing| timing.total_ms),
             gpu_shadow_ms: gpu_timings.map(|timing| timing.shadow_ms),
+            gpu_sky_env_ms: gpu_timings.map(|timing| timing.sky_env_ms),
+            gpu_planar_refl_ms: gpu_timings.map(|timing| timing.planar_refl_ms),
             gpu_world_ms: gpu_timings.map(|timing| timing.world_ms),
+            gpu_depth_resolve_ms: gpu_timings.map(|timing| timing.depth_resolve_ms),
             gpu_flora_ms: gpu_timings.and_then(|timing| timing.flora_ms),
             gpu_atmosphere_ms: gpu_timings.map(|timing| timing.atmosphere_ms),
+            gpu_gtao_ms: gpu_timings.map(|timing| timing.gtao_ms),
+            gpu_water_prep_ms: gpu_timings.map(|timing| timing.water_prep_ms),
+            gpu_cloud_march_ms: gpu_timings.map(|timing| timing.cloud_march_ms),
+            gpu_cloud_composite_ms: gpu_timings.map(|timing| timing.cloud_composite_ms),
             gpu_cloud_ms: gpu_timings.map(|timing| timing.cloud_ms),
+            gpu_water_ms: gpu_timings.map(|timing| timing.water_ms),
+            gpu_waterfall_ms: gpu_timings.map(|timing| timing.waterfall_ms),
             gpu_precipitation_ms: gpu_timings.map(|timing| timing.precipitation_ms),
+            gpu_volumetric_ms: gpu_timings.map(|timing| timing.volumetric_ms),
+            gpu_taa_ms: gpu_timings.map(|timing| timing.taa_ms),
+            gpu_bloom_ms: gpu_timings.map(|timing| timing.bloom_ms),
             gpu_tonemap_ms: gpu_timings.map(|timing| timing.tonemap_ms),
             uploads,
             mesh: self.mesh_stats,
@@ -10043,6 +16724,9 @@ pub struct Gfx {
     pub renderer: Renderer,
     pub surface: wgpu::Surface<'static>,
     pub config: wgpu::SurfaceConfiguration,
+    pub render_width: u32,
+    pub render_height: u32,
+    render_resolution: crate::settings::RenderResolutionPreference,
     view_format: wgpu::TextureFormat,
     depth_view: wgpu::TextureView,
 }
@@ -10058,7 +16742,7 @@ pub enum SurfaceFrameError {
 
 impl Gfx {
     pub async fn new(window: &crate::host::Window) -> Result<Self, Box<dyn std::error::Error>> {
-        let size = window.inner_size();
+        let initial_size = window.inner_size();
         #[cfg(not(target_arch = "wasm32"))]
         let (instance, surface) = {
             let instance =
@@ -10135,20 +16819,35 @@ impl Gfx {
         // this with its linear-framebuffer shader; sharing the view preserves
         // Low Poly Earth's established translucent blending and shadow appearance.
         let view_format = format.add_srgb_suffix();
-        let present_mode = if vearth_platform::env::var("VEARTH_PRESENT_MODE")
-            .is_ok_and(|value| value.eq_ignore_ascii_case("fifo"))
+        let present_mode = match vearth_platform::env::var("VEARTH_PRESENT_MODE")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
         {
-            wgpu::PresentMode::Fifo
-        } else {
-            wgpu::PresentMode::AutoVsync
+            Some("fifo") => wgpu::PresentMode::Fifo,
+            Some("immediate") if caps.present_modes.contains(&wgpu::PresentMode::Immediate) => {
+                wgpu::PresentMode::Immediate
+            }
+            Some("immediate" | "novsync" | "auto_no_vsync") => wgpu::PresentMode::AutoNoVsync,
+            Some("mailbox") if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) => {
+                wgpu::PresentMode::Mailbox
+            }
+            Some("mailbox") => wgpu::PresentMode::AutoNoVsync,
+            _ => wgpu::PresentMode::AutoVsync,
         };
         log::info!("surface present mode: {present_mode:?}");
+        let display_w = initial_size.width.max(1);
+        let display_h = initial_size.height.max(1);
+        let render_resolution = crate::settings::RenderResolutionPreference::default();
+        let (render_width, render_height) = render_resolution.internal_size(display_w, display_h);
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
             color_space: wgpu::SurfaceColorSpace::Auto,
-            width: size.width.max(1),
-            height: size.height.max(1),
+            width: display_w,
+            height: display_h,
             present_mode,
             desired_maximum_frame_latency: 2,
             alpha_mode: caps.alpha_modes[0],
@@ -10159,12 +16858,15 @@ impl Gfx {
             },
         };
         surface.configure(&device, &config);
-        let depth_view = create_depth(&device, config.width, config.height);
+        let depth_view = create_depth(&device, render_width, render_height);
         let renderer = Renderer::new(device, queue, view_format);
         Ok(Gfx {
             renderer,
             surface,
             config,
+            render_width,
+            render_height,
+            render_resolution,
             view_format,
             depth_view,
         })
@@ -10174,14 +16876,29 @@ impl Gfx {
         self.view_format
     }
 
+    pub fn set_render_resolution(
+        &mut self,
+        preference: crate::settings::RenderResolutionPreference,
+    ) {
+        self.render_resolution = preference;
+        let (rw, rh) = preference.internal_size(self.config.width, self.config.height);
+        if rw != self.render_width || rh != self.render_height {
+            self.render_width = rw;
+            self.render_height = rh;
+            self.depth_view = create_depth(&self.renderer.device, rw, rh);
+        }
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) {
-        // Clamp to a sane surface size (browser resize loops, if any slip
-        // through, must not allocate gigapixel textures).
-        self.config.width = width.clamp(1, 8192);
-        self.config.height = height.clamp(1, 8192);
+        let display_w = width.max(1);
+        let display_h = height.max(1);
+        self.config.width = display_w;
+        self.config.height = display_h;
         self.surface.configure(&self.renderer.device, &self.config);
-        self.depth_view =
-            create_depth(&self.renderer.device, self.config.width, self.config.height);
+        let (rw, rh) = self.render_resolution.internal_size(display_w, display_h);
+        self.render_width = rw;
+        self.render_height = rh;
+        self.depth_view = create_depth(&self.renderer.device, rw, rh);
     }
 
     /// Acquire the swapchain frame. Render the world with `render_world`,
@@ -10273,9 +16990,11 @@ impl Gfx {
         weather: WeatherRenderState,
         player: Option<&PlayerDraw>,
     ) -> FrameStats {
-        self.renderer.render(
+        self.renderer.render_with_display_size(
             &target.view,
             &self.depth_view,
+            self.render_width,
+            self.render_height,
             self.config.width,
             self.config.height,
             cam_pos,
@@ -10367,6 +17086,10 @@ fn sphere_visible(planes: &[(DVec3, f64); 4], center: DVec3, radius: f64) -> boo
         .all(|(n, d)| n.dot(center) + d + radius >= 0.0)
 }
 
+fn sphere_fully_inside(planes: &[(DVec3, f64); 4], center: DVec3, radius: f64) -> bool {
+    planes.iter().all(|(n, d)| n.dot(center) + d >= radius)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10428,8 +17151,14 @@ mod tests {
             chunks: Vec::new(),
             lights: None,
             trees: Vec::new(),
+            trees_bound: None,
+            impostor_handle: None,
+            impostor_profiles_mask: 0,
+            ground_cover_handle: None,
+            ground_cover_bound: None,
             flora: Vec::new(),
             flora_frame: None,
+            planar_extra_bound: None,
         }
     }
 
@@ -10827,16 +17556,22 @@ mod tests {
     }
 
     #[test]
-    fn distant_crop_flower_aggregates_preserve_coverage_with_fewer_solids() {
-        assert_eq!(
-            flora_active_candidates(
-                vearth_gen::flora::FloraArchetype::FlowerCrop,
-                FloraLod::Distant
-            ),
-            12
-        );
+    fn flower_canopy_uses_unified_ground_aligned_grid_across_middle_coarse_and_distant_lods() {
+        use vearth_gen::flora::FloraArchetype::{FlowerCrop, MeadowWildflowers, OrnamentalBed};
+        for archetype in [FlowerCrop, OrnamentalBed, MeadowWildflowers] {
+            assert_eq!(flora_active_candidates(archetype, FloraLod::Close), 512);
+            for lod in [FloraLod::Middle, FloraLod::Coarse, FloraLod::Distant] {
+                assert_eq!(
+                    flora_active_candidates(archetype, lod),
+                    CROP_DISTANT_GRID_EDGE.pow(2),
+                    "{archetype:?} at {lod:?} must emit the 4x4 ground-aligned canopy grid"
+                );
+            }
+        }
         let source = include_str!("flora.wgsl");
-        assert!(source.contains("nominal_cell_m * 0.067"));
+        assert!(source.contains("fn shade_flower_canopy("));
+        assert!(source.contains("fn flower_soft_coverage("));
+        assert!(source.contains("let flower_canopy_surface ="));
     }
 
     #[test]
@@ -10901,13 +17636,7 @@ mod tests {
             prepared
                 .instances
                 .iter()
-                .any(|instance| instance.state[2] == 16)
-        );
-        assert!(
-            prepared
-                .instances
-                .iter()
-                .any(|instance| instance.state[2] == 12)
+                .all(|instance| instance.state[2] == 16)
         );
         assert_eq!(prepared.stats.glyphs, 32);
         assert!(prepared.stats.glyphs <= MAX_FLORA_GLYPHS);
@@ -10995,13 +17724,14 @@ mod tests {
     fn surface_shaders_share_shadowed_key_and_hemisphere_fill() {
         let terrain = include_str!("shader.wgsl");
         let flora = include_str!("flora.wgsl");
-        for (shader, geometric_ndl) in [(terrain, "shadow_ndl"), (flora, "ndl")] {
+        for (shader, geometric_ndl) in [
+            (terrain, "geom_n, shadow_ndl, vec2<u32>(in.clip.xy)"),
+            (flora, "ndl"),
+        ] {
             // Shadow bias follows geometry, not texture-derived bump normals.
             assert!(shader.contains(&format!(
                 "let key_visibility = sun_visibility(in.world_pos, {geometric_ndl});"
             )));
-            assert!(shader.contains("mix(0.08, 1.0, key_visibility)"));
-            assert!(shader.contains("illustrative_fill(ambient, dot(n, up), fill_daylight)"));
             assert!(shader.contains("return mix(1.0, visibility, sun_shadow.tuning.y);"));
             assert!(shader.contains("sun_shadow.tuning.y <= 0.0 || ndl <= 0.0"));
             assert!(shader.contains("let moon_visibility = moon_horizon * moon_phase;"));
@@ -11010,6 +17740,13 @@ mod tests {
             // material responses remain independent of the shadow map.
             assert!(!shader.contains("albedo *= sun_visibility"));
         }
+        // World surfaces (including buildings) use true physical Lambert with zero
+        // shadow leak and unified LookDev hemisphere fill.
+        assert!(!terrain.contains("mix(0.08, 1.0, key_visibility)"));
+        assert!(terrain.contains("base_sun = direct_color * phys_ndl * key_visibility;"));
+        assert!(
+            terrain.contains("mix(ld.hemi_ground.rgb * ld.hemi_ground.w, ld.hemi_sky.rgb, sky_up)")
+        );
         assert!(terrain.contains("let base_lighting = (ambient + base_sun + base_moon) * ao;"));
         assert!(flora.contains("ambient + base_direct + moon"));
         let function_body = |source: &'static str, name: &str| {
@@ -11075,8 +17812,11 @@ mod tests {
         assert!(source.contains("form.post_period > 0u"));
         assert!(source.contains("fn dither_keeps"));
         assert!(!source.contains("g.wind"));
-        assert!(!source.contains("texture_2d<f32>"));
+        assert!(!source.contains("textureSample("));
         assert!(source.contains("var leaf_atlas: texture_2d_array<f32>"));
+        assert!(source.contains("var landscape_noise_tex: texture_2d<f32>"));
+        assert!(source.contains("var landscape_slope_tex: texture_2d<f32>"));
+        assert!(source.contains("var smooth_samp: sampler"));
         let material_start = source.find("fn leaf_surface(").unwrap();
         let material_end = source[material_start..].find("@fragment").unwrap() + material_start;
         let material = &source[material_start..material_end];
@@ -11288,8 +18028,8 @@ mod tests {
                 assert!(!range.is_empty() && range.len() / 3 <= budget);
             }
         }
-        assert_eq!(tree_lod_assignments(180.0).0[0].lod, 0);
-        assert_eq!(tree_lod_assignments(80.0).0[0].lod, 1);
+        assert_eq!(tree_lod_assignments(240.0).0[0].lod, 0);
+        assert_eq!(tree_lod_assignments(100.0).0[0].lod, 1);
         assert_eq!(tree_lod_assignments(20.0).0[0].lod, 2);
     }
 
@@ -11341,7 +18081,7 @@ mod tests {
             }
             result
         };
-        for boundary in [40.0, 45.0, 50.0, 135.0, 150.0, 165.0] {
+        for boundary in [50.0, 57.5, 65.0, 185.0, 207.5, 230.0] {
             let before = weights(boundary - 0.001);
             let after = weights(boundary + 0.001);
             assert!(
@@ -11454,6 +18194,7 @@ mod tests {
             origin,
             height_m: 12.0,
             color_scale: 1.0,
+            rnd: 0.25,
         };
         let camera = DVec3::new(6_378_137.125, -98_100.0, 15_900.25);
         for distance in [0.0, 280.0, 320.0, 359.999, 360.0, 360.001, 9000.0] {
@@ -11543,13 +18284,13 @@ mod tests {
             i: 31,
             j: 31,
         };
-        for pixels in [20.0, 40.1, 45.0, 49.9, 80.0, 135.1, 150.0, 164.9, 180.0] {
+        for pixels in [20.0, 50.1, 57.5, 64.9, 100.0, 185.1, 207.5, 229.9, 240.0] {
             let (_, submissions) = tree_lod_assignments(pixels);
             let ids = std::iter::repeat_n((cell, 7), submissions).collect::<Vec<_>>();
             assert_eq!(distinct_tree_instance_count(ids.iter().copied()), 1);
             assert_eq!(
                 ids.len(),
-                if (40.0..50.0).contains(&pixels) || (135.0..165.0).contains(&pixels) {
+                if (50.0..65.0).contains(&pixels) || (185.0..230.0).contains(&pixels) {
                     2
                 } else {
                     1
@@ -11661,7 +18402,7 @@ mod tests {
         assert!(source.contains("out.tree_lod_alpha = t.bx.w"));
         assert!(source.contains("lod_noise >= 1.0 + alpha"));
         assert!(source.contains("lod_noise < alpha"));
-        assert!(source.contains("ao = mix(0.68, 1.0, in.ao)"));
+        assert!(source.contains("ao = mix(0.28, 1.0, in.ao)"));
         assert!(!source.contains("normalize(t.model"));
     }
 
@@ -12109,10 +18850,19 @@ mod tests {
         );
         assert!(!shader[selected_start..selected_end].contains("material_selector("));
         let terrain = include_str!("terrain_material.wgsl");
-        assert_eq!(terrain.matches("material_selector(position_m)").count(), 1);
-        assert!(terrain.contains("let broad = selector / 7.0 - 0.5"));
-        assert!(terrain.contains("sample_material_selected_grad(position_m, normal, family + 2u,"));
-        assert!(terrain.contains("TERRAIN_PERIODS[family], detail, world_dx, world_dy, selector)"));
+        assert!(terrain.contains("fn terrain_surface_material("));
+        assert!(
+            terrain.contains("textureSampleLevel(rock_struct_tex, atlas_samp,")
+                || terrain.contains("textureSampleLevel(rock_struct_tex, samp,")
+                || terrain.contains("textureSampleGrad(rock_struct_tex, atlas_samp,")
+                || terrain.contains("textureSampleGrad(rock_struct_tex, samp,")
+        );
+        assert!(
+            terrain.contains("textureSampleLevel(landscape_noise_tex, smooth_samp,")
+                || terrain.contains("textureSampleGrad(landscape_noise_tex, smooth_samp,")
+                || terrain.contains("textureSampleGrad(landscape_noise_tex, atlas_samp,")
+        );
+        assert!(!terrain.contains("textureSample("));
     }
 
     #[test]
@@ -12121,8 +18871,16 @@ mod tests {
         let flora = flora_shader_source();
         let ribbons = flora_shader_source_with_ribbons(true);
         let atmosphere = atmosphere_shader_source();
+        let water_surface = water_surface_shader_source();
+        let waterfall = waterfall_shader_source();
+        let water_planar = water_planar_shader_source();
+        let volumetric_light = volumetric_light_shader_source();
+        let terrain_baked = crate::terrain_atlas::terrain_baked_shader_source();
+        let terrain_bake = crate::terrain_atlas::terrain_bake_shader_source(&world);
         for (name, source) in [
             ("world", world.as_str()),
+            ("terrain baked", terrain_baked.as_str()),
+            ("terrain bake", terrain_bake.as_str()),
             ("procedural flora", flora.as_str()),
             ("crop ribbons", ribbons.as_str()),
             ("Sun shadow depth", include_str!("shadow.wgsl")),
@@ -12132,6 +18890,16 @@ mod tests {
             ("stars", include_str!("stars.wgsl")),
             ("vehicle exhaust", include_str!("vehicle_effects.wgsl")),
             ("tone map", include_str!("tonemap.wgsl")),
+            ("hdr bloom", include_str!("bloom.wgsl")),
+            ("gtao", include_str!("gtao.wgsl")),
+            ("volumetric light", volumetric_light.as_str()),
+            ("taa resolve", include_str!("taa.wgsl")),
+            ("ambient micro-life", include_str!("ambient_life.wgsl")),
+            ("water surface", water_surface.as_str()),
+            ("waterfall", waterfall.as_str()),
+            ("water hiz", include_str!("water_hiz.wgsl")),
+            ("water depth copy", WATER_DEPTH_COPY_WGSL),
+            ("water planar", water_planar.as_str()),
         ] {
             let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|error| {
                 panic!(
@@ -12145,6 +18913,101 @@ mod tests {
             )
             .validate(&module)
             .unwrap_or_else(|error| panic!("{name} WGSL did not validate: {error}"));
+        }
+    }
+
+    #[test]
+    fn planar_chunk_classification_enforces_height_distance_size_and_opaque_bounds() {
+        // Below water or flat ground-hugging road/curb (< 2.0 m top): culled.
+        assert_eq!(
+            classify_planar_chunk(-10.0, 5.0, 200.0_f64.powi(2), 1.0),
+            None
+        );
+        assert_eq!(
+            classify_planar_chunk(0.4, 1.5, 100.0_f64.powi(2), 1.0),
+            None
+        );
+        // Low urban chunk (< 180 m top): admitted <= 4600 m, culled > 4600 m.
+        assert_eq!(
+            classify_planar_chunk(40.0, 20.0, 1_000.0_f64.powi(2), 1.0),
+            Some(true)
+        );
+        assert_eq!(
+            classify_planar_chunk(40.0, 60.0, 4_650.0_f64.powi(2), 1.0),
+            None
+        );
+        // Tall mountain peak (>= 180 m top): admitted up to 11 km when large enough.
+        assert_eq!(
+            classify_planar_chunk(600.0, 180.0, 10_500.0_f64.powi(2), 1.0),
+            Some(true)
+        );
+        assert_eq!(
+            classify_planar_chunk(600.0, 180.0, 11_100.0_f64.powi(2), 1.0),
+            None
+        );
+        // Tiny sub-threshold chunk (bound_radius / dist < 0.011): culled.
+        assert_eq!(
+            classify_planar_chunk(30.0, 10.0, 1_000.0_f64.powi(2), 1.0),
+            None
+        );
+        // Waterline-straddling or fading chunks keep the discard pipeline (`Some(false)`).
+        assert_eq!(
+            classify_planar_chunk(20.0, 20.0, 500.0_f64.powi(2), 1.0),
+            Some(false)
+        );
+        assert_eq!(
+            classify_planar_chunk(40.0, 20.0, 500.0_f64.powi(2), 0.75),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn water_planar_opaque_entry_is_discard_free_and_impostor_band_is_tightened() {
+        let src = water_planar_shader_source();
+        let opaque_start = src
+            .find("fn fs_planar_opaque(")
+            .expect("fs_planar_opaque entry point present");
+        let discard_start = src
+            .find("fn fs_planar(")
+            .expect("fs_planar entry point present");
+        assert!(opaque_start < discard_start);
+        assert!(
+            !src[opaque_start..discard_start].contains("discard"),
+            "fs_planar_opaque must remain discard-free for Early-Z / TBDR HSR"
+        );
+        let shade_start = src
+            .find("fn planar_shade(")
+            .expect("planar_shade helper present");
+        assert!(
+            !src[shade_start..opaque_start].contains("discard"),
+            "planar_shade must remain discard-free"
+        );
+        assert!(
+            !src.contains("card_uv"),
+            "dead foliage card_uv path removed"
+        );
+        assert_eq!(impostor_tree_blend(3_800.0), 1.0);
+        assert_eq!(impostor_tree_blend(4_600.0), 0.0);
+        assert!(impostor_tree_blend(4_200.0) > 0.45 && impostor_tree_blend(4_200.0) < 0.55);
+    }
+
+    #[test]
+    fn taa_halton_jitter_and_uniform_layouts_are_bounded_and_aligned() {
+        assert_eq!(std::mem::size_of::<TaaUniform>(), 224);
+        assert_eq!(std::mem::size_of::<AmbientLifeUniform>(), 80);
+        let samples: Vec<[f64; 2]> = (0..TAA_HALTON_SAMPLES as u32)
+            .map(taa_halton_jitter_px)
+            .collect();
+        for [jx, jy] in &samples {
+            assert!((-0.5..=0.5).contains(jx), "jitter x out of bounds: {jx}");
+            assert!((-0.5..=0.5).contains(jy), "jitter y out of bounds: {jy}");
+        }
+        // Sequence repeats cleanly every 8 frames and all 8 samples are distinct.
+        assert_eq!(taa_halton_jitter_px(TAA_HALTON_SAMPLES as u32), samples[0]);
+        for i in 0..samples.len() {
+            for j in (i + 1)..samples.len() {
+                assert_ne!(samples[i], samples[j]);
+            }
         }
     }
 
@@ -12186,8 +19049,49 @@ mod tests {
         assert!(tone.contains("fn linear_rgb_to_oklab"));
         assert!(tone.contains("fn compress_gamut"));
         assert!(tone.contains("fn filmic_saturation"));
-        assert!(!tone.contains("bloom"));
+        assert!(tone.contains("fn apply_painterly_grade"));
+        assert!(tone.contains("fn aces_rrt_and_odt_fit"));
+        assert!(tone.contains("var bloom_tex: texture_2d"));
         assert!(!tone.contains("heat"));
+    }
+
+    #[test]
+    fn lookdev_uniform_is_aligned_and_modulates_climate_without_crushing_exposure() {
+        assert_eq!(std::mem::size_of::<LookDevUniform>(), 240);
+        let noon = evaluate_lookdev(55.0, 0.0, 0.45, 0.0, 0.0, 50_000.0, 0.5);
+        let golden = evaluate_lookdev(8.5, 0.0, 0.45, 0.0, 0.0, 50_000.0, 0.5);
+        let overcast = evaluate_lookdev(22.0, 1.0, 0.85, 0.0, 0.0, 15_000.0, 0.5);
+        let arid = evaluate_lookdev(22.0, 0.0, 0.12, 0.4, 0.0, 80_000.0, 0.5);
+        let humid_fjord = evaluate_lookdev(22.0, 0.0, 0.92, 0.0, 0.0, 30_000.0, 0.5);
+        let snowy = evaluate_lookdev(55.0, 0.0, 0.45, 0.0, 1.0, 50_000.0, 0.5);
+
+        assert!((noon.sky_zenith[3] - 0.93).abs() < 1e-4);
+        assert!((golden.sky_zenith[3] - 0.98).abs() < 1e-4);
+        // Snow exposure dip capped at -7%; haze never crushes exposure.
+        assert!((snowy.sky_zenith[3] / noon.sky_zenith[3] - 0.93).abs() < 1e-4);
+        assert!((overcast.sky_zenith[3] - 0.95).abs() < 1e-4);
+        // Overcast softens sun to 0.36x and keeps cloud undersides luminous.
+        let clear_morning = evaluate_lookdev(22.0, 0.0, 0.45, 0.0, 0.0, 50_000.0, 0.5);
+        assert!(
+            (overcast.sun_color_intensity[0] / clear_morning.sun_color_intensity[0] - 0.36).abs()
+                < 1e-4
+        );
+        assert!(
+            overcast.cloud_shade[2] > 0.20,
+            "overcast cloud shade must remain luminous"
+        );
+        // Arid deserts stay crisp with minimal valley mist; humid fjords carry mist.
+        assert!(arid.fog_away[3] <= 0.00009);
+        assert!(humid_fjord.fog_away[3] > arid.fog_away[3] * 3.0);
+        // Arid daytime warms ground bounce and shadow toe lift without affecting humid/night scenes.
+        assert!(arid.hemi_ground[0] > clear_morning.hemi_ground[0]);
+        assert!(arid.hemi_ground[0] > arid.hemi_ground[2]);
+        assert!(arid.grade_lift[0] > arid.grade_lift[2]);
+        assert!(clear_morning.grade_lift[2] > clear_morning.grade_lift[0]);
+        let arid_night = evaluate_lookdev(-20.0, 0.0, 0.12, 0.4, 0.0, 80_000.0, 0.5);
+        let humid_night = evaluate_lookdev(-20.0, 0.0, 0.80, 0.0, 0.0, 80_000.0, 0.5);
+        assert_eq!(arid_night.hemi_ground, humid_night.hemi_ground);
+        assert_eq!(arid_night.grade_lift, humid_night.grade_lift);
     }
 
     #[test]
@@ -12655,6 +19559,52 @@ mod tests {
     }
 
     #[test]
+    fn celestial_discs_project_circularly_without_rectilinear_corner_skew() {
+        let source = include_str!("atmosphere.wgsl");
+        assert!(source.contains("fn celestial_screen_disc"));
+        assert!(source.contains("fn celestial_screen_tangent"));
+
+        // Verify the minimal-twist screen tangent transport matches the WGSL
+        // formula and keeps an off-axis corner Moon orthonormal and circular.
+        let fov_y = 55.0_f64.to_radians();
+        let aspect = 16.0 / 9.0;
+        let width = 1920.0_f64;
+        let height = 1080.0_f64;
+        let tan_y = (fov_y * 0.5).tan();
+        let pixel_angle = 2.0 * tan_y / height;
+        let proj =
+            glam::dcamera::rh::proj::directx::perspective_infinite_reverse(fov_y, aspect, 0.05);
+        let dir = DVec3::new(0.84 * aspect * tan_y, 0.78 * tan_y, -1.0).normalize();
+        let clip = proj * dir.extend(0.0);
+        assert!(clip.w > 0.0);
+        let center_ndc = glam::DVec2::new(clip.x / clip.w, clip.y / clip.w);
+        let radius = 0.018_f64;
+        let radius_px = radius.tan() / pixel_angle;
+
+        // Horizontal and vertical pixel extents of the disc boundary match 1:1.
+        let sample_ndc_x = center_ndc + glam::DVec2::new(2.0 * radius_px / width, 0.0);
+        let sample_ndc_y = center_ndc + glam::DVec2::new(0.0, 2.0 * radius_px / height);
+        let dx_px = (sample_ndc_x - center_ndc) * glam::DVec2::new(0.5 * width, 0.5 * height);
+        let dy_px = (sample_ndc_y - center_ndc) * glam::DVec2::new(0.5 * width, 0.5 * height);
+        assert!((dx_px.length() - radius_px).abs() < 1e-6);
+        assert!((dy_px.length() - radius_px).abs() < 1e-6);
+
+        // Minimal-twist basis transported from cam_fwd = -Z to `dir` is orthonormal.
+        let cam_fwd = DVec3::NEG_Z;
+        let cam_right = DVec3::X;
+        let cam_up = DVec3::Y;
+        let denom = 1.0 + cam_fwd.dot(dir);
+        let transport = cam_fwd + dir;
+        let disc_right = cam_right - (cam_right.dot(dir) / denom) * transport;
+        let disc_up = cam_up - (cam_up.dot(dir) / denom) * transport;
+        assert!((disc_right.length() - 1.0).abs() < 1e-9);
+        assert!((disc_up.length() - 1.0).abs() < 1e-9);
+        assert!(disc_right.dot(disc_up).abs() < 1e-9);
+        assert!(disc_right.dot(dir).abs() < 1e-9);
+        assert!(disc_up.dot(dir).abs() < 1e-9);
+    }
+
+    #[test]
     fn facade_shadow_gating_rejects_quantized_normal_false_sunlight() {
         let sun = crate::solar::sun_direction_ecef(1_774_008_000.0 + 3.0 * 3600.0);
         // The stage's south-facing wall at the equinox is geometrically
@@ -12671,8 +19621,13 @@ mod tests {
         }
         let shader = include_str!("shader.wgsl");
         assert!(shader.contains("let plane = cross(world_dx, world_dy);"));
-        assert!(shader.contains("let n = surface_material.normal;"));
-        assert!(shader.contains("let key_visibility = sun_visibility(in.world_pos, shadow_ndl);"));
+        assert!(
+            shader.contains("let n = surface_material.normal;")
+                || shader.contains("var n = surface_material.normal;")
+        );
+        assert!(shader.contains(
+            "let key_visibility = sun_visibility(in.world_pos, geom_n, shadow_ndl, vec2<u32>(in.clip.xy));"
+        ));
     }
 
     #[test]
@@ -13080,9 +20035,10 @@ mod tests {
 
     #[test]
     fn timestamp_collection_delivers_every_valid_slot_without_regressing_latest() {
-        let ticks = [100, 110, 120, 130, 140, 150, 160, 170, 180, 190, 200, 210];
+        let ticks: [u64; GPU_QUERY_COUNT as usize] = std::array::from_fn(|i| 100 + i as u64 * 10);
+        let all_mask = (1u32 << GPU_TIMING_PAIR_COUNT) - 1;
         let mut latest_id = 10;
-        let mut latest = decode_gpu_timings(ticks, 1.0);
+        let mut latest = decode_gpu_timings(ticks, all_mask, 1.0);
         let mut completed = GpuTimingBatch::default();
         for id in [12, 8, 11] {
             accept_gpu_timing(
@@ -13091,6 +20047,7 @@ mod tests {
                 Some(&mut completed),
                 id,
                 ticks,
+                all_mask,
                 id as f64,
             );
         }
@@ -13100,11 +20057,11 @@ mod tests {
         );
         assert_eq!(completed.iter().count(), GPU_TIMING_RING_SIZE);
         assert_eq!(latest_id, 12);
-        assert_eq!(latest, decode_gpu_timings(ticks, 12.0));
+        assert_eq!(latest, decode_gpu_timings(ticks, all_mask, 12.0));
         for sample in completed.iter() {
             assert_eq!(
                 Some(sample.timings),
-                decode_gpu_timings(ticks, sample.id as f64)
+                decode_gpu_timings(ticks, all_mask, sample.id as f64)
             );
         }
         // A later collection can contain an older issued slot. It must still
@@ -13118,36 +20075,67 @@ mod tests {
             Some(&mut next),
             20,
             invalid,
+            all_mask,
             1.0,
         );
         assert_eq!(next.iter().count(), 0);
         assert_eq!(latest_id, 12);
-        accept_gpu_timing(&mut latest_id, &mut latest, Some(&mut next), 9, ticks, 9.0);
+        accept_gpu_timing(
+            &mut latest_id,
+            &mut latest,
+            Some(&mut next),
+            9,
+            ticks,
+            all_mask,
+            9.0,
+        );
         assert_eq!(next.iter().map(|sample| sample.id).collect::<Vec<_>>(), [9]);
         assert_eq!(latest_id, 12);
-        assert_eq!(latest, decode_gpu_timings(ticks, 12.0));
+        assert_eq!(latest, decode_gpu_timings(ticks, all_mask, 12.0));
         assert_eq!(GpuTimingBatch::default().iter().count(), 0);
         // Ordinary rendering retains the existing latest-only HUD behavior.
-        accept_gpu_timing(&mut latest_id, &mut latest, None, 7, ticks, 7.0);
+        accept_gpu_timing(&mut latest_id, &mut latest, None, 7, ticks, all_mask, 7.0);
         assert_eq!(latest_id, 12);
-        accept_gpu_timing(&mut latest_id, &mut latest, None, 14, ticks, 14.0);
+        accept_gpu_timing(&mut latest_id, &mut latest, None, 14, ticks, all_mask, 14.0);
         assert_eq!(latest_id, 14);
-        assert_eq!(latest, decode_gpu_timings(ticks, 14.0));
+        assert_eq!(latest, decode_gpu_timings(ticks, all_mask, 14.0));
     }
 
     #[test]
     fn timestamp_ticks_decode_combined_world_flora_without_inventing_separate_time() {
-        let timings = decode_gpu_timings(
-            [
-                100, 600, 650, 1_250, 1_300, 1_800, 1_850, 2_050, 2_100, 2_250, 2_300, 2_500,
-            ],
-            2.0,
-        )
-        .unwrap();
+        let mut ticks = [0u64; GPU_QUERY_COUNT as usize];
+        ticks[SHADOW_BEGIN_QUERY as usize] = 100;
+        ticks[SHADOW_END_QUERY as usize] = 600;
+        ticks[PLANAR_REFL_BEGIN_QUERY as usize] = 610;
+        ticks[PLANAR_REFL_END_QUERY as usize] = 640;
+        ticks[WORLD_BEGIN_QUERY as usize] = 650;
+        ticks[WORLD_END_QUERY as usize] = 1_250;
+        ticks[ATMOSPHERE_BEGIN_QUERY as usize] = 1_300;
+        ticks[ATMOSPHERE_END_QUERY as usize] = 1_800;
+        ticks[CLOUD_MARCH_BEGIN_QUERY as usize] = 1_850;
+        ticks[CLOUD_MARCH_END_QUERY as usize] = 1_950;
+        ticks[CLOUD_COMPOSITE_BEGIN_QUERY as usize] = 1_950;
+        ticks[CLOUD_COMPOSITE_END_QUERY as usize] = 2_050;
+        ticks[PRECIPITATION_BEGIN_QUERY as usize] = 2_100;
+        ticks[PRECIPITATION_END_QUERY as usize] = 2_250;
+        ticks[TONEMAP_BEGIN_QUERY as usize] = 2_300;
+        ticks[TONEMAP_END_QUERY as usize] = 2_500;
+        let active_mask = (1u32 << SHADOW_PAIR)
+            | (1u32 << PLANAR_REFL_PAIR)
+            | (1u32 << WORLD_PAIR)
+            | (1u32 << ATMOSPHERE_PAIR)
+            | (1u32 << CLOUD_MARCH_PAIR)
+            | (1u32 << CLOUD_COMPOSITE_PAIR)
+            | (1u32 << PRECIPITATION_PAIR)
+            | (1u32 << TONEMAP_PAIR);
+        let timings = decode_gpu_timings(ticks, active_mask, 2.0).unwrap();
         assert!((timings.shadow_ms - 0.001).abs() < f64::EPSILON);
+        assert!((timings.planar_refl_ms - 0.00006).abs() < 1e-12);
         assert!((timings.world_ms - 0.0012).abs() < f64::EPSILON);
         assert_eq!(timings.flora_ms, None);
         assert!((timings.atmosphere_ms - 0.001).abs() < f64::EPSILON);
+        assert!((timings.gtao_ms - 0.0).abs() < f64::EPSILON);
+        assert!((timings.water_ms - 0.0).abs() < f64::EPSILON);
         assert!((timings.cloud_ms - 0.0004).abs() < f64::EPSILON);
         assert!((timings.precipitation_ms - 0.0003).abs() < f64::EPSILON);
         assert!((timings.tonemap_ms - 0.0004).abs() < f64::EPSILON);
@@ -13156,19 +20144,23 @@ mod tests {
 
     #[test]
     fn timestamp_decode_rejects_invalid_period_and_order() {
-        let valid = [100, 110, 120, 130, 140, 150, 160, 170, 180, 190, 200, 210];
-        for pair in 0..GPU_QUERY_COUNT as usize / 2 {
+        let valid: [u64; GPU_QUERY_COUNT as usize] = std::array::from_fn(|i| 100 + i as u64 * 10);
+        let all_mask = (1u32 << GPU_TIMING_PAIR_COUNT) - 1;
+        for pair in 0..GPU_TIMING_PAIR_COUNT {
             let mut reversed = valid;
             reversed[pair * 2 + 1] = reversed[pair * 2] - 1;
-            assert!(decode_gpu_timings(reversed, 1.0).is_none());
+            assert!(decode_gpu_timings(reversed, all_mask, 1.0).is_none());
+            // Inactive reversed pairs are ignored cleanly.
+            assert!(decode_gpu_timings(reversed, all_mask & !(1u32 << pair), 1.0).is_some());
         }
-        assert!(decode_gpu_timings(valid, 0.0).is_none());
-        assert!(decode_gpu_timings(valid, f64::NAN).is_none());
+        assert!(decode_gpu_timings(valid, 0, 1.0).is_none());
+        assert!(decode_gpu_timings(valid, all_mask, 0.0).is_none());
+        assert!(decode_gpu_timings(valid, all_mask, f64::NAN).is_none());
     }
 
     #[test]
     fn sun_shadow_policy_has_explicit_night_orbit_overcast_and_fallback_gates() {
-        assert_eq!(SUN_SHADOW_WORKING_SET_BYTES, 9 * 1024 * 1024);
+        assert_eq!(SUN_SHADOW_WORKING_SET_BYTES, 18 * 1024 * 1024);
         assert_eq!(
             sun_shadow_capacity(MAX_SHADOW_CHUNKS - 1),
             (MAX_SHADOW_CHUNKS - 1, 0)
@@ -13927,7 +20919,39 @@ mod tests {
             has_calibration_landmark: false,
             has_fragment_feedback: false,
             has_rare_surface: false,
+            is_terrain_only: false,
+            arch_only: false,
+            chunk_uid: 0,
+            terrain_atlas_eligible: false,
+            is_water_batch: false,
+            is_deep_open_ocean_batch: false,
+            is_waterfall_batch: false,
+            water_altitude_m: 0.0,
+            water_area_m2: 0.0,
         }
+    }
+
+    #[test]
+    fn waterfall_batch_detection_separates_face_7_from_water_surface() {
+        let water_v = SurfaceVertex {
+            pos: [0.0, 0.0, 0.0],
+            face_ao: 2 | (u32::from(vearth_gen::material::WATER) << 5),
+            rgba: [40, 100, 130, 128],
+        };
+        let waterfall_v = SurfaceVertex {
+            pos: [0.0, 0.0, 0.0],
+            face_ao: vearth_core::mesh::encode_surface_normal(
+                7 | (1 << 3) | (u32::from(vearth_gen::material::WATER) << 5),
+                [0.0, 0.0, 1.0],
+            ),
+            rgba: [128, 128, 42, 255],
+        };
+        let water_verts = TerrainVertices::Full(vec![water_v; 6]);
+        let waterfall_verts = TerrainVertices::Full(vec![waterfall_v; 6]);
+        assert!(is_water_surface_batch(&water_verts, false));
+        assert!(!is_waterfall_surface_batch(&water_verts, false));
+        assert!(!is_water_surface_batch(&waterfall_verts, false));
+        assert!(is_waterfall_surface_batch(&waterfall_verts, false));
     }
     #[test]
     fn material_census_matches_actual_culled_and_coalesced_ranges() {
@@ -14055,9 +21079,21 @@ mod tests {
                     -0.5
                 };
                 let opaque = opaque_world_eligible(chunk, fade);
+                let spec = if opaque && !chunk.has_calibration_landmark && !chunk.has_rare_surface {
+                    if chunk.is_terrain_only {
+                        WorldSurfaceSpec::TerrainOnly
+                    } else if chunk.arch_only {
+                        WorldSurfaceSpec::ArchOnly
+                    } else {
+                        WorldSurfaceSpec::General
+                    }
+                } else {
+                    WorldSurfaceSpec::General
+                };
                 let key = (
                     chunk.has_calibration_landmark,
                     chunk.has_rare_surface,
+                    spec,
                     chunk.packed_vertices,
                     chunk.indices_u16,
                     chunk.allocation.page,
@@ -14075,7 +21111,7 @@ mod tests {
             let mut expected_flags = Vec::new();
             let mut expected_keys = Vec::new();
             for (&key, draws) in &grouped {
-                let (_, _, packed, indices_u16, _) = key;
+                let (_, _, _, packed, indices_u16, _) = key;
                 let stride = if packed { 12 } else { 20 };
                 let index_stride = if indices_u16 { 2 } else { 4 };
                 for draw in draws {
@@ -14098,8 +21134,8 @@ mod tests {
                 .filter(|(_, opaque)| **opaque)
                 .map(|(c, _)| u64::from(c.index_count))
                 .sum();
-            let (commands, batches, opaque_indices) =
-                build_world_indirect_batches(grouped, expected_commands.len(), 20, 12);
+            let (commands, _, batches, opaque_indices) =
+                build_world_indirect_batches(grouped, expected_commands.len(), 20, 12, DVec3::ZERO);
             assert_eq!(
                 bytemuck::cast_slice::<_, u8>(&commands),
                 bytemuck::cast_slice::<_, u8>(&expected_commands)
@@ -14113,6 +21149,7 @@ mod tests {
                 let key = (
                     batch.landmark,
                     batch.rare_surfaces,
+                    batch.spec,
                     batch.packed,
                     batch.indices_u16,
                     batch.page,
@@ -14133,6 +21170,7 @@ mod tests {
                     let previous_key = (
                         previous.landmark,
                         previous.rare_surfaces,
+                        previous.spec,
                         previous.packed,
                         previous.indices_u16,
                         previous.page,
@@ -14162,9 +21200,12 @@ mod tests {
                 append_world_draw_ranges(&mut draws, &chunk, slot as u32, false, opaque, |_| true);
             }
             let mut grouped = BTreeMap::new();
-            grouped.insert((false, false, true, false, 0), draws);
-            let (commands, batches, opaque_indices) =
-                build_world_indirect_batches(grouped, flags.len(), 20, 12);
+            grouped.insert(
+                (false, false, WorldSurfaceSpec::General, true, false, 0),
+                draws,
+            );
+            let (commands, _, batches, opaque_indices) =
+                build_world_indirect_batches(grouped, flags.len(), 20, 12, DVec3::ZERO);
             assert_eq!(
                 commands
                     .iter()

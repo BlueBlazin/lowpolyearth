@@ -411,11 +411,11 @@ fn cloud_weather_envelope_scattering_and_polar_wind_are_bounded() {
         assert!(result.density.iter().all(|x| (0.0..=1.0).contains(x)));
         assert_eq!(result.water[0], 1.0, "fair-weather cloud keeps its density");
         assert_eq!(
-            result.water[1], 3.0,
-            "deep raining decks hold three times the water"
+            result.water[1], 1.75,
+            "deep raining decks cap water density at 1.75x to stay luminous"
         );
         assert!(
-            (result.water[2] - result.density[0] * 3.0).abs() < 1e-5,
+            (result.water[2] - result.density[0] * 1.75).abs() < 1e-5,
             "water content scales density, not shape: {:?}",
             result.water
         );

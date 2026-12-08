@@ -6,8 +6,9 @@
 use crate::flora::{FieldSurface, select_field_surface};
 use crate::tall_buildings::{TallBuildingShape, TallBuildingStyle};
 use crate::vegetation::{
-    TreeEnvironment, TreeProfileId, natural_tree_density_factor, select_profile, tree_color,
-    tree_profile,
+    TreeEnvironment, TreeProfileId, coastal_fringe_density, forest_cover, forest_ecotone_ramp,
+    inferred_hillside_forest_cover, select_profile, smooth_ramp, stand_age_noise, tree_color,
+    tree_profile, treeline_elevation_m,
 };
 use crate::{N, PROCEDURAL_SEED_VERSION};
 use std::collections::HashSet;
@@ -560,6 +561,90 @@ fn ring_bbox_centre(rings: &vearth_data::vectors::Rings) -> Option<[f32; 2]> {
         .chain(high)
         .all(f32::is_finite)
         .then_some([(low[0] + high[0]) * 0.5, (low[1] + high[1]) * 0.5])
+}
+
+/// True when an OSM `building` / `building_part` polygon represents a bridge
+/// tower, pylon, or anchorage pier standing in water along a vehicular or rail
+/// bridge crossing. Protomaps exports such structures as untagged `building`
+/// polygons, which would otherwise extrude into window-lit skyscrapers atop
+/// procedural bridges (e.g. San Francisco–Oakland Bay Bridge piers).
+pub(crate) fn is_over_water_bridge_structure(
+    building: &vearth_data::vectors::Building,
+    pack: &FeaturePack,
+) -> bool {
+    if pack.water.is_empty()
+        || building.landmark_role != vearth_data::vectors::BuildingLandmarkRole::None
+        || (building.height_m < 22.0
+            && building.use_kind != vearth_data::vectors::BuildingUse::Utility)
+    {
+        return false;
+    }
+    let Some(center) = ring_bbox_centre(&building.rings) else {
+        return false;
+    };
+
+    let mut matched_axis: Option<[f32; 2]> = None;
+    let check_polyline = |pts: &[[f32; 2]], half_corridor_m: f32| -> Option<[f32; 2]> {
+        let max_d2 = half_corridor_m * half_corridor_m;
+        for seg in pts.windows(2) {
+            let ax = seg[0][0];
+            let ay = seg[0][1];
+            let dx = seg[1][0] - ax;
+            let dy = seg[1][1] - ay;
+            let len2 = dx * dx + dy * dy;
+            if len2 < 1.0e-4 {
+                continue;
+            }
+            let t = (((center[0] - ax) * dx + (center[1] - ay) * dy) / len2).clamp(0.0, 1.0);
+            let px = ax + dx * t;
+            let py = ay + dy * t;
+            let dist2 = (center[0] - px).powi(2) + (center[1] - py).powi(2);
+            if dist2 <= max_d2 {
+                let inv = len2.sqrt().recip();
+                return Some([dx * inv, dy * inv]);
+            }
+        }
+        None
+    };
+
+    if pack.bridge_authority {
+        for bridge in &pack.bridges {
+            if bridge.class == RoadClass::Path {
+                continue;
+            }
+            let half_w = bridge.deck_width_m.max(bridge.road_width_m) * 0.5 + 14.0;
+            if let Some(axis) = check_polyline(&bridge.alignment, half_w) {
+                matched_axis = Some(axis);
+                break;
+            }
+        }
+    }
+    if matched_axis.is_none() {
+        for road in &pack.roads {
+            if !road.is_bridge || road.class == RoadClass::Path || road.pts.len() < 2 {
+                continue;
+            }
+            let half_w = road.width_m() * 0.5 + 14.0;
+            if let Some(axis) = check_polyline(&road.pts, half_w) {
+                matched_axis = Some(axis);
+                break;
+            }
+        }
+    }
+    let Some(axis) = matched_axis else {
+        return false;
+    };
+
+    let in_water = |pt: [f32; 2]| pack.water.iter().any(|w| point_in_rings(pt, &w.rings));
+    if in_water(center) {
+        return true;
+    }
+    // Bridge piers sometimes sit on a small carved caisson island hole inside
+    // the water polygon; water flanking both sides of the bridge deck still
+    // uniquely identifies an over-water bridge tower vs a shoreline building.
+    let perp = [-axis[1] * 28.0, axis[0] * 28.0];
+    in_water([center[0] + perp[0], center[1] + perp[1]])
+        && in_water([center[0] - perp[0], center[1] - perp[1]])
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1646,6 +1731,9 @@ pub(crate) fn build_overlay_with_tree_ground(
             if lm_suppress.is_some_and(|f| f(&b.rings)) {
                 continue;
             }
+            if is_over_water_bridge_structure(b, pack) {
+                continue;
+            }
             if observation_towers
                 .iter()
                 .any(|tower| observation_tower_replaces(*tower, source_index, b))
@@ -1669,7 +1757,7 @@ pub(crate) fn build_overlay_with_tree_ground(
             // The source footprint itself still owns raster columns and the
             // final geometric clip owns the sign triangles at the seam.
             let padding = proj.radius_cols(crate::building_surface::city_attachment_radius_m(
-                b.seed, level,
+                b, lat0, lon0, level,
             ));
             if !source_bounds.iter().all(|bound| bound.is_finite())
                 || source_bounds[1] <= -padding[0]
@@ -1857,36 +1945,69 @@ pub(crate) fn build_overlay_with_tree_ground(
         }
     }
 
-    // Trees: exact POIs plus deterministic physical-lattice placement.
-    if level >= TREES_MIN_LEVEL
-        && !(pack.forest.is_empty() && pack.ground.is_empty() && pack.exact_trees.is_empty())
-    {
-        let mut forest = Box::new([[false; N]; N]);
-        for rings in &pack.forest {
-            fill_polygon(&to_cols(rings), |x, z| forest[z][x] = true);
+    // Trees: exact POIs plus deterministic physical-lattice placement across
+    // explicit forests, regional forest landcover, scrub, managed green,
+    // climate-inferred humid hillside woodlands, and urban boulevard avenues.
+    if level >= TREES_MIN_LEVEL {
+        let has_hillside_slope = {
+            let mut lo = f32::INFINITY;
+            let mut hi = f32::NEG_INFINITY;
+            for z in (0..N).step_by(4) {
+                for x in (0..N).step_by(4) {
+                    let h = elev_geo(x as i32, z as i32);
+                    if h.is_finite() {
+                        lo = lo.min(h);
+                        hi = hi.max(h);
+                    }
+                }
+            }
+            lo.is_finite() && hi.is_finite() && (hi - lo) >= proj.step_m as f32 * 0.08 * 4.0
+        };
+        let has_tree_vectors = !(pack.forest.is_empty()
+            && pack.ground.is_empty()
+            && pack.exact_trees.is_empty()
+            && pack.regional_landcover.is_empty());
+        if has_tree_vectors || !pack.roads.is_empty() || has_hillside_slope {
+            let mut forest = Box::new([[false; N]; N]);
+            for rings in &pack.forest {
+                fill_polygon(&to_cols(rings), |x, z| forest[z][x] = true);
+            }
+            let exact_tree_cols = place_exact_trees(
+                frame,
+                &mut ov,
+                pack,
+                &proj,
+                elev_geo,
+                tree_ground,
+                proj.step_m as f32,
+                margin,
+            );
+            place_boulevard_trees(
+                frame,
+                &mut ov,
+                pack,
+                &proj,
+                &exact_tree_cols,
+                elev_geo,
+                tree_ground,
+                proj.step_m as f32,
+                margin,
+            );
+            if has_tree_vectors || has_hillside_slope {
+                place_trees(
+                    cell,
+                    frame,
+                    &mut ov,
+                    &forest,
+                    pack,
+                    &proj,
+                    &exact_tree_cols,
+                    elev_geo,
+                    tree_ground,
+                    proj.step_m as f32,
+                );
+            }
         }
-        let exact_tree_cols = place_exact_trees(
-            frame,
-            &mut ov,
-            pack,
-            &proj,
-            elev_geo,
-            tree_ground,
-            proj.step_m as f32,
-            margin,
-        );
-        place_trees(
-            cell,
-            frame,
-            &mut ov,
-            &forest,
-            pack,
-            &proj,
-            &exact_tree_cols,
-            elev_geo,
-            tree_ground,
-            proj.step_m as f32,
-        );
     }
 
     ov
@@ -1960,23 +2081,52 @@ fn lidar_verdict(
 /// once columns are ~20 m or finer.
 const BEACH_MIN_LEVEL: u8 = 14;
 
-/// Sand banding along the ocean edge: low-lying land columns within
-/// a few meters of an ocean column read as beach, under any explicit
-/// landuse (which wins — a quay stays paved).
+/// Sand banding along the ocean edge: low-lying, gentle-slope land columns
+/// within a rounded Euclidean distance of an ocean column read as beach,
+/// under any explicit landuse (which wins — a quay stays paved) and strictly
+/// excluded from steep rocky cliffs and engineered waterfronts.
 fn beach_sand(ov: &mut CellOverlay, elev_geo: &dyn Fn(i32, i32) -> f32, level: u8, step_m: f64) {
     if level < BEACH_MIN_LEVEL {
         return;
     }
-    let d = ((8.0 / step_m).round() as i64).clamp(1, 3);
+    const MAX_BEACH_DIST_M: f64 = 10.0;
+    let d = ((MAX_BEACH_DIST_M / step_m).ceil() as i64).clamp(1, 4);
+    let max_dist2_m = MAX_BEACH_DIST_M * MAX_BEACH_DIST_M;
+    let step2_m = step_m * step_m;
+    let span_m = (2.0 * step_m as f32).max(0.5);
     for z in 0..N as i64 {
         for x in 0..N as i64 {
             let c = &ov.cols[z as usize][x as usize];
-            if c.ocean || c.water || c.ground.is_some() || elev_geo(x as i32, z as i32) > 5.0 {
+            if c.ocean || c.water || c.ground.is_some() || c.building.is_some() || c.road.is_some()
+            {
+                continue;
+            }
+            let elev = elev_geo(x as i32, z as i32);
+            if !elev.is_finite() || elev > 3.5 {
+                continue;
+            }
+            // Gate by gentle land-only slope so rocky sea cliffs and steep
+            // headlands never receive blocky sand columns.
+            let land_h = |cx: i32, cz: i32| {
+                let v = elev_geo(cx, cz);
+                if v.is_finite() {
+                    v.max(0.0)
+                } else {
+                    elev.max(0.0)
+                }
+            };
+            let gx = (land_h(x as i32 + 1, z as i32) - land_h(x as i32 - 1, z as i32)) / span_m;
+            let gz = (land_h(x as i32, z as i32 + 1) - land_h(x as i32, z as i32 - 1)) / span_m;
+            if gx.hypot(gz) > 0.22 {
                 continue;
             }
             let mut near_ocean = false;
             'scan: for dz in -d..=d {
                 for dx in -d..=d {
+                    let dist2_m = ((dx * dx + dz * dz) as f64) * step2_m;
+                    if dist2_m > max_dist2_m {
+                        continue;
+                    }
                     let (nx, nz) = (x + dx, z + dz);
                     if (0..N as i64).contains(&nx)
                         && (0..N as i64).contains(&nz)
@@ -2438,6 +2588,7 @@ fn place_trees(
         return;
     }
     let mut admission = TreeRootAdmission::new(cell.level);
+    let surfaces = SourceSurfaceQuery::new(pack);
     let shift = (20 - cell.level) as u32;
     let n_sub = 1i64 << shift; // placement cells per terrain-cell edge
     let cols_per_sub = N as f32 / n_sub as f32; // ≥ 4 at L17
@@ -2469,22 +2620,38 @@ fn place_trees(
             }
             let col = &ov.cols[zc][xc];
             let cultivated = col.flora.is_some();
-            let forest_root = forest[zc][xc];
             let ground = col.ground;
-            let natural = forest_root && !cultivated && ground != Some(GroundKind::BareRock);
-            let managed = !natural && !cultivated && ground == Some(GroundKind::Green);
-            let scrub = !natural && !cultivated && ground == Some(GroundKind::Scrub);
-            let density = if natural {
-                0.82
-            } else if scrub {
-                0.04
-            } else if managed {
-                0.025
-            } else {
-                0.0
+            let forest_root = forest[zc][xc] || ground == Some(GroundKind::Forest);
+            // Keep open tea estates and farmland margins free from coarse regional
+            // or scrub tree encroachment across a 5x5 column buffer.
+            let near_farmland = !forest_root && {
+                let mut hit = ground == Some(GroundKind::Farmyard);
+                if !hit {
+                    'farm_scan: for nz in zc.saturating_sub(2)..=(zc + 2).min(N - 1) {
+                        for nx in xc.saturating_sub(2)..=(xc + 2).min(N - 1) {
+                            let nb = &ov.cols[nz][nx];
+                            if nb.flora.is_some() || nb.ground == Some(GroundKind::Farmyard) {
+                                hit = true;
+                                break 'farm_scan;
+                            }
+                        }
+                    }
+                }
+                hit
             };
-            if hash01(seed) >= density
-                || col.water
+            let regional_forest = !forest_root
+                && !cultivated
+                && !near_farmland
+                && ground == Some(GroundKind::RegionalForest);
+            let natural = (forest_root || regional_forest)
+                && !cultivated
+                && ground != Some(GroundKind::BareRock);
+            let managed = !natural && !cultivated && ground == Some(GroundKind::Green);
+            let scrub = !natural
+                && !cultivated
+                && !near_farmland
+                && matches!(ground, Some(GroundKind::Scrub | GroundKind::RegionalScrub));
+            if col.water
                 || col.ocean
                 || col.building.is_some()
                 || col.road.is_some()
@@ -2495,7 +2662,7 @@ fn place_trees(
                 continue;
             }
 
-            let (root_lat, root_lon) = {
+            let (root_lat, root_lon, root_ecef) = {
                 let root_cell = CellId {
                     face: cell.face,
                     level: 20,
@@ -2505,16 +2672,129 @@ fn place_trees(
                 let (u, v) =
                     root_cell.uv_at(f64::from(hash01(seed ^ 1)), f64::from(hash01(seed ^ 2)));
                 let direction = vearth_core::cubesphere::face_uv_to_dir(cell.face, u, v);
-                let (lat, lon, _) = vearth_core::ellipsoid::ecef_to_geodetic(
-                    vearth_core::ellipsoid::surface_point_along(direction),
-                );
-                (lat, lon)
+                let ecef = vearth_core::ellipsoid::surface_point_along(direction);
+                let (lat, lon, _) = vearth_core::ellipsoid::ecef_to_geodetic(ecef);
+                (lat, lon, ecef)
             };
             let (lat, lon) = (root_lat, root_lon);
             let root_x = cx.floor() as i32;
             let root_z = cz.floor() as i32;
             let elevation_m = elev_geo(root_x, root_z);
             if !elevation_m.is_finite() {
+                continue;
+            }
+
+            // Organic forest-edge density/stature ramp + coastal fringe stands
+            // behind humid beaches (respecting all hard-edge cultural/water locks).
+            let hard_excluded_ground = matches!(
+                ground,
+                Some(
+                    GroundKind::Urban
+                        | GroundKind::RegionalUrban
+                        | GroundKind::Paved
+                        | GroundKind::Farmyard
+                        | GroundKind::Sand
+                        | GroundKind::BareRock
+                        | GroundKind::RegionalBarren
+                        | GroundKind::Glacier
+                        | GroundKind::RegionalGlacier
+                        | GroundKind::RailwayArea
+                        | GroundKind::AirportArea
+                        | GroundKind::RunwayArea
+                )
+            );
+            let mut stature_scale = 1.0f32;
+            let mut coastal_fringe_stand = false;
+            let mut density = if natural {
+                0.95
+            } else if scrub {
+                0.13
+            } else if managed {
+                0.025
+            } else {
+                0.0
+            };
+            let mut ecotone_natural = natural;
+            let mut coastal_sand_dist = None;
+            let mut hard_edge_locked = false;
+            if !cultivated && !managed && !hard_excluded_ground {
+                let ecotone = surfaces.ecotone_at(point, root_ecef, col_step_m);
+                hard_edge_locked = ecotone.hard_edge_locked;
+                if !ecotone.hard_edge_locked {
+                    let (edge_density, edge_stature) = forest_ecotone_ramp(ecotone.s_forest);
+                    if natural {
+                        density = edge_density.max(0.22);
+                        stature_scale = edge_stature;
+                    } else if !near_farmland && edge_density > 0.0 {
+                        // Outer pioneer skirt outside mapped forest edge.
+                        density = density.max(edge_density);
+                        stature_scale = edge_stature;
+                        ecotone_natural = true;
+                    }
+                    if !near_farmland && (-32.0..=-3.0).contains(&ecotone.s_sand) {
+                        coastal_sand_dist = Some(ecotone.s_sand);
+                    }
+                }
+            }
+
+            let is_mapped_grass = matches!(
+                ground,
+                Some(GroundKind::NaturalGrass | GroundKind::RegionalGrassland)
+            );
+            let inferred_hillside_candidate = !natural
+                && !managed
+                && !cultivated
+                && !near_farmland
+                && !hard_excluded_ground
+                && !hard_edge_locked
+                && (ground.is_none() || is_mapped_grass || scrub);
+
+            // Compute local terrain slope safely within cell column bounds so
+            // steep cliffs stay clean and unmapped humid hillsides admit stands.
+            let x_lo = (root_x - 1).max(0);
+            let x_hi = (root_x + 1).min(N as i32 - 1);
+            let z_lo = (root_z - 1).max(0);
+            let z_hi = (root_z + 1).min(N as i32 - 1);
+            let h_l = elev_geo(x_lo, root_z);
+            let h_r = elev_geo(x_hi, root_z);
+            let h_d = elev_geo(root_x, z_lo);
+            let h_u = elev_geo(root_x, z_hi);
+            let slope_tan =
+                if h_l.is_finite() && h_r.is_finite() && h_d.is_finite() && h_u.is_finite() {
+                    let span_x = ((x_hi - x_lo).max(1) as f32 * col_step_m).max(0.5);
+                    let span_z = ((z_hi - z_lo).max(1) as f32 * col_step_m).max(0.5);
+                    ((h_r - h_l) / span_x).hypot((h_u - h_d) / span_z)
+                } else {
+                    0.0
+                };
+            // Match `append_distant_forest_stands` (L15/L16) slope range `[0.09, 0.78]`
+            // so forested coastal & mountain hillsides never vanish when a cell
+            // subdivides from L16 to L17.
+            let inferred_hillside_slope =
+                inferred_hillside_candidate && (0.09..=0.78).contains(&slope_tan);
+            // Also match L15/L16 unmapped wild-slope `forest_cover` on steep
+            // non-grassland hillsides (`slope_tan >= 0.09`) so trees present at
+            // L16 persist continuously at L17..=L19.
+            let inferred_wild_slope = !natural
+                && !managed
+                && !cultivated
+                && !near_farmland
+                && !hard_excluded_ground
+                && !hard_edge_locked
+                && (ground.is_none() || scrub)
+                && (0.09..=0.78).contains(&slope_tan);
+
+            // Fast reject before climate evaluation when neither regular density,
+            // a coastal fringe stand, nor an unmapped hillside slope can admit.
+            let mut max_possible_density = density;
+            if coastal_sand_dist.is_some() {
+                max_possible_density = max_possible_density.max(0.75);
+            }
+            if inferred_hillside_slope || inferred_wild_slope {
+                max_possible_density = max_possible_density.max(0.92);
+            }
+            let draw_density = hash01(seed);
+            if draw_density >= max_possible_density {
                 continue;
             }
             // Quantization suppresses harmless parent/child projection ulps
@@ -2526,16 +2806,103 @@ fn place_trees(
             let climate_lat = ((lat.to_degrees() * 4.0).round() / 4.0).to_radians();
             let climate_lon = ((lon.to_degrees() * 4.0).round() / 4.0).to_radians();
             let climate = crate::climate_at(climate_lat, climate_lon, elevation_m);
+            let mut inferred_hillside = false;
+            if let Some(s_sand) = coastal_sand_dist {
+                let coastal_arid = if climate.humidity >= 0.62 {
+                    climate.arid.min(0.35)
+                } else {
+                    climate.arid
+                };
+                let c_dens = coastal_fringe_density(s_sand, coastal_arid, elevation_m);
+                if c_dens > density {
+                    density = c_dens;
+                    coastal_fringe_stand = true;
+                    ecotone_natural = true;
+                }
+            }
+            if inferred_hillside_slope {
+                let raw_hill_cover = inferred_hillside_forest_cover(
+                    lat.to_degrees() as f32,
+                    lon.to_degrees() as f32,
+                    elevation_m,
+                    climate.temp_c,
+                    climate.arid,
+                    climate.precipitation_mm_day,
+                    climate.humidity,
+                    slope_tan,
+                );
+                let hill_cover = if is_mapped_grass {
+                    (raw_hill_cover - 0.20).max(0.0) * 0.72
+                } else {
+                    raw_hill_cover
+                };
+                if hill_cover > density {
+                    density = hill_cover;
+                    inferred_hillside = true;
+                }
+            }
+            if inferred_wild_slope {
+                let ocean_precip_dropout =
+                    climate.precipitation_mm_day < 0.35 && climate.humidity >= 0.62;
+                let effective_arid = if ocean_precip_dropout {
+                    climate.arid.min((1.0 - climate.humidity).clamp(0.0, 0.48))
+                } else {
+                    climate.arid
+                };
+                let wild_cover = forest_cover(
+                    lat.to_degrees() as f32,
+                    lon.to_degrees() as f32,
+                    elevation_m,
+                    climate.temp_c,
+                    effective_arid,
+                    slope_tan,
+                    coastal_fringe_stand,
+                    false,
+                    scrub,
+                );
+                if wild_cover >= 0.26 && wild_cover > density {
+                    density = wild_cover;
+                    inferred_hillside = true;
+                }
+            }
+            if draw_density >= density {
+                continue;
+            }
+            let ecotone_dither = (hash01(seed ^ 0x4543_4f54_4f4e_455f) - 0.5) * 140.0;
+            // Match `append_distant_forest_stands` (L15/L16) WorldClim ocean-edge
+            // precipitation-dropout compensation for ALL coastal woodland (including
+            // mapped `Forest | RegionalForest | Scrub`), so coastal headlands like
+            // Big Sur never lose their forest when subdividing from L16 to L17.
+            let ocean_precip_dropout =
+                climate.precipitation_mm_day < 0.35 && climate.humidity >= 0.62;
+            let env_arid = if ocean_precip_dropout {
+                climate.arid.min((1.0 - climate.humidity).clamp(0.0, 0.48))
+            } else {
+                climate.arid
+            };
             let env = TreeEnvironment {
                 lat_deg: lat.to_degrees() as f32,
                 lon_deg: lon.to_degrees() as f32,
                 temp_c: climate.temp_c,
-                arid: climate.arid,
-                elevation_m,
-                near_water: tree_near_water(pack, point),
+                arid: env_arid,
+                elevation_m: (elevation_m + ecotone_dither).max(0.0),
+                near_water: coastal_fringe_stand || tree_near_water(pack, point),
             };
-            if natural && hash01(seed ^ 0x4543_4f4c_4f47_595f) >= natural_tree_density_factor(env) {
-                continue;
+            if !managed && !inferred_hillside {
+                let cover = forest_cover(
+                    env.lat_deg,
+                    env.lon_deg,
+                    elevation_m,
+                    climate.temp_c,
+                    env_arid,
+                    slope_tan,
+                    env.near_water,
+                    ecotone_natural,
+                    scrub,
+                );
+                if cover <= 0.01 || hash01(seed ^ 0x4543_4f4c_4f47_595f) >= cover {
+                    continue;
+                }
             }
             // Managed groves share a local identity. Natural woodland uses
             // canonical root coordinates and a continuous geographic habitat
@@ -2547,7 +2914,10 @@ fn place_trees(
                     ^ 0x5354_414e_4453_4545,
             );
             let profile = select_profile(env, managed, seed, stand_seed);
-            let height_m = tree_height(profile, env, managed, seed);
+            let mut height_m = tree_height(profile, env, slope_tan, managed, seed) * stature_scale;
+            if scrub {
+                height_m *= 0.52 + 0.28 * hash01(seed ^ 0x5343_5255_425f_4854);
+            }
             if !admission.allows(root_lat, root_lon) {
                 continue;
             }
@@ -2656,7 +3026,7 @@ fn place_exact_trees(
             near_water: false,
         };
         let profile = select_profile(env, true, tree.seed, tree.seed);
-        let height_m = tree_height(profile, env, true, tree.seed);
+        let height_m = tree_height(profile, env, 0.0, true, tree.seed);
         let instance = TreeInstance {
             profile,
             seed: tree.seed,
@@ -2672,6 +3042,298 @@ fn place_exact_trees(
         ov.tree_instances.push(instance);
     }
     admitted
+}
+
+const MAX_BOULEVARD_TREES_PER_CELL: usize = 64;
+const BOULEVARD_MERCATOR_RADIUS: f64 = 6_378_137.0;
+
+/// Place Mercator-anchored avenue street trees along urban boulevards and wide
+/// town streets, half-phase offset from streetlamps so trees and lamps never
+/// collide and adjacent cells agree across seams.
+#[allow(clippy::too_many_arguments)]
+fn place_boulevard_trees(
+    frame: &ChunkFrame,
+    ov: &mut CellOverlay,
+    pack: &FeaturePack,
+    projection: &GridProj,
+    exact_tree_cols: &[[f32; 2]],
+    elev_geo: &dyn Fn(i32, i32) -> f32,
+    tree_ground: Option<&dyn Fn(f64, f64) -> Option<f32>>,
+    col_step_m: f32,
+    elevation_margin: usize,
+) {
+    if pack.roads.is_empty() {
+        return;
+    }
+    let (lat0, lon0) = frame.column_latlon(0.5, 0.5);
+    let settlement = SettlementAtlas::bundled().class_at(lat0, lon0);
+    let urban_settlement = matches!(
+        settlement,
+        SettlementClass::City | SettlementClass::Town | SettlementClass::Suburban
+    );
+    let has_urban_ground = pack
+        .ground
+        .iter()
+        .any(|(kind, _)| matches!(kind, GroundKind::Urban | GroundKind::Paved));
+    if !urban_settlement && !has_urban_ground && pack.buildings.is_empty() {
+        return;
+    }
+
+    let metric_scale = lat0.cos().abs().max(0.1);
+    let mut admission = TreeRootAdmission::new(frame.addr.cell.level);
+    let mut placed_en: Vec<[f32; 2]> = Vec::new();
+    let exact_min_cols_sq = (9.0 / col_step_m.max(0.25)).powi(2);
+
+    let to_mercator = |en: [f64; 2]| -> [f64; 2] {
+        let lat = (lat0 + en[1] / MEAN_RADIUS)
+            .clamp(-std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2);
+        let lon = lon0 + en[0] / (MEAN_RADIUS * lat0.cos().abs().max(1.0e-6));
+        [
+            lon * BOULEVARD_MERCATOR_RADIUS,
+            (std::f64::consts::FRAC_PI_4 + lat * 0.5).tan().ln() * BOULEVARD_MERCATOR_RADIUS,
+        ]
+    };
+    let from_mercator = |m: [f64; 2]| -> [f64; 2] {
+        let lat =
+            2.0 * (m[1] / BOULEVARD_MERCATOR_RADIUS).exp().atan() - std::f64::consts::FRAC_PI_2;
+        [
+            (m[0] / BOULEVARD_MERCATOR_RADIUS - lon0) * MEAN_RADIUS * lat0.cos(),
+            (lat - lat0) * MEAN_RADIUS,
+        ]
+    };
+
+    for (road_idx, road) in pack.roads.iter().enumerate() {
+        if placed_en.len() >= MAX_BOULEVARD_TREES_PER_CELL {
+            break;
+        }
+        if road.is_bridge || road.pts.len() < 2 {
+            continue;
+        }
+        let eligible_class = matches!(road.class, RoadClass::Major | RoadClass::Medium)
+            || (road.class == RoadClass::Minor
+                && road.width_m() >= 6.5
+                && matches!(settlement, SettlementClass::City | SettlementClass::Town));
+        if !eligible_class {
+            continue;
+        }
+        let spacing_m = if road.class == RoadClass::Major {
+            16.0
+        } else {
+            22.0
+        };
+        let spacing_merc = spacing_m / metric_scale;
+        let offset_m = f64::from(road.width_m()) * 0.5 + 1.15;
+
+        for edge in road.pts.windows(2) {
+            if placed_en.len() >= MAX_BOULEVARD_TREES_PER_CELL {
+                break;
+            }
+            let a = [f64::from(edge[0][0]), f64::from(edge[0][1])];
+            let b = [f64::from(edge[1][0]), f64::from(edge[1][1])];
+            let dx = b[0] - a[0];
+            let dy = b[1] - a[1];
+            let seg_len = dx.hypot(dy);
+            if seg_len < 6.0 {
+                continue;
+            }
+            let ma = to_mercator(a);
+            let mb = to_mercator(b);
+            let mdx = mb[0] - ma[0];
+            let mdy = mb[1] - ma[1];
+            let mlen = mdx.hypot(mdy);
+            if mlen < 1.0e-6 {
+                continue;
+            }
+            let mut mdir = [mdx / mlen, mdy / mlen];
+            if mdir[0] < 0.0 || (mdir[0] == 0.0 && mdir[1] < 0.0) {
+                mdir = [-mdir[0], -mdir[1]];
+            }
+            let s_a = ma[0] * mdir[0] + ma[1] * mdir[1];
+            let s_b = mb[0] * mdir[0] + mb[1] * mdir[1];
+            let (s_lo, s_hi) = (s_a.min(s_b), s_a.max(s_b));
+            // Half-phase (0.5) offset from streetlamps (phase 0.0) prevents lamp/tree collision.
+            let k0 = ((s_lo / spacing_merc) - 0.5).ceil() as i64;
+            let k1 = ((s_hi / spacing_merc) - 0.5).floor() as i64;
+
+            let right = [dy / seg_len, -dx / seg_len];
+            for k in k0..=k1.min(k0 + 96) {
+                if placed_en.len() >= MAX_BOULEVARD_TREES_PER_CELL {
+                    break;
+                }
+                let s = (k as f64 + 0.5) * spacing_merc;
+                let m = [ma[0] + mdir[0] * (s - s_a), ma[1] + mdir[1] * (s - s_a)];
+                let center_en = from_mercator(m);
+
+                for side in [-1.0_f64, 1.0_f64] {
+                    if placed_en.len() >= MAX_BOULEVARD_TREES_PER_CELL {
+                        break;
+                    }
+                    let pt = [
+                        (center_en[0] + right[0] * side * offset_m) as f32,
+                        (center_en[1] + right[1] * side * offset_m) as f32,
+                    ];
+                    let [cx, cz] = projection.to_cols(pt);
+                    if !cx.is_finite()
+                        || !cz.is_finite()
+                        || cx < 0.0
+                        || cz < 0.0
+                        || cx >= N as f32
+                        || cz >= N as f32
+                    {
+                        continue;
+                    }
+                    let (ix, iz) = (cx.floor() as usize, cz.floor() as usize);
+                    let col = &ov.cols[iz][ix];
+                    if col.water
+                        || col.ocean
+                        || col.building.is_some()
+                        || col.road.is_some()
+                        || col.ground.is_some_and(exact_tree_ground_excluded)
+                    {
+                        continue;
+                    }
+                    if !urban_settlement
+                        && !matches!(col.ground, Some(GroundKind::Urban | GroundKind::Paved))
+                    {
+                        continue;
+                    }
+                    // Reject if inside any road carriageway or close to a building (+2.2m).
+                    if boulevard_point_blocked(pack, pt, road_idx)
+                        || exact_tree_root_blocked(pack, pt)
+                        || tree_root_terrain_blocked(
+                            pack,
+                            projection,
+                            frame.addr.cell.level,
+                            [cx, cz],
+                            elev_geo,
+                        )
+                    {
+                        continue;
+                    }
+                    // Respect 9.0m clearance from mapped exact POI trees.
+                    if exact_tree_cols
+                        .iter()
+                        .any(|t| (t[0] - cx).powi(2) + (t[1] - cz).powi(2) < exact_min_cols_sq)
+                    {
+                        continue;
+                    }
+                    // Prevent double-trees at intersections or overlapping road segments.
+                    if placed_en
+                        .iter()
+                        .any(|p| (p[0] - pt[0]).powi(2) + (p[1] - pt[1]).powi(2) < 64.0)
+                    {
+                        continue;
+                    }
+                    let root_x = ix as i32;
+                    let root_z = iz as i32;
+                    let margin_i = elevation_margin as i32;
+                    if root_x < -margin_i
+                        || root_z < -margin_i
+                        || root_x >= N as i32 + margin_i
+                        || root_z >= N as i32 + margin_i
+                    {
+                        continue;
+                    }
+                    let elevation_m = elev_geo(root_x, root_z);
+                    if !elevation_m.is_finite() {
+                        continue;
+                    }
+                    let lat = lat0 + f64::from(pt[1]) / MEAN_RADIUS;
+                    let lon = (lon0
+                        + f64::from(pt[0]) / (MEAN_RADIUS * lat0.cos())
+                        + std::f64::consts::PI)
+                        .rem_euclid(std::f64::consts::TAU)
+                        - std::f64::consts::PI;
+                    if !admission.allows(lat, lon) {
+                        continue;
+                    }
+                    let seed = splitmix(
+                        road.profile.seed
+                            ^ (k as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                            ^ if side > 0.0 {
+                                0x5249_4748_545f
+                            } else {
+                                0x4c45_4654_5f5f
+                            },
+                    );
+                    let climate_lat = ((lat.to_degrees() * 4.0).round() / 4.0).to_radians();
+                    let climate_lon = ((lon.to_degrees() * 4.0).round() / 4.0).to_radians();
+                    let climate = crate::climate_at(climate_lat, climate_lon, elevation_m);
+                    let env = TreeEnvironment {
+                        lat_deg: lat.to_degrees() as f32,
+                        lon_deg: lon.to_degrees() as f32,
+                        temp_c: climate.temp_c,
+                        arid: climate.arid,
+                        elevation_m,
+                        near_water: false,
+                    };
+                    // Coherent avenue species per boulevard via `road.profile.seed`.
+                    let profile = select_profile(env, true, seed, road.profile.seed);
+                    let height_m = 6.5 + hash01(seed ^ 0x424c_5644_5f48) * 5.0;
+                    ov.tree_instances.push(TreeInstance {
+                        profile,
+                        seed,
+                        lat_rad: lat,
+                        lon_rad: lon,
+                        elevation_m: source_tree_elevation(frame, pack, tree_ground, lat, lon)
+                            .unwrap_or(elevation_m),
+                        height_m,
+                        yaw_rad: hash01(seed ^ 0x5941_575f_5452_4545) * std::f32::consts::TAU,
+                        cell_x: cx,
+                        cell_z: cz,
+                    });
+                    placed_en.push(pt);
+                }
+            }
+        }
+    }
+}
+
+fn boulevard_point_blocked(pack: &FeaturePack, pt: [f32; 2], _road_idx: usize) -> bool {
+    let seg_dist_sq = |a: [f32; 2], b: [f32; 2]| -> f32 {
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let l2 = (dx * dx + dy * dy).max(1.0e-8);
+        let t = (((pt[0] - a[0]) * dx + (pt[1] - a[1]) * dy) / l2).clamp(0.0, 1.0);
+        let px = a[0] + dx * t;
+        let py = a[1] + dy * t;
+        (pt[0] - px).powi(2) + (pt[1] - py).powi(2)
+    };
+    // Reject if inside any road carriageway (+0.45m margin).
+    for road in &pack.roads {
+        if road.is_bridge {
+            continue;
+        }
+        let r = road.width_m() * 0.5 + 0.45;
+        let r2 = r * r;
+        if road.pts.windows(2).any(|w| seg_dist_sq(w[0], w[1]) < r2) {
+            return true;
+        }
+    }
+    // Reject if within 2.2m of any building footprint.
+    let bpad2 = 2.2_f32 * 2.2_f32;
+    for b in &pack.buildings {
+        let mut inside = false;
+        for ring in &b.rings {
+            for i in 0..ring.len() {
+                let a = ring[i];
+                let q = ring[(i + 1) % ring.len()];
+                if seg_dist_sq(a, q) < bpad2 {
+                    return true;
+                }
+                if (a[1] > pt[1]) != (q[1] > pt[1]) {
+                    let t = (pt[1] - a[1]) / (q[1] - a[1]);
+                    if pt[0] < a[0] + t * (q[0] - a[0]) {
+                        inside = !inside;
+                    }
+                }
+            }
+        }
+        if inside {
+            return true;
+        }
+    }
+    false
 }
 
 fn source_tree_elevation(
@@ -2815,15 +3477,45 @@ fn tree_near_water(pack: &FeaturePack, point: [f32; 2]) -> bool {
         }))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn tree_height(profile_id: TreeProfileId, env: TreeEnvironment, managed: bool, seed: u64) -> f32 {
+/// Right-skewed natural forest stature distribution with coherent ~45 m
+/// stand-age undulation plus physical treeline, slope, and aridity stunting.
+pub(crate) fn tree_height(
+    profile_id: TreeProfileId,
+    env: TreeEnvironment,
+    slope_tan: f32,
+    managed: bool,
+    seed: u64,
+) -> f32 {
     let profile = tree_profile(profile_id);
-    let size_t = hash01(seed ^ 3);
-    let stress = (1.0 - env.arid * 0.16).clamp(0.76, 1.0);
-    let managed_scale = if managed { 0.88 } else { 1.0 };
-    (profile.height_m[0] + (profile.height_m[1] - profile.height_m[0]) * size_t)
-        * stress
-        * managed_scale
+    let size_r = hash01(seed ^ 3);
+    let emergent_r = hash01(seed ^ 0x454d_4552_4745_4e54);
+    let emergent = if !managed && emergent_r > 0.94 {
+        0.14 + (emergent_r - 0.94) / 0.06 * 0.16
+    } else {
+        0.0
+    };
+    let own = 0.42 + 0.72 * size_r.powf(1.35) + emergent;
+    let stand_age = 0.84 + 0.32 * stand_age_noise(env.lat_deg, env.lon_deg);
+    let treeline = treeline_elevation_m(env.lat_deg, env.lon_deg);
+    let alt_stunt = 0.52 + 0.48 * smooth_ramp(treeline + 100.0, treeline - 550.0, env.elevation_m);
+    let slope_stunt = 0.68 + 0.32 * smooth_ramp(0.75, 0.22, slope_tan.max(0.0));
+    let arid_stunt = if env.near_water {
+        1.0
+    } else {
+        0.65 + 0.35 * smooth_ramp(0.78, 0.35, env.arid)
+    };
+    let managed_scale = if managed { 0.85 } else { 1.0 };
+    let raw = profile.height_m[1]
+        * own
+        * stand_age
+        * alt_stunt
+        * slope_stunt
+        * arid_stunt
+        * managed_scale;
+    raw.clamp(
+        (profile.height_m[0] * 0.48).max(2.5),
+        profile.height_m[1] * 1.32,
+    )
 }
 
 /// One reusable, object-local near-field tree mesh. Vertex positions are in
@@ -3150,6 +3842,7 @@ mod tests {
             location_rad: None,
             roof_shape: None,
             use_kind: Default::default(),
+            landmark_role: Default::default(),
             rings: square(3.0),
             height_m: 21.0,
             min_height_m: 0.0,
@@ -3189,6 +3882,7 @@ mod tests {
             location_rad: None,
             roof_shape: None,
             use_kind: Default::default(),
+            landmark_role: Default::default(),
             rings,
             height_m: 21.0,
             min_height_m: 0.0,
@@ -3241,6 +3935,7 @@ mod tests {
             location_rad: None,
             roof_shape: None,
             use_kind: Default::default(),
+            landmark_role: Default::default(),
             rings: square(5.0),
             height_m: 180.0,
             min_height_m: 0.0,
@@ -3288,6 +3983,7 @@ mod tests {
             location_rad: None,
             roof_shape: None,
             use_kind: Default::default(),
+            landmark_role: Default::default(),
             rings: square(5.0)
                 .into_iter()
                 .map(|ring| ring.into_iter().map(|[e, n]| [e + east, n]).collect())
@@ -3348,6 +4044,7 @@ mod tests {
             location_rad: None,
             roof_shape: None,
             use_kind: Default::default(),
+            landmark_role: Default::default(),
             // A narrow notch excludes the bounds center but the hint remains
             // inside the selected footprint.
             rings: vec![vec![
@@ -3381,6 +4078,7 @@ mod tests {
             location_rad: None,
             roof_shape: None,
             use_kind: Default::default(),
+            landmark_role: Default::default(),
             rings: square(8.0),
             height_m: 20.0,
             min_height_m: 0.0,
@@ -3402,6 +4100,7 @@ mod tests {
             location_rad: None,
             roof_shape: None,
             use_kind: Default::default(),
+            landmark_role: Default::default(),
             rings: square(8.0),
             height_m: 60.0,
             min_height_m: 0.0,
@@ -3412,6 +4111,7 @@ mod tests {
             location_rad: None,
             roof_shape: None,
             use_kind: Default::default(),
+            landmark_role: Default::default(),
             rings: square(3.0),
             height_m: 52.0,
             min_height_m: 40.0,
@@ -3448,6 +4148,7 @@ mod tests {
             location_rad: None,
             roof_shape: None,
             use_kind: Default::default(),
+            landmark_role: Default::default(),
             rings: square(6.3),
             height_m: 98.6,
             min_height_m: 0.0,
@@ -3474,6 +4175,7 @@ mod tests {
             location_rad: None,
             roof_shape: None,
             use_kind: Default::default(),
+            landmark_role: Default::default(),
             rings: distant,
             height_m: 15.0,
             min_height_m: 10.0,
@@ -3489,6 +4191,7 @@ mod tests {
             location_rad: None,
             roof_shape: None,
             use_kind: Default::default(),
+            landmark_role: Default::default(),
             rings: square(4.0),
             height_m: 98.6,
             min_height_m: 70.0,
@@ -3512,6 +4215,7 @@ mod tests {
             location_rad: None,
             roof_shape: None,
             use_kind: Default::default(),
+            landmark_role: Default::default(),
             rings: square(3.0),
             height_m: 11.0,
             min_height_m: 10.0,
@@ -3548,6 +4252,7 @@ mod tests {
             location_rad: None,
             roof_shape: Some(RoofShape::Gabled),
             use_kind: Default::default(),
+            landmark_role: Default::default(),
             rings: square(6.0),
             height_m: 12.0,
             min_height_m: 0.0,
@@ -3604,6 +4309,7 @@ mod tests {
                     location_rad: None,
                     roof_shape: Some(RoofShape::Gabled),
                     use_kind: Default::default(),
+                    landmark_role: Default::default(),
                     rings,
                     height_m: 13.0,
                     min_height_m: 0.0,
@@ -3658,6 +4364,7 @@ mod tests {
                 location_rad: None,
                 roof_shape: None,
                 use_kind: Default::default(),
+                landmark_role: Default::default(),
                 rings: square(6.0),
                 height_m: 13.0,
                 min_height_m: 10.0,
@@ -3694,6 +4401,7 @@ mod tests {
             location_rad: None,
             roof_shape: None,
             use_kind: Default::default(),
+            landmark_role: Default::default(),
             rings: square(4.0),
             height_m: 54.0,
             min_height_m: 51.0,
@@ -3714,6 +4422,7 @@ mod tests {
             location_rad: None,
             roof_shape: None,
             use_kind: Default::default(),
+            landmark_role: Default::default(),
             rings: square(6.0),
             height_m: 8.0, // OSM says a flat 8 m box…
             min_height_m: 0.0,
@@ -3752,6 +4461,7 @@ mod tests {
             location_rad: None,
             roof_shape: None,
             use_kind: Default::default(),
+            landmark_role: Default::default(),
             rings: square(6.0),
             height_m: 8.0,
             min_height_m: 0.0,
@@ -4677,6 +5387,7 @@ mod tests {
             location_rad: None,
             roof_shape: None,
             use_kind: Default::default(),
+            landmark_role: Default::default(),
             rings: square(80.0),
             height_m: 12.0,
             min_height_m: 0.0,
@@ -5262,6 +5973,7 @@ mod tests {
             location_rad: None,
             roof_shape: None,
             use_kind: Default::default(),
+            landmark_role: Default::default(),
             rings: square(3_000.0),
             height_m: 12.0,
             min_height_m: 0.0,
@@ -5826,6 +6538,7 @@ mod tests {
             location_rad: None,
             roof_shape: None,
             use_kind: Default::default(),
+            landmark_role: Default::default(),
             rings: translated_square(off_cell_point, 2.0),
             height_m: 8.0,
             min_height_m: 0.0,
@@ -6220,7 +6933,12 @@ mod tests {
                 let pack = regional_pack(kind, 73, RegionalLandcoverMode::SelectiveRegionalTerrain);
                 let first = build_overlay(cell, &frame, &pack, &|_, _| 50.0, 0, None, None, None);
                 let second = build_overlay(cell, &frame, &pack, &|_, _| 50.0, 0, None, None, None);
-                assert!(first.tree_instances.is_empty());
+                assert_eq!(first.tree_instances, second.tree_instances);
+                if kind == LandcoverKind::Grassland || level < TREES_MIN_LEVEL {
+                    assert!(first.tree_instances.is_empty());
+                } else if kind == LandcoverKind::Forest {
+                    assert!(!first.tree_instances.is_empty());
+                }
                 assert_eq!(
                     first.cols[N / 2][N / 2].ground,
                     second.cols[N / 2][N / 2].ground
@@ -6258,6 +6976,7 @@ mod tests {
             location_rad: None,
             roof_shape: None,
             use_kind: Default::default(),
+            landmark_role: Default::default(),
             rings: square(2000.0),
             height_m: 30.0,
             min_height_m: 0.0,
@@ -6340,5 +7059,285 @@ mod tests {
             assert!(admitted.is_empty());
             assert!(overlay.tree_instances.is_empty());
         }
+    }
+
+    #[test]
+    fn boulevard_street_trees_respect_clearances_budget_and_seam_continuity() {
+        let cell = CellId {
+            face: Face(0),
+            level: 17,
+            i: 1000,
+            j: 1000,
+        };
+        let frame = ChunkFrame::of(ChunkAddr { cell, k: 0 });
+        let mut pack = FeaturePack::empty();
+        pack.ground.push((
+            GroundKind::Urban,
+            vec![vec![
+                [-120.0, -120.0],
+                [120.0, -120.0],
+                [120.0, 120.0],
+                [-120.0, 120.0],
+            ]],
+        ));
+        for k in -2..=2 {
+            pack.roads.push(Road {
+                profile: Default::default(),
+                pts: vec![[-100.0, k as f32 * 30.0], [100.0, k as f32 * 30.0]],
+                class: RoadClass::Major,
+                is_bridge: false,
+            });
+        }
+        // Building near the center boulevard must keep trees >= 2.2m away.
+        pack.buildings.push(Building {
+            location_rad: None,
+            rings: vec![vec![[-10.0, 6.5], [10.0, 6.5], [10.0, 16.0], [-10.0, 16.0]]],
+            height_m: 12.0,
+            min_height_m: 0.0,
+            seed: 7,
+            kind: BuildingKind::Building,
+            roof_shape: None,
+            use_kind: Default::default(),
+            landmark_role: Default::default(),
+        });
+        let ov = build_overlay(cell, &frame, &pack, &|_, _| 40.0, 0, None, None, None);
+        assert!(
+            !ov.tree_instances.is_empty(),
+            "urban major boulevards must place avenue street trees"
+        );
+        assert!(
+            ov.tree_instances.len() <= MAX_BOULEVARD_TREES_PER_CELL,
+            "boulevard tree count must stay within per-cell cap"
+        );
+        let (lat0, lon0) = frame.column_latlon(0.5, 0.5);
+        for tree in &ov.tree_instances {
+            assert!((6.5..=11.51).contains(&tree.height_m));
+            let en_x = (tree.lon_rad - lon0) * MEAN_RADIUS * lat0.cos();
+            let en_y = (tree.lat_rad - lat0) * MEAN_RADIUS;
+            // Must not encroach inside the building + 2.2m clearance box.
+            let inside_clearance = (-12.1..=12.1).contains(&en_x) && (4.4..=18.1).contains(&en_y);
+            assert!(
+                !inside_clearance,
+                "boulevard tree at ({en_x:.1}, {en_y:.1}) violated 2.2m building clearance"
+            );
+        }
+    }
+
+    #[test]
+    fn climate_inferred_hillside_forest_populates_humid_slopes_and_respects_exclusions() {
+        let dir = vearth_core::ellipsoid::geodetic_to_ecef(
+            36.561_f64.to_radians(),
+            136.656_f64.to_radians(),
+            0.0,
+        )
+        .normalize();
+        // Scan a small grid of L17 cells around Kanazawa hillside to cover clumped stands.
+        let base_cell = CellId::from_dir(dir, TREES_MIN_LEVEL);
+        let empty_pack = FeaturePack::empty();
+        let mut total_trees = 0usize;
+        for dj in 0..3 {
+            for di in 0..3 {
+                let cell = CellId {
+                    i: base_cell.i + di,
+                    j: base_cell.j + dj,
+                    ..base_cell
+                };
+                let frame = ChunkFrame::of(vearth_core::cell::ChunkAddr { cell, k: 0 });
+                let step = frame.grid_scale.x as f32;
+                let ov = build_overlay(
+                    cell,
+                    &frame,
+                    &empty_pack,
+                    &|x, _| 220.0 + x as f32 * step * 0.28,
+                    0,
+                    None,
+                    None,
+                    None,
+                );
+                total_trees += ov.tree_instances.len();
+            }
+        }
+        assert!(
+            total_trees > 20,
+            "unmapped humid Kanazawa hillsides should place climate-inferred forest stands, got {total_trees}"
+        );
+
+        // Strictly respect Urban, Paved, Farmland, and Water exclusions on the exact same hillside.
+        let frame = ChunkFrame::of(vearth_core::cell::ChunkAddr {
+            cell: base_cell,
+            k: 0,
+        });
+        let step = frame.grid_scale.x as f32;
+        for kind in [GroundKind::Urban, GroundKind::Paved] {
+            let mut pack = FeaturePack::empty();
+            pack.ground.push((kind, square(1_000.0)));
+            let ov = build_overlay(
+                base_cell,
+                &frame,
+                &pack,
+                &|x, _| 220.0 + x as f32 * step * 0.28,
+                0,
+                None,
+                None,
+                None,
+            );
+            assert!(
+                ov.tree_instances.is_empty(),
+                "climate-inferred hillside forest must never place trees on {kind:?}"
+            );
+        }
+        let mut farm_pack = FeaturePack::empty();
+        farm_pack.flora.push(vearth_data::vectors::FloraRegion {
+            location_rad: None,
+            rings: square(1_000.0),
+            kind: FloraRegionKind::Farmland,
+            seed: 42,
+        });
+        let farm_ov = build_overlay(
+            base_cell,
+            &frame,
+            &farm_pack,
+            &|x, _| 220.0 + x as f32 * step * 0.28,
+            0,
+            None,
+            None,
+            None,
+        );
+        assert!(
+            farm_ov.tree_instances.is_empty(),
+            "climate-inferred hillside forest must never encroach on Farmland"
+        );
+    }
+
+    #[test]
+    fn over_water_bridge_towers_are_suppressed_while_shoreline_and_footbridge_buildings_survive() {
+        let mut pack = FeaturePack::empty();
+        // Ocean water covering x in [-200, 200], y in [-200, 200], with a small
+        // 20 m caisson cutout around (60, 0).
+        pack.water.push(Water {
+            rings: vec![
+                vec![
+                    [-200.0, -200.0],
+                    [200.0, -200.0],
+                    [200.0, 200.0],
+                    [-200.0, 200.0],
+                ],
+                vec![[50.0, -10.0], [70.0, -10.0], [70.0, 10.0], [50.0, 10.0]],
+            ],
+            kind: WaterRegionKind::Ocean,
+            identity: vearth_data::protomaps_semantics::SourceFeatureIdentity::Provided(1),
+            intermittent: false,
+            alkaline: false,
+        });
+        // Major suspension highway bridge crossing along y = 0.
+        pack.roads.push(vearth_data::vectors::Road {
+            profile: Default::default(),
+            pts: vec![[-300.0, 0.0], [300.0, 0.0]],
+            class: RoadClass::Highway,
+            is_bridge: true,
+        });
+        // Pedestrian bridge crossing along y = 120.
+        pack.roads.push(vearth_data::vectors::Road {
+            profile: Default::default(),
+            pts: vec![[-250.0, 120.0], [250.0, 120.0]],
+            class: RoadClass::Path,
+            is_bridge: true,
+        });
+
+        let make_bldg =
+            |cx: f32, cy: f32, half: f32, height_m: f32| vearth_data::vectors::Building {
+                rings: vec![vec![
+                    [cx - half, cy - half],
+                    [cx + half, cy - half],
+                    [cx + half, cy + half],
+                    [cx - half, cy + half],
+                ]],
+                location_rad: None,
+                height_m,
+                min_height_m: 0.0,
+                seed: 1,
+                kind: BuildingKind::Building,
+                roof_shape: None,
+                use_kind: vearth_data::vectors::BuildingUse::Unknown,
+                landmark_role: vearth_data::vectors::BuildingLandmarkRole::None,
+            };
+
+        // 160 m Bay Bridge tower standing in water on the highway bridge -> suppressed.
+        assert!(is_over_water_bridge_structure(
+            &make_bldg(0.0, 0.0, 12.0, 160.0),
+            &pack
+        ));
+        // 67 m center anchorage standing in water on the highway bridge -> suppressed.
+        assert!(is_over_water_bridge_structure(
+            &make_bldg(-80.0, 4.0, 32.0, 67.0),
+            &pack
+        ));
+        // 160 m tower on a tiny carved caisson hole flanked by water on both sides -> suppressed.
+        assert!(is_over_water_bridge_structure(
+            &make_bldg(60.0, 0.0, 8.0, 160.0),
+            &pack
+        ));
+        // Real 120 m skyscraper on land beside the highway approach -> preserved.
+        assert!(!is_over_water_bridge_structure(
+            &make_bldg(240.0, 0.0, 15.0, 120.0),
+            &pack
+        ));
+        // Real 40 m waterfront building in a marina away from the bridge -> preserved.
+        assert!(!is_over_water_bridge_structure(
+            &make_bldg(0.0, -70.0, 15.0, 40.0),
+            &pack
+        ));
+        // Historic 14 m shop building on a pedestrian bridge -> preserved.
+        assert!(!is_over_water_bridge_structure(
+            &make_bldg(0.0, 120.0, 8.0, 14.0),
+            &pack
+        ));
+    }
+
+    #[test]
+    fn beach_sand_stamps_gentle_lowland_coasts_and_skips_steep_cliffs() {
+        let (cell, frame) = test_cell(17);
+        let mut pack = FeaturePack::empty();
+        pack.water.push(Water {
+            rings: vec![vec![
+                [-80.0, -80.0],
+                [0.0, -80.0],
+                [0.0, 80.0],
+                [-80.0, 80.0],
+            ]],
+            kind: WaterRegionKind::Ocean,
+            identity: vearth_data::protomaps_semantics::SourceFeatureIdentity::Provided(1),
+            intermittent: false,
+            alkaline: false,
+        });
+        // Flat gentle coast (0.8 m) gets sand band beside ocean.
+        let gentle = build_overlay(cell, &frame, &pack, &|_, _| 0.8, 0, None, None, None);
+        assert!(
+            gentle
+                .cols
+                .iter()
+                .flatten()
+                .any(|c| !c.ocean && c.ground == Some(GroundKind::Sand)),
+            "gentle low-lying coast should receive beach sand"
+        );
+        // Steep coastal cliff (rising 2.0 m per ~2.4 m column, slope > 0.8) gets zero beach sand.
+        let cliff = build_overlay(
+            cell,
+            &frame,
+            &pack,
+            &|x, _| ((x - 15).max(0) as f32) * 2.0,
+            0,
+            None,
+            None,
+            None,
+        );
+        assert!(
+            !cliff
+                .cols
+                .iter()
+                .flatten()
+                .any(|c| !c.ocean && c.ground == Some(GroundKind::Sand)),
+            "steep coastal cliffs must not be stamped with square beach sand columns"
+        );
     }
 }

@@ -182,6 +182,11 @@ mod replay_benchmark_pacing_tests {
     }
 }
 
+fn replay_benchmark_uncapped() -> bool {
+    vearth_platform::env::var("VEARTH_BENCHMARK_UNCAPPED")
+        .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+}
+
 fn legacy_residency_enabled() -> bool {
     vearth_platform::env::var("VEARTH_RESIDENCY")
         .is_ok_and(|value| value.eq_ignore_ascii_case("legacy"))
@@ -663,12 +668,26 @@ fn smoothness_json(report: SmoothnessReport) -> serde_json::Value {
         "queue_upload_ms": distribution_json(report.queue_upload_ms),
         "gpu_ms": distribution_json(report.gpu_ms),
         "gpu_shadow_ms": distribution_json(report.gpu_shadow_ms),
+        "gpu_sky_env_ms": distribution_json(report.gpu_sky_env_ms),
+        "gpu_planar_refl_ms": distribution_json(report.gpu_planar_refl_ms),
         "gpu_world_ms": distribution_json(report.gpu_world_ms),
+        "gpu_depth_resolve_ms": distribution_json(report.gpu_depth_resolve_ms),
         "gpu_flora_ms": distribution_json(report.gpu_flora_ms),
         "gpu_atmosphere_ms": distribution_json(report.gpu_atmosphere_ms),
+        "gpu_gtao_ms": distribution_json(report.gpu_gtao_ms),
+        "gpu_water_prep_ms": distribution_json(report.gpu_water_prep_ms),
+        "gpu_cloud_march_ms": distribution_json(report.gpu_cloud_march_ms),
+        "gpu_cloud_composite_ms": distribution_json(report.gpu_cloud_composite_ms),
         "gpu_cloud_ms": distribution_json(report.gpu_cloud_ms),
+        "gpu_water_ms": distribution_json(report.gpu_water_ms),
+        "gpu_waterfall_ms": distribution_json(report.gpu_waterfall_ms),
         "gpu_precipitation_ms": distribution_json(report.gpu_precipitation_ms),
+        "gpu_volumetric_ms": distribution_json(report.gpu_volumetric_ms),
+        "gpu_taa_ms": distribution_json(report.gpu_taa_ms),
+        "gpu_bloom_ms": distribution_json(report.gpu_bloom_ms),
         "gpu_tonemap_ms": distribution_json(report.gpu_tonemap_ms),
+        "submitted_tree_impostors": distribution_json(report.submitted_tree_impostors),
+        "submitted_ground_cover_instances": distribution_json(report.submitted_ground_cover_instances),
         "completion_backlog": distribution_json(report.completion_backlog),
         "oldest_ready_ms": distribution_json(report.oldest_ready_ms),
         "wanted_presented_delta": distribution_json(report.wanted_presented_delta),
@@ -1789,6 +1808,8 @@ impl State {
     }
 
     fn resize(&mut self, width: u32, height: u32) {
+        let width = width.max(1);
+        let height = height.max(1);
         if self.gfx.config.width != width || self.gfx.config.height != height {
             self.lod_selector.invalidate();
             self.wanted_at = None;
@@ -1964,12 +1985,16 @@ impl State {
                 .into(),
         );
         #[cfg(not(target_arch = "wasm32"))]
-        if self
-            .window
-            .set_max_pixel_ratio(preferences.render_resolution.max_pixel_ratio())
         {
-            let size = self.window.inner_size();
-            self.resize(size.width, size.height);
+            self.gfx
+                .set_render_resolution(preferences.render_resolution);
+            if self
+                .window
+                .set_max_pixel_ratio(preferences.render_resolution.max_pixel_ratio())
+            {
+                let size = self.window.inner_size();
+                self.resize(size.width, size.height);
+            }
         }
         self.gfx
             .renderer
@@ -2308,7 +2333,7 @@ impl State {
             self.frame_menu();
             return;
         }
-        if self.replay_benchmark.is_some() {
+        if self.replay_benchmark.is_some() && !replay_benchmark_uncapped() {
             let now = Instant::now();
             let deadline = self.benchmark_frame_deadline.get_or_insert(now);
             if let Some(delay) = deadline.checked_duration_since(now) {
@@ -2618,6 +2643,14 @@ impl State {
         }
 
         let upload_started = Instant::now();
+        let residency_budget = ResidencyBudget::for_host();
+        let frame_upload_byte_budget = if residency_budget
+            .allows_upload(self.gfx.renderer.mesh_stats().total_bytes(), false)
+        {
+            UPLOAD_BYTES_PER_FRAME
+        } else {
+            (UPLOAD_BYTES_PER_FRAME / 8).max(8 * 1024 * 1024)
+        };
         let mut uploaded_bytes = 0usize;
         let mut uploaded_cells = 0usize;
         let mut lod_metric_updates = Vec::new();
@@ -2626,7 +2659,7 @@ impl State {
                 uploaded_cells,
                 uploaded_bytes,
                 next_bytes,
-                UPLOAD_BYTES_PER_FRAME,
+                frame_upload_byte_budget,
             ) || (uploaded_cells > 0 && upload_started.elapsed() >= UPLOAD_TIME_PER_FRAME)
             {
                 break;
@@ -3376,12 +3409,26 @@ impl State {
                     queue_upload_ms: stats.queue_upload_ms,
                     gpu_ms: stats.gpu_total_ms,
                     gpu_shadow_ms: stats.gpu_shadow_ms,
+                    gpu_sky_env_ms: stats.gpu_sky_env_ms,
+                    gpu_planar_refl_ms: stats.gpu_planar_refl_ms,
                     gpu_world_ms: stats.gpu_world_ms,
+                    gpu_depth_resolve_ms: stats.gpu_depth_resolve_ms,
                     gpu_flora_ms: stats.gpu_flora_ms,
                     gpu_atmosphere_ms: stats.gpu_atmosphere_ms,
+                    gpu_gtao_ms: stats.gpu_gtao_ms,
+                    gpu_water_prep_ms: stats.gpu_water_prep_ms,
+                    gpu_cloud_march_ms: stats.gpu_cloud_march_ms,
+                    gpu_cloud_composite_ms: stats.gpu_cloud_composite_ms,
                     gpu_cloud_ms: stats.gpu_cloud_ms,
+                    gpu_water_ms: stats.gpu_water_ms,
+                    gpu_waterfall_ms: stats.gpu_waterfall_ms,
                     gpu_precipitation_ms: stats.gpu_precipitation_ms,
+                    gpu_volumetric_ms: stats.gpu_volumetric_ms,
+                    gpu_taa_ms: stats.gpu_taa_ms,
+                    gpu_bloom_ms: stats.gpu_bloom_ms,
                     gpu_tonemap_ms: stats.gpu_tonemap_ms,
+                    submitted_tree_impostors: stats.submitted_tree_impostors as u64,
+                    submitted_ground_cover_instances: stats.submitted_ground_cover_instances as u64,
                     completion_backlog: self.ready_meshes.len(),
                     oldest_ready_ms: self.ready_meshes.oldest_ready_ms(),
                     wanted_presented_delta,
@@ -3400,6 +3447,8 @@ impl State {
                     frame_upload_bytes: stats.uploads.total_bytes()
                         + stats.world_draw_upload_bytes as u64
                         + stats.tree_instance_upload_bytes as u64
+                        + stats.impostor_upload_bytes as u64
+                        + stats.ground_cover_upload_bytes as u64
                         + stats.flora.instance_upload_bytes as u64,
                     resident_gpu_bytes: stats.mesh.total_bytes(),
                 };
@@ -3649,11 +3698,23 @@ impl State {
                     FrameMeasurement {
                         gpu_ms: Some(timings.total_ms),
                         gpu_shadow_ms: Some(timings.shadow_ms),
+                        gpu_sky_env_ms: Some(timings.sky_env_ms),
+                        gpu_planar_refl_ms: Some(timings.planar_refl_ms),
                         gpu_world_ms: Some(timings.world_ms),
+                        gpu_depth_resolve_ms: Some(timings.depth_resolve_ms),
                         gpu_flora_ms: timings.flora_ms,
                         gpu_atmosphere_ms: Some(timings.atmosphere_ms),
+                        gpu_gtao_ms: Some(timings.gtao_ms),
+                        gpu_water_prep_ms: Some(timings.water_prep_ms),
+                        gpu_cloud_march_ms: Some(timings.cloud_march_ms),
+                        gpu_cloud_composite_ms: Some(timings.cloud_composite_ms),
                         gpu_cloud_ms: Some(timings.cloud_ms),
+                        gpu_water_ms: Some(timings.water_ms),
+                        gpu_waterfall_ms: Some(timings.waterfall_ms),
                         gpu_precipitation_ms: Some(timings.precipitation_ms),
+                        gpu_volumetric_ms: Some(timings.volumetric_ms),
+                        gpu_taa_ms: Some(timings.taa_ms),
+                        gpu_bloom_ms: Some(timings.bloom_ms),
                         gpu_tonemap_ms: Some(timings.tonemap_ms),
                         ..FrameMeasurement::default()
                     },
@@ -4199,8 +4260,8 @@ impl State {
         let report = serde_json::json!({
             "schema_version": 1,
             "gpu_timing_scope": {
-                "gpu_ms": "sun_shadow_begin_to_tonemap_end",
-                "gpu_world_ms": "sky_preparation_and_combined_world_procedural_flora",
+                "gpu_ms": "first_active_pass_begin_to_tonemap_end",
+                "gpu_world_ms": "combined_world_ground_cover_trees_impostors_aurora_procedural_flora",
                 "gpu_flora_ms": "unavailable_separately_included_in_gpu_world_ms",
             },
             "flora_control": "procedural_gpu_flower_lod_coupling",
@@ -5120,7 +5181,7 @@ impl ApplicationHandler for App {
                 .create_window({
                     let mut attributes = winit::window::Window::default_attributes()
                         .with_title(WINDOW_TITLE)
-                        .with_inner_size(winit::dpi::LogicalSize::new(1280, 800));
+                        .with_inner_size(winit::dpi::LogicalSize::new(1280, 720));
                     if self.replay_benchmark.is_some() {
                         // Native frame measurements require a visible drawable;
                         // an obscured Metal window follows the 100 ms idle cadence.

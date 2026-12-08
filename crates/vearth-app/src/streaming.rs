@@ -42,7 +42,7 @@ const STANDARD_MAX_STREAM_LEVEL: u8 = vearth_core::cell::MAX_LEVEL;
 /// global resident-cell budget.
 pub const MAX_STREAM_LEVEL: u8 = STANDARD_MAX_STREAM_LEVEL + 1;
 /// Refinement budget per wanted-set computation.
-const MAX_WANTED: usize = 3600;
+const MAX_WANTED: usize = 4096;
 /// Cell plans that may acquire at once when every provider is async. Remote
 /// tiles can take seconds to first byte, so this follows the provider socket
 /// quotas (which still bound requests per origin), not CPU parallelism.
@@ -51,21 +51,46 @@ pub const ASYNC_ACQUISITION_CELLS: usize = 96;
 /// 2:1 neighbor relationship. The balanced cut still never exceeds
 /// `MAX_WANTED`.
 const BALANCE_RESERVE: usize = 256;
+/// Reserve leaves for visible far-horizon cells (`d in [18 km, 250 km]`,
+/// `L7..=L12`) so foreground street/mountain refinement never starves distant
+/// ridges and coastlines into L6/L7 cutoffs.
+const HORIZON_RING_RESERVE: usize = 384;
 /// Reallocate the existing leaf budget toward the view; do not increase the
 /// resident-cell envelope merely to improve LOD selection.
 const MAX_VIEW_WANTED: usize = MAX_WANTED;
 /// Extra field of view retained at useful quality so a small turn does not
 /// immediately expose the coarse background cut.
 const VIEW_GUARD_SCALE: f64 = 1.35;
-/// Keep guard cells close to visible quality (and within roughly one LOD)
-/// rather than starving the guard whenever the visible budget fills.
+/// Keep near guard cells close to visible quality while tapering distant
+/// off-screen guard weight across 6..25 km so far turn-guard rings do not
+/// compete with visible horizon silhouettes.
 const GUARD_REFINEMENT_WEIGHT: f64 = 0.75;
 /// Rugged visible terrain receives up to one extra quadtree level under the
-/// existing leaf budget. A neighboring cell inherits part of that preference
-/// so the LOD boundary falls outside the mountain silhouette rather than
-/// cutting straight through it.
+/// existing leaf budget (capped to L<=15 so L16+ foreground does not starve
+/// the horizon). A neighboring cell inherits part of that preference so the
+/// LOD boundary falls outside the mountain silhouette rather than cutting
+/// straight through it.
 const MOUNTAIN_EXTRA_LEVEL_FACTOR: f64 = 2.0;
 const MOUNTAIN_HALO_WEIGHT: f64 = 0.65;
+
+fn guard_refinement_weight(distance_m: f64) -> f64 {
+    GUARD_REFINEMENT_WEIGHT - 0.50 * smoothstep(6_000.0, 25_000.0, distance_m)
+}
+
+fn horizon_ring_target_level(distance_m: f64) -> Option<u8> {
+    if !(18_000.0..=250_000.0).contains(&distance_m) {
+        return None;
+    }
+    Some(if distance_m < 35_000.0 {
+        12
+    } else if distance_m < 70_000.0 {
+        11
+    } else if distance_m < 130_000.0 {
+        10
+    } else {
+        9
+    })
+}
 
 fn smoothstep(lo: f64, hi: f64, value: f64) -> f64 {
     let t = ((value - lo) / (hi - lo)).clamp(0.0, 1.0);
@@ -113,21 +138,21 @@ impl LodView {
     #[cfg(test)]
     fn lane(self, cam_ecef: DVec3, cell: CellId) -> ViewLane {
         let anchor = ellipsoid::surface_point_along(cell.center_dir());
-        self.lane_at_anchor(cam_ecef, cell, anchor)
+        self.lane_at_anchor(cam_ecef, cell, anchor, None)
     }
 
-    fn lane_at_anchor(self, cam_ecef: DVec3, cell: CellId, anchor: DVec3) -> ViewLane {
-        // Bound the same 0–9 km terrain volume used by the SSE distance
-        // estimate. Coarse cells deliberately get a large sphere so a child
-        // that might enter the frustum is never prematurely deprioritized.
-        let up = anchor.normalize();
-        let center = anchor + up * 4_500.0;
-        // Cube-sphere scale varies across a face; 0.75× is only the planar
-        // half-diagonal and can under-bound coarse edge cells. A conservative
-        // 1.1× span prevents terrain that reaches the real frustum from being
-        // mislabeled as coarse background (the source of dark vertical
-        // curtains at the view boundary).
-        let radius = (cell.size_m() * 1.1).hypot(4_500.0);
+    fn lane_at_anchor(
+        self,
+        cam_ecef: DVec3,
+        cell: CellId,
+        anchor: DVec3,
+        height_range: Option<(f64, f64)>,
+    ) -> ViewLane {
+        // Use the conservative padded content bound whenever a cell or ancestor
+        // terrain height range is known, avoiding the 0–9 km sphere inflating
+        // lowland/coastal cells behind the camera into the visible lane.
+        // Unknown terrain falls back to the 0–9 km global envelope.
+        let (center, radius) = Self::content_bound(cell, anchor, height_range);
         let view_center = self.world_to_view * (center - cam_ecef);
         if self.intersects(view_center, radius, 1.0) {
             ViewLane::Visible
@@ -182,15 +207,7 @@ impl LodView {
         anchor: DVec3,
         height_range: Option<(f64, f64)>,
     ) -> ViewLane {
-        let (center, radius) = Self::content_bound(cell, anchor, height_range);
-        let view_center = self.world_to_view * (center - cam_ecef);
-        if self.intersects(view_center, radius, 1.0) {
-            ViewLane::Visible
-        } else if self.intersects(view_center, radius, VIEW_GUARD_SCALE) {
-            ViewLane::Guard
-        } else {
-            ViewLane::Background
-        }
+        self.lane_at_anchor(cam_ecef, cell, anchor, height_range)
     }
 }
 
@@ -1146,6 +1163,7 @@ fn compute_wanted_with_measurement_cache<const CACHED: bool>(
         retained: bool,
         lane: ViewLane,
         landmark_level: Option<u8>,
+        horizon_ring_target: Option<u8>,
         cell: CellId,
     }
     impl PartialEq for Entry {
@@ -1154,6 +1172,7 @@ fn compute_wanted_with_measurement_cache<const CACHED: bool>(
                 && self.retained == other.retained
                 && self.lane == other.lane
                 && self.landmark_level == other.landmark_level
+                && self.horizon_ring_target == other.horizon_ring_target
                 && self.cell == other.cell
         }
     }
@@ -1177,10 +1196,8 @@ fn compute_wanted_with_measurement_cache<const CACHED: bool>(
 
     let locks = landmark_locks(cam_ecef, viewport_h, fov_y);
 
-    let height_range = |cell: CellId| {
-        padded_height_range_for(cell, terrain_metric_for(cell, metric_lookup))
-            .unwrap_or((-500.0, 1_500.0))
-    };
+    let known_height_range =
+        |cell: CellId| padded_height_range_for(cell, terrain_metric_for(cell, metric_lookup));
     // Evidence and camera state are immutable for one selection. Neighbor
     // halos repeatedly request the same source chains and spatial summaries;
     // balance and background merging also revisit already measured cells.
@@ -1225,27 +1242,27 @@ fn compute_wanted_with_measurement_cache<const CACHED: bool>(
         // Measure distance to the cell's known vertical content range so
         // aerial views do not collapse to horizontal distance.
         let up = anchor.normalize();
-        let (height_lo, height_hi) = height_range(cell);
+        let known_range = known_height_range(cell);
+        let (height_lo, height_hi) = known_range.unwrap_or((-500.0, 3_500.0));
         let alt_along = (cam_ecef - anchor).dot(up).clamp(height_lo, height_hi);
         let content = anchor + up * alt_along;
         let half_diag = cell.size_m() * 0.75;
         let d = ((cam_ecef - content).length() - half_diag).max(1.0);
         let base_px = lod::sample_screen_px(cell.sample_pitch_m(), d, viewport_h, fov_y);
         let lane = view.map_or(ViewLane::Legacy, |view| {
-            view.lane_at_anchor(cam_ecef, cell, anchor)
+            view.lane_at_anchor(cam_ecef, cell, anchor, known_range)
         });
-        // Spend the existing screen-error budget on mountain shape. Background
-        // terrain stays cheap; visible and turn-guard cells gain up to one
-        // extra level, with a softer one-cell halo around rugged metrics.
-        let px = if lane == ViewLane::Background {
+        // Spend the existing screen-error budget on mountain shape up to L15;
+        // taper back to 1.0 at L16+ so close mountains never starve far ridges.
+        let px = if lane == ViewLane::Background || cell.level > 15 {
             base_px
         } else {
             base_px * mountain_multiplier(cell)
         };
-        (px, lane, landmark_level(cell, &locks))
+        (px, d, lane, landmark_level(cell, &locks))
     };
     let measurement_cache = std::cell::RefCell::new(HashMap::new());
-    let measure = |cell: CellId| {
+    let measure_with_distance = |cell: CellId| {
         if CACHED && metric_lookup.is_some() {
             *measurement_cache
                 .borrow_mut()
@@ -1255,24 +1272,36 @@ fn compute_wanted_with_measurement_cache<const CACHED: bool>(
             measure_uncached(cell)
         }
     };
+    let measure = |cell: CellId| {
+        let (px, _, lane, landmark_level) = measure_with_distance(cell);
+        (px, lane, landmark_level)
+    };
 
     let horizon = lod::HorizonCuller::new(cam_ecef);
     let mut heap = std::collections::BinaryHeap::new();
     let seed = |cell: CellId, heap: &mut std::collections::BinaryHeap<Entry>| {
         if !horizon.culled(cell) {
-            let (px, lane, landmark_level) = measure(cell);
+            let (px, distance_m, lane, landmark_level) = measure_with_distance(cell);
             let retained = prev_split.contains(&cell);
             let forced_landmark = landmark_level.is_some_and(|target| cell.level < target);
+            let horizon_ring_target = (lane == ViewLane::Visible && (7..12).contains(&cell.level))
+                .then(|| horizon_ring_target_level(distance_m))
+                .flatten();
+            let weight = match lane {
+                ViewLane::Guard => guard_refinement_weight(distance_m),
+                _ => lane.refinement_weight(),
+            };
             heap.push(Entry {
                 px,
                 rank_px: if forced_landmark {
                     f64::INFINITY
                 } else {
-                    px * lane.refinement_weight()
+                    px * weight
                 },
                 retained,
                 lane,
                 landmark_level,
+                horizon_ring_target,
                 cell,
             });
         }
@@ -1290,6 +1319,14 @@ fn compute_wanted_with_measurement_cache<const CACHED: bool>(
         }
     }
 
+    let refinement_limit = max_wanted.saturating_sub(BALANCE_RESERVE);
+    let horizon_reserve = if view.is_some() && refinement_limit >= 1024 {
+        HORIZON_RING_RESERVE
+    } else {
+        0
+    };
+    let primary_limit = refinement_limit.saturating_sub(horizon_reserve);
+
     let mut out = Vec::new();
     let mut split = HashSet::new();
     let mut budget_saturated = false;
@@ -1299,6 +1336,7 @@ fn compute_wanted_with_measurement_cache<const CACHED: bool>(
         retained,
         lane,
         landmark_level,
+        horizon_ring_target,
         cell,
         ..
     }) = heap.pop()
@@ -1309,13 +1347,22 @@ fn compute_wanted_with_measurement_cache<const CACHED: bool>(
             TAU_PX
         };
         let forced_landmark = landmark_level.is_some_and(|target| cell.level < target);
+        let in_horizon_ring = horizon_ring_target.is_some_and(|target| cell.level < target);
         let splittable = if let Some(target) = landmark_level {
             cell.level < target
+        } else if in_horizon_ring {
+            true
         } else {
             px > tau && cell.level < STANDARD_MAX_STREAM_LEVEL
         };
-        let refinement_limit = max_wanted.saturating_sub(BALANCE_RESERVE);
-        if splittable && (forced_landmark || out.len() + heap.len() + 4 <= refinement_limit) {
+        let budget_allows = if forced_landmark {
+            true
+        } else if in_horizon_ring {
+            out.len() + heap.len() + 4 <= refinement_limit
+        } else {
+            out.len() + heap.len() + 4 <= primary_limit
+        };
+        if splittable && budget_allows {
             split.insert(cell);
             retained_splits += retained as usize;
             for ch in cell.children() {
@@ -6558,6 +6605,38 @@ mod tests {
             view.diagnostic_lane_at_anchor(eye, cell, anchor, known),
             ViewLane::Background,
         );
+        // The live selector itself must also use the known height envelope
+        // instead of the 0–9 km global sphere, keeping cells behind the camera
+        // out of the visible lane.
+        let flat_metric = |_c: CellId| Some(((-5.0, 50.0), 0.0, 55.0).into());
+        let (wanted, _, _) = compute_wanted_with_measurement_cache::<true>(
+            eye,
+            909.0,
+            camera.fov_y,
+            &HashSet::new(),
+            Some(&view),
+            Some(&flat_metric),
+            MAX_VIEW_WANTED,
+            true,
+        );
+        let covering = wanted
+            .iter()
+            .find(|w| {
+                let mut cur = Some(cell);
+                while let Some(c) = cur {
+                    if c == w.cell {
+                        return true;
+                    }
+                    cur = c.parent();
+                }
+                false
+            })
+            .expect("wanted cut must cover cell behind Amsterdam camera");
+        assert_eq!(
+            covering.lane,
+            ViewLane::Background,
+            "known flat terrain behind camera must stay in Background, got {covering:?}"
+        );
     }
 
     #[test]
@@ -7813,9 +7892,25 @@ mod tests {
             view_summary.2 <= TAU_PX * 2.7,
             "visible splittable terrain exceeds the guarded quality bound: {view_summary:?}"
         );
+        let near_guard: Vec<_> = wanted
+            .iter()
+            .filter(|wanted| {
+                wanted.cell.level < MAX_STREAM_LEVEL
+                    && wanted.lane == ViewLane::Guard
+                    && (eye - ellipsoid::surface_point_along(wanted.cell.center_dir())).length()
+                        < 6_000.0
+            })
+            .collect();
+        if !near_guard.is_empty() {
+            let near_guard_summary = summarize(near_guard);
+            assert!(
+                near_guard_summary.2 <= view_summary.2 * 1.5,
+                "near guard (< 6 km) must remain approximately one LOD behind visible terrain: visible {view_summary:?}, near_guard {near_guard_summary:?}"
+            );
+        }
         assert!(
-            guard_summary.2 <= view_summary.2 * 1.5,
-            "guard must remain approximately one LOD behind visible terrain: visible {view_summary:?}, guard {guard_summary:?}"
+            guard_summary.2 <= view_summary.2 * 4.2,
+            "distance-tapered guard must remain bounded by 0.25 weight: visible {view_summary:?}, guard {guard_summary:?}"
         );
 
         camera.heading = 3f64.to_radians();
@@ -7831,7 +7926,7 @@ mod tests {
                 .collect(),
         );
         assert!(
-            turned_from_guard.2 <= view_summary.2 * 1.5,
+            turned_from_guard.2 <= view_summary.2 * 4.2,
             "a small guarded turn exposes terrain too coarse for the prior view: visible {view_summary:?}, turned {turned_from_guard:?}"
         );
 
@@ -9272,6 +9367,7 @@ mod tests {
                 location_rad: None,
                 roof_shape: None,
                 use_kind: Default::default(),
+                landmark_role: Default::default(),
                 rings: vec![vec![
                     [-20.0, -20.0],
                     [20.0, -20.0],
@@ -9779,6 +9875,7 @@ mod tests {
                         location_rad: None,
                         roof_shape: None,
                         use_kind: Default::default(),
+                        landmark_role: Default::default(),
                         rings: vec![vec![
                             [-20.0, -20.0],
                             [20.0, -20.0],
@@ -11702,5 +11799,57 @@ mod tests {
         assert_eq!(draw.len(), 7, "3 children + 4 grandchildren: {draw:?}");
         assert!(!draw.contains(&parent));
         assert!(!draw.contains(&d));
+    }
+
+    #[test]
+    fn horizon_ring_reservation_and_guard_distance_taper_protect_distant_ridges() {
+        assert!((guard_refinement_weight(1_000.0) - 0.75).abs() < 1e-9);
+        assert!((guard_refinement_weight(6_000.0) - 0.75).abs() < 1e-9);
+        assert!(
+            guard_refinement_weight(15_000.0) > 0.35 && guard_refinement_weight(15_000.0) < 0.65
+        );
+        assert!((guard_refinement_weight(25_000.0) - 0.25).abs() < 1e-9);
+        assert!((guard_refinement_weight(80_000.0) - 0.25).abs() < 1e-9);
+
+        assert_eq!(horizon_ring_target_level(10_000.0), None);
+        assert_eq!(horizon_ring_target_level(25_000.0), Some(12));
+        assert_eq!(horizon_ring_target_level(50_000.0), Some(11));
+        assert_eq!(horizon_ring_target_level(100_000.0), Some(10));
+        assert_eq!(horizon_ring_target_level(180_000.0), Some(9));
+        assert_eq!(horizon_ring_target_level(300_000.0), None);
+
+        let camera = crate::camera::Camera {
+            lat: 45.9763f64.to_radians(),
+            lon: 7.6586f64.to_radians(),
+            alt_m: 1_800.0,
+            heading: 0.0,
+            pitch: 84f64.to_radians(),
+            fov_y: 55f64.to_radians(),
+            aspect: 16.0 / 9.0,
+        };
+        let eye = camera.eye_ecef();
+        let view = LodView::new(camera.view_rotation(), camera.fov_y, camera.aspect);
+        let (wanted, _) = compute_wanted_for_view(eye, 1_080.0, &view, &HashSet::new());
+        assert!(wanted.len() <= MAX_WANTED);
+        let horizon_cells: Vec<_> = wanted
+            .iter()
+            .filter(|w| {
+                if w.lane != ViewLane::Visible {
+                    return false;
+                }
+                let anchor = ellipsoid::surface_point_along(w.cell.center_dir());
+                let d = (eye - anchor).length();
+                (22_000.0..=160_000.0).contains(&d)
+            })
+            .collect();
+        assert!(
+            !horizon_cells.is_empty(),
+            "panoramic horizon view must contain visible horizon-ring cells"
+        );
+        let min_horizon_level = horizon_cells.iter().map(|w| w.cell.level).min().unwrap();
+        assert!(
+            min_horizon_level >= 9,
+            "horizon-ring reservation must prevent L6/L7 starvation: min level L{min_horizon_level}"
+        );
     }
 }

@@ -40,7 +40,7 @@ impl Candidates {
             data::ENTRIES
                 .iter()
                 .filter(|entry| {
-                    let radius = (cell_radius + entry.radius_m) / MEAN_RADIUS;
+                    let radius = (cell_radius + entry.radius_m + 96.0) / MEAN_RADIUS;
                     center.distance_squared(DVec3::from_array(entry.anchor)) <= radius * radius
                 })
                 .inspect(|entry| log::trace!("water catalog: {}", entry.name))
@@ -82,9 +82,42 @@ impl Candidates {
         }
         base
     }
+
+    pub(crate) fn has_saline(&self) -> bool {
+        self.0.iter().any(|entry| entry.is_saline())
+    }
+
+    /// Distance in metres outside the nearest saline/evaporite catalog lake
+    /// shoreline (`0.0` on or inside the catalog ring, `None` beyond `96 m`).
+    pub(crate) fn distance_to_saline_edge_m(&self, lat: f64, lon: f64) -> Option<f32> {
+        const SALINE_RIM_QUERY_M: f64 = 96.0;
+        if self.0.is_empty() {
+            return None;
+        }
+        let lat_deg = lat.to_degrees();
+        let lon_deg = lon.to_degrees();
+        let mut nearest = f64::INFINITY;
+        for entry in &self.0 {
+            if !entry.is_saline() {
+                continue;
+            }
+            let p = entry.project(lat_deg, lon_deg);
+            if let Some(dist) = entry.distance_outside_m(p, SALINE_RIM_QUERY_M) {
+                if dist == 0.0 {
+                    return Some(0.0);
+                }
+                nearest = nearest.min(dist);
+            }
+        }
+        nearest.is_finite().then_some(nearest as f32)
+    }
 }
 
 impl Entry {
+    fn is_saline(&self) -> bool {
+        self.body[0] > self.body[2]
+    }
+
     fn project(&self, lat: f64, lon: f64) -> [f64; 2] {
         [
             ((lon - self.origin_deg[1] + 180.0).rem_euclid(360.0) - 180.0)
@@ -93,16 +126,7 @@ impl Entry {
         ]
     }
 
-    fn weight(&self, p: [f64; 2]) -> f32 {
-        let reach = self.margin_m + self.fade_m;
-        if !p.into_iter().all(f64::is_finite)
-            || p[0] < self.bounds_m[0] - reach
-            || p[1] < self.bounds_m[1] - reach
-            || p[0] > self.bounds_m[2] + reach
-            || p[1] > self.bounds_m[3] + reach
-        {
-            return 0.0;
-        }
+    fn contains(&self, p: [f64; 2]) -> bool {
         let mut inside = false;
         for ring in self.rings {
             for (a, b) in ring
@@ -117,11 +141,10 @@ impl Entry {
                 }
             }
         }
-        if inside {
-            return 1.0;
-        }
-        // Most source-water vertices lie inside the mask. Only the sparse
-        // exterior fringe needs distance-to-edge work.
+        inside
+    }
+
+    fn nearest_edge_distance_squared(&self, p: [f64; 2]) -> f64 {
         let mut nearest_squared = f64::INFINITY;
         for ring in self.rings {
             for (a, b) in ring
@@ -141,6 +164,41 @@ impl Entry {
                 nearest_squared = nearest_squared.min(dx * dx + dy * dy);
             }
         }
+        nearest_squared
+    }
+
+    fn distance_outside_m(&self, p: [f64; 2], reach: f64) -> Option<f64> {
+        if !p.into_iter().all(f64::is_finite)
+            || p[0] < self.bounds_m[0] - reach
+            || p[1] < self.bounds_m[1] - reach
+            || p[0] > self.bounds_m[2] + reach
+            || p[1] > self.bounds_m[3] + reach
+        {
+            return None;
+        }
+        if self.contains(p) {
+            return Some(0.0);
+        }
+        let d2 = self.nearest_edge_distance_squared(p);
+        (d2 <= reach * reach).then(|| d2.sqrt())
+    }
+
+    fn weight(&self, p: [f64; 2]) -> f32 {
+        let reach = self.margin_m + self.fade_m;
+        if !p.into_iter().all(f64::is_finite)
+            || p[0] < self.bounds_m[0] - reach
+            || p[1] < self.bounds_m[1] - reach
+            || p[0] > self.bounds_m[2] + reach
+            || p[1] > self.bounds_m[3] + reach
+        {
+            return 0.0;
+        }
+        if self.contains(p) {
+            return 1.0;
+        }
+        // Most source-water vertices lie inside the mask. Only the sparse
+        // exterior fringe needs distance-to-edge work.
+        let nearest_squared = self.nearest_edge_distance_squared(p);
         // The dry-land margin absorbs source simplification differences.
         // A shared geographic fade prevents a color seam if a revised
         // shoreline extends beyond it. This never creates water geometry.
@@ -325,6 +383,44 @@ mod tests {
         }
         for (x, y) in [(-2.0, 3.0), (0.0, 0.0), (1.2, -0.5)] {
             assert!((noise(x - 1e-6, y) - noise(x + 1e-6, y)).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn saline_edge_distance_covers_pink_lakes_only_and_is_continuous() {
+        let all = Candidates(data::ENTRIES.iter().collect());
+        assert!(all.has_saline());
+        let hutt = &data::ENTRIES[0];
+        assert!(hutt.is_saline());
+        assert_eq!(
+            all.distance_to_saline_edge_m(
+                hutt.origin_deg[0].to_radians(),
+                hutt.origin_deg[1].to_radians(),
+            ),
+            Some(0.0)
+        );
+        // Step 15 m east of Hutt Lagoon's easternmost vertex.
+        let max_x = hutt.bounds_m[2];
+        let edge_y = hutt
+            .rings
+            .iter()
+            .flat_map(|ring| ring.iter())
+            .find(|p| p[0] == max_x)
+            .unwrap()[1];
+        let lat = (hutt.origin_deg[0] + edge_y / hutt.metres_per_degree[0]).to_radians();
+        let lon = (hutt.origin_deg[1] + (max_x + 15.0) / hutt.metres_per_degree[1]).to_radians();
+        let dist = all.distance_to_saline_edge_m(lat, lon).unwrap();
+        assert!((dist - 15.0).abs() < 0.2, "expected ~15 m, got {dist}");
+
+        // Indian Ocean beside Hutt Lagoon and non-saline glacial lakes stay None.
+        assert_eq!(
+            all.distance_to_saline_edge_m((-28.19_f64).to_radians(), 114.235_f64.to_radians()),
+            None
+        );
+        for entry in &data::ENTRIES[3..] {
+            assert!(!entry.is_saline(), "{}", entry.name);
+            let [lat, lon] = entry.origin_deg.map(f64::to_radians);
+            assert_eq!(all.distance_to_saline_edge_m(lat, lon), None);
         }
     }
 }

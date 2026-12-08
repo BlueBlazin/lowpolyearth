@@ -12,15 +12,9 @@ pub(crate) struct Targets {
     pub group: wgpu::BindGroup,
 }
 
-/// World sample count used when `VEARTH_WORLD_SAMPLES` is unset. Every
-/// sub-pixel triangle that covers a sample shades its pixel again, so dense
-/// distant geometry makes world shading cost grow with the sample count.
-#[cfg(not(target_arch = "wasm32"))]
-const DEFAULT_SAMPLES: u32 = 2;
-/// WebGPU offers only one or four samples, and four more than doubles the
-/// frame time of dense city views; browsers rely on the resolve's edge
-/// filter instead.
-#[cfg(target_arch = "wasm32")]
+/// World sample count used when `VEARTH_WORLD_SAMPLES` is unset. Single-sample
+/// rendering pairs with TAA/TAAU, `split_foliage_pass`, and two-pass GPU Hi-Z
+/// occlusion culling; `VEARTH_WORLD_SAMPLES=2|4` remains selectable for MSAA.
 const DEFAULT_SAMPLES: u32 = 1;
 
 /// Sample count requested through `VEARTH_WORLD_SAMPLES`.
@@ -181,6 +175,7 @@ impl WorldAa {
         encoder: &mut wgpu::CommandEncoder,
         targets: &Targets,
         output: &wgpu::TextureView,
+        timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("world multisample depth resolve"),
@@ -193,6 +188,7 @@ impl WorldAa {
                 }),
                 stencil_ops: None,
             }),
+            timestamp_writes,
             ..Default::default()
         });
         pass.set_pipeline(&self.depth_resolve);
@@ -206,11 +202,11 @@ mod tests {
     use super::samples_from;
 
     #[test]
-    fn two_samples_are_the_default_and_other_counts_remain_selectable() {
-        assert_eq!(samples_from(None), 2);
+    fn two_samples_is_the_native_default_and_other_counts_remain_selectable() {
+        assert_eq!(samples_from(None), super::DEFAULT_SAMPLES);
         assert_eq!(samples_from(Some("1")), 1);
         assert_eq!(samples_from(Some("2")), 2);
         assert_eq!(samples_from(Some("4")), 4);
-        assert_eq!(samples_from(Some("8")), 2);
+        assert_eq!(samples_from(Some("8")), super::DEFAULT_SAMPLES);
     }
 }

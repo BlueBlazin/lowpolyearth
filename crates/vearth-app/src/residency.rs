@@ -10,6 +10,19 @@ pub const DEFAULT_GPU_HARD_BYTES: usize = 1024 * 1024 * 1024;
 pub const DEFAULT_GPU_LOW_BYTES: usize = 920 * 1024 * 1024;
 pub const DEFAULT_EVICT_BYTES_PER_FRAME: usize = 8 * 1024 * 1024;
 pub const DEFAULT_EVICT_CELLS_PER_FRAME: usize = 64;
+/// Upper per-frame eviction limits under memory pressure (`resident_bytes >= hard_bytes`),
+/// closing the asymmetry against the 64 MiB/frame upload budget in dense cities.
+pub const MAX_PRESSURE_EVICT_BYTES_PER_FRAME: usize = 48 * 1024 * 1024;
+pub const MAX_PRESSURE_EVICT_CELLS_PER_FRAME: usize = 256;
+/// Minimum `hard_bytes` for automatic pressure scaling inside `eviction_plan`;
+/// smaller synthetic test budgets retain their exact caller-specified caps.
+const PRESSURE_SCALE_MIN_HARD_BYTES: usize = 256 * 1024 * 1024;
+
+/// Horizon-ring hysteresis lease duration (~3 s at 60 Hz) so distant visible
+/// rings do not churn on small camera pans.
+pub const HORIZON_RING_LEASE_FRAMES: u64 = 180;
+/// Coarse global coverage (L0..=L7) is permanently pinned, independently of leases.
+pub const PINNED_COARSE_LEVEL: u8 = 7;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LeaseKind {
@@ -17,6 +30,7 @@ pub enum LeaseKind {
     Transition,
     RequiredAncestor,
     Guard,
+    HorizonRing,
     Predicted,
     Destination,
 }
@@ -63,11 +77,20 @@ impl LeaseBook {
         );
     }
 
+    /// Protect a horizon-ring cell with a 180-frame hysteresis lease.
+    pub fn protect_horizon_ring(&mut self, cell: CellId, frame: u64) {
+        self.protect(
+            cell,
+            LeaseKind::HorizonRing,
+            frame.saturating_add(HORIZON_RING_LEASE_FRAMES),
+        );
+    }
+
     /// Mirror a completed resident insertion. Metadata replacement is idempotent;
     /// an existing prefetch or presentation lease survives removal and reinsertion.
     pub fn register_resident(&mut self, cell: CellId, frame: u64) {
         // Coarse global coverage is permanently pinned, independently of leases.
-        if cell.level <= 6 {
+        if cell.level <= PINNED_COARSE_LEVEL {
             return;
         }
         let key = CellKey::from(cell);
@@ -177,6 +200,44 @@ impl ResidencyBudget {
             evict_bytes_per_frame: self.evict_bytes_per_frame.max(1),
         }
     }
+
+    /// Computes the pressure-adaptive `(max_cells, max_bytes)` eviction budget
+    /// for one frame. At or below `low_bytes`, returns the base incremental
+    /// limits (`DEFAULT_EVICT_CELLS_PER_FRAME`, `evict_bytes_per_frame`). Above
+    /// `low_bytes`, scales smoothly up to `MAX_PRESSURE_EVICT_CELLS_PER_FRAME`
+    /// (256 cells) and up to `6x` `evict_bytes_per_frame` (capped at
+    /// `MAX_PRESSURE_EVICT_BYTES_PER_FRAME` = 48 MiB unless the base budget
+    /// already exceeds it), reaching the full pressure budget at `>= hard_bytes`.
+    pub fn effective_evict_budget(&self, resident_bytes: u64) -> (usize, u64) {
+        let budget = self.validated();
+        let base_cells = DEFAULT_EVICT_CELLS_PER_FRAME;
+        let base_bytes = budget.evict_bytes_per_frame as u64;
+        let low = budget.low_bytes as u64;
+        let hard = budget.hard_bytes as u64;
+        if resident_bytes <= low {
+            return (base_cells, base_bytes);
+        }
+        let max_cells = MAX_PRESSURE_EVICT_CELLS_PER_FRAME.max(base_cells);
+        let max_bytes = base_bytes
+            .saturating_mul(6)
+            .min(MAX_PRESSURE_EVICT_BYTES_PER_FRAME as u64)
+            .max(base_bytes);
+        if resident_bytes >= hard || hard <= low {
+            return (max_cells, max_bytes);
+        }
+        let t = ((resident_bytes - low) as f64 / (hard - low) as f64).clamp(0.0, 1.0);
+        let cells = base_cells + ((max_cells - base_cells) as f64 * t).round() as usize;
+        let bytes = base_bytes + ((max_bytes - base_bytes) as f64 * t).round() as u64;
+        (cells.min(max_cells), bytes.min(max_bytes))
+    }
+
+    /// Returns whether a GPU upload should be admitted under current memory
+    /// pressure. Cells required for the active cut are always admitted so
+    /// coverage never drops a hole; non-cut prefetch/speculative uploads are
+    /// throttled once resident memory reaches `hard_bytes`.
+    pub fn allows_upload(&self, resident_bytes: u64, required_for_cut: bool) -> bool {
+        required_for_cut || resident_bytes < self.validated().hard_bytes as u64
+    }
 }
 
 impl Default for ResidencyBudget {
@@ -216,31 +277,45 @@ pub fn eviction_plan(
         .iter()
         .map(|key| resident(CellId::from(*key)))
         .collect();
-    select_victims(candidates, resident_bytes, budget)
+    let (max_cells, max_bytes) = if budget.hard_bytes >= PRESSURE_SCALE_MIN_HARD_BYTES {
+        let (cells, bytes) = budget.effective_evict_budget(resident_bytes as u64);
+        (cells, bytes.min(usize::MAX as u64) as usize)
+    } else {
+        (DEFAULT_EVICT_CELLS_PER_FRAME, budget.evict_bytes_per_frame)
+    };
+    select_victims(
+        candidates,
+        resident_bytes,
+        budget.low_bytes,
+        max_cells,
+        max_bytes,
+    )
 }
 
 fn select_victims(
     mut candidates: Vec<ResidentCell>,
     resident_bytes: usize,
-    budget: ResidencyBudget,
+    low_bytes: usize,
+    max_cells: usize,
+    max_bytes: usize,
 ) -> Vec<CellId> {
-    let need_total = resident_bytes.saturating_sub(budget.low_bytes);
-    let frame_target = need_total.min(budget.evict_bytes_per_frame);
+    let need_total = resident_bytes.saturating_sub(low_bytes);
+    let frame_target = need_total.min(max_bytes);
     let victim_order = |a: &ResidentCell, b: &ResidentCell| {
         a.last_used_frame
             .cmp(&b.last_used_frame)
             .then_with(|| b.gpu_bytes.cmp(&a.gpu_bytes))
             .then_with(|| a.cell.cmp(&b.cell))
     };
-    if candidates.len() > DEFAULT_EVICT_CELLS_PER_FRAME {
-        candidates.select_nth_unstable_by(DEFAULT_EVICT_CELLS_PER_FRAME, victim_order);
-        candidates.truncate(DEFAULT_EVICT_CELLS_PER_FRAME);
+    if candidates.len() > max_cells {
+        candidates.select_nth_unstable_by(max_cells, victim_order);
+        candidates.truncate(max_cells);
     }
     candidates.sort_unstable_by(victim_order);
     let mut freed = 0usize;
     let mut victims = Vec::new();
     for candidate in candidates {
-        if freed >= frame_target || victims.len() >= DEFAULT_EVICT_CELLS_PER_FRAME {
+        if freed >= frame_target || victims.len() >= max_cells {
             break;
         }
         freed = freed.saturating_add(candidate.gpu_bytes);
@@ -268,7 +343,7 @@ fn reference_eviction_plan(
     let frame_target = need_total.min(budget.evict_bytes_per_frame);
     let mut candidates = Vec::new();
     for resident in residents {
-        let protected = resident.cell.level <= 6
+        let protected = resident.cell.level <= PINNED_COARSE_LEVEL
             || presented.contains(&resident.cell)
             || leases.is_protected(resident.cell, frame);
         if protected {
@@ -368,7 +443,7 @@ mod tests {
         let mut leases = LeaseBook::default();
         let plan = checked_plan(
             [ResidentCell {
-                cell: id(8, 0),
+                cell: id(9, 0),
                 gpu_bytes: 10,
                 last_used_frame: 0,
             }],
@@ -389,17 +464,17 @@ mod tests {
     fn eviction_is_incremental_lru_and_byte_bounded() {
         let residents = [
             ResidentCell {
-                cell: id(8, 1),
+                cell: id(9, 1),
                 gpu_bytes: 6,
                 last_used_frame: 1,
             },
             ResidentCell {
-                cell: id(8, 2),
+                cell: id(9, 2),
                 gpu_bytes: 6,
                 last_used_frame: 2,
             },
             ResidentCell {
-                cell: id(8, 3),
+                cell: id(9, 3),
                 gpu_bytes: 6,
                 last_used_frame: 3,
             },
@@ -417,27 +492,37 @@ mod tests {
                 evict_bytes_per_frame: 10,
             },
         );
-        assert_eq!(plan, vec![id(8, 1), id(8, 2)]);
+        assert_eq!(plan, vec![id(9, 1), id(9, 2)]);
     }
 
     #[test]
     fn presented_leased_and_coarse_cells_are_never_victims() {
-        let presented_cell = id(8, 1);
-        let leased_cell = id(8, 2);
-        let coarse_cell = id(6, 3);
-        let ordinary_cell = id(8, 4);
-        let residents =
-            [presented_cell, leased_cell, coarse_cell, ordinary_cell].map(|cell| ResidentCell {
-                cell,
-                gpu_bytes: 10,
-                last_used_frame: 0,
-            });
+        let presented_cell = id(9, 1);
+        let leased_cell = id(9, 2);
+        let coarse_cell_l6 = id(6, 3);
+        let coarse_cell_pinned = id(PINNED_COARSE_LEVEL, 3);
+        let horizon_cell = id(10, 5);
+        let ordinary_cell = id(9, 4);
+        let residents = [
+            presented_cell,
+            leased_cell,
+            coarse_cell_l6,
+            coarse_cell_pinned,
+            horizon_cell,
+            ordinary_cell,
+        ]
+        .map(|cell| ResidentCell {
+            cell,
+            gpu_bytes: 10,
+            last_used_frame: 0,
+        });
         let mut leases = LeaseBook::default();
         leases.protect(leased_cell, LeaseKind::Destination, 20);
+        leases.protect_horizon_ring(horizon_cell, 10);
         let presented = HashSet::from([presented_cell]);
         let plan = checked_plan(
             residents,
-            140,
+            160,
             10,
             &mut leases,
             &presented,
@@ -449,12 +534,20 @@ mod tests {
         );
         assert_eq!(plan, vec![ordinary_cell]);
         assert_eq!(leases.kind(leased_cell, 10), Some(LeaseKind::Destination));
-        assert_eq!(leases.protected_eviction_attempts(), 3);
+        assert_eq!(
+            leases.kind(horizon_cell, 10 + HORIZON_RING_LEASE_FRAMES),
+            Some(LeaseKind::HorizonRing)
+        );
+        assert_eq!(
+            leases.kind(horizon_cell, 10 + HORIZON_RING_LEASE_FRAMES + 1),
+            None
+        );
+        assert_eq!(leases.protected_eviction_attempts(), 5);
     }
 
     #[test]
     fn expired_lease_becomes_evictable() {
-        let cell = id(8, 1);
+        let cell = id(9, 1);
         let mut leases = LeaseBook::default();
         leases.protect(cell, LeaseKind::Guard, 5);
         let plan = checked_plan(
@@ -479,7 +572,7 @@ mod tests {
 
     #[test]
     fn expiry_deadline_preserves_inclusive_frames_and_renewals() {
-        let [a, b, c] = [id(8, 1), id(8, 2), id(8, 3)];
+        let [a, b, c] = [id(9, 1), id(9, 2), id(9, 3)];
         let mut leases = LeaseBook::default();
         leases.expire(u64::MAX);
         assert_eq!(leases.expiry_scans, 0);
@@ -530,7 +623,7 @@ mod tests {
 
     #[test]
     fn eligibility_tracks_registration_renewal_expiry_and_removal() {
-        let cell = id(8, 3);
+        let cell = id(9, 3);
         let key = CellKey::from(cell);
         let mut leases = LeaseBook::default();
         leases.protect(cell, LeaseKind::Destination, 8);
@@ -565,8 +658,8 @@ mod tests {
         leases.register_resident(cell, 31);
         leases.expire(31);
         assert!(leases.evictable.contains(&key));
-        leases.register_resident(id(6, 3), 31);
-        leases.protect(id(6, 3), LeaseKind::Presented, 31);
+        leases.register_resident(id(PINNED_COARSE_LEVEL, 3), 31);
+        leases.protect(id(PINNED_COARSE_LEVEL, 3), LeaseKind::Presented, 31);
         leases.expire(32);
         assert_eq!(leases.registered, HashSet::from([key]));
         assert_eq!(leases.evictable, HashSet::from([key]));
@@ -576,11 +669,11 @@ mod tests {
     fn protected_residency_needs_no_candidate_metadata_lookups() {
         let mut leases = LeaseBook::default();
         for i in 0..128 {
-            let cell = id(8, i);
+            let cell = id(9, i);
             leases.register_resident(cell, 7);
             leases.protect(cell, LeaseKind::Presented, 11);
         }
-        leases.register_resident(id(6, 0), 7);
+        leases.register_resident(id(PINNED_COARSE_LEVEL, 0), 7);
         let victims = eviction_plan(
             129,
             usize::MAX,
@@ -610,7 +703,7 @@ mod tests {
     #[test]
     fn eligibility_preserves_zero_byte_order_and_oversize_progress() {
         let zeroes = (0..130).map(|i| ResidentCell {
-            cell: id(8, i),
+            cell: id(9, i),
             gpu_bytes: 0,
             last_used_frame: 0,
         });
@@ -626,9 +719,9 @@ mod tests {
                 evict_bytes_per_frame: 10,
             },
         );
-        assert_eq!(plan, (0..64).map(|i| id(8, i)).collect::<Vec<_>>());
+        assert_eq!(plan, (0..64).map(|i| id(9, i)).collect::<Vec<_>>());
         let residents = [8, 9, 7].map(|i| ResidentCell {
-            cell: id(8, i),
+            cell: id(9, i),
             gpu_bytes: if i == 7 { 1000 } else { 2000 },
             last_used_frame: 0,
         });
@@ -645,7 +738,7 @@ mod tests {
                     evict_bytes_per_frame: 10,
                 },
             ),
-            [id(8, 8)]
+            [id(9, 8)]
         );
     }
 
@@ -666,6 +759,7 @@ mod tests {
             LeaseKind::Transition,
             LeaseKind::RequiredAncestor,
             LeaseKind::Guard,
+            LeaseKind::HorizonRing,
             LeaseKind::Predicted,
             LeaseKind::Destination,
         ];
@@ -677,7 +771,7 @@ mod tests {
             }
             for _ in 0..12 {
                 let random = next();
-                let level = 6 + ((random >> 9) % 5) as u8;
+                let level = 7 + ((random >> 9) % 5) as u8;
                 let cell = id(level, ((random >> 20) % 64) as u32);
                 match random % 7 {
                     0 | 1 => {
@@ -762,7 +856,9 @@ mod tests {
             let expected_eligible: HashSet<_> = residents
                 .keys()
                 .copied()
-                .filter(|cell| cell.level > 6 && !reference.is_protected(*cell, frame))
+                .filter(|cell| {
+                    cell.level > PINNED_COARSE_LEVEL && !reference.is_protected(*cell, frame)
+                })
                 .map(CellKey::from)
                 .collect();
             assert_eq!(indexed.evictable, expected_eligible, "frame {frame}");
@@ -792,10 +888,124 @@ mod tests {
                 residents
                     .keys()
                     .copied()
-                    .filter(|cell| cell.level > 6)
+                    .filter(|cell| cell.level > PINNED_COARSE_LEVEL)
                     .map(CellKey::from)
                     .collect()
             );
         }
+    }
+
+    #[test]
+    fn pressure_adaptive_eviction_budget_scales_smoothly_to_48_mib() {
+        let budget = ResidencyBudget::default();
+        let low = budget.low_bytes as u64;
+        let hard = budget.hard_bytes as u64;
+
+        assert_eq!(
+            budget.effective_evict_budget(0),
+            (
+                DEFAULT_EVICT_CELLS_PER_FRAME,
+                DEFAULT_EVICT_BYTES_PER_FRAME as u64
+            )
+        );
+        assert_eq!(
+            budget.effective_evict_budget(low),
+            (
+                DEFAULT_EVICT_CELLS_PER_FRAME,
+                DEFAULT_EVICT_BYTES_PER_FRAME as u64
+            )
+        );
+
+        let mid = low + (hard - low) / 2;
+        let (mid_cells, mid_bytes) = budget.effective_evict_budget(mid);
+        assert_eq!(mid_cells, 160);
+        assert_eq!(mid_bytes, 28 * 1024 * 1024);
+
+        assert_eq!(
+            budget.effective_evict_budget(hard),
+            (
+                MAX_PRESSURE_EVICT_CELLS_PER_FRAME,
+                MAX_PRESSURE_EVICT_BYTES_PER_FRAME as u64
+            )
+        );
+        assert_eq!(
+            budget.effective_evict_budget(hard + 512 * 1024 * 1024),
+            (
+                MAX_PRESSURE_EVICT_CELLS_PER_FRAME,
+                MAX_PRESSURE_EVICT_BYTES_PER_FRAME as u64
+            )
+        );
+    }
+
+    #[test]
+    fn upload_backpressure_throttles_speculative_uploads_at_hard_cap() {
+        let budget = ResidencyBudget::default();
+        let hard = budget.hard_bytes as u64;
+
+        assert!(budget.allows_upload(hard - 1, false));
+        assert!(budget.allows_upload(hard - 1, true));
+        assert!(!budget.allows_upload(hard, false));
+        assert!(budget.allows_upload(hard, true));
+        assert!(!budget.allows_upload(hard + 256 * 1024 * 1024, false));
+        assert!(budget.allows_upload(hard + 256 * 1024 * 1024, true));
+    }
+
+    #[test]
+    fn eviction_plan_scales_to_pressure_budget_above_hard_cap() {
+        let budget = ResidencyBudget::default();
+        let mut leases = LeaseBook::default();
+        let mut residents = HashMap::new();
+        // 300 unleased cells of 512 KiB each (150 MiB total evictable).
+        for i in 0..300u32 {
+            let cell = id(15, i);
+            leases.register_resident(cell, 100);
+            residents.insert(
+                cell,
+                ResidentCell {
+                    cell,
+                    gpu_bytes: 512 * 1024,
+                    last_used_frame: u64::from(i),
+                },
+            );
+        }
+        // Overshoot hard cap by 64 MiB (1088 MiB resident, 168 MiB above low_bytes).
+        let resident_bytes = budget.hard_bytes + 64 * 1024 * 1024;
+        let victims = eviction_plan(
+            residents.len(),
+            resident_bytes,
+            100,
+            &mut leases,
+            budget,
+            |cell| residents[&cell],
+        );
+        // At 512 KiB/cell, 48 MiB target takes exactly 96 cells (well above legacy 8 MiB / 16 cells).
+        assert_eq!(victims.len(), 96);
+        let freed: usize = victims.iter().map(|c| residents[c].gpu_bytes).sum();
+        assert_eq!(freed, MAX_PRESSURE_EVICT_BYTES_PER_FRAME);
+
+        // Also verify the 256-cell cap when cells are smaller (128 KiB each).
+        let mut small_leases = LeaseBook::default();
+        let mut small_residents = HashMap::new();
+        for i in 0..320u32 {
+            let cell = id(15, i);
+            small_leases.register_resident(cell, 100);
+            small_residents.insert(
+                cell,
+                ResidentCell {
+                    cell,
+                    gpu_bytes: 128 * 1024,
+                    last_used_frame: u64::from(i),
+                },
+            );
+        }
+        let small_victims = eviction_plan(
+            small_residents.len(),
+            resident_bytes,
+            100,
+            &mut small_leases,
+            budget,
+            |cell| small_residents[&cell],
+        );
+        assert_eq!(small_victims.len(), MAX_PRESSURE_EVICT_CELLS_PER_FRAME);
     }
 }

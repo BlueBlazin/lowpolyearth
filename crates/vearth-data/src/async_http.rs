@@ -585,14 +585,21 @@ fn http_client(timeout: Duration) -> Client {
     TLS_PROVIDER.get_or_init(|| {
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
-    reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .timeout(timeout)
         .user_agent(concat!("vearth/", env!("CARGO_PKG_VERSION")))
         .pool_idle_timeout(POOL_IDLE_TIMEOUT)
         .pool_max_idle_per_host(IDLE_CONNECTIONS_PER_HOST)
-        .tcp_keepalive(TCP_KEEPALIVE)
-        .build()
-        .expect("vearth reqwest client")
+        .tcp_keepalive(TCP_KEEPALIVE);
+    if let Ok(path) = std::env::var("SSL_CERT_FILE")
+        && let Ok(pem) = std::fs::read(&path)
+        && let Ok(certs) = reqwest::Certificate::from_pem_bundle(&pem)
+    {
+        for cert in certs {
+            builder = builder.add_root_certificate(cert);
+        }
+    }
+    builder.build().expect("vearth reqwest client")
 }
 
 struct ReactorFuture {

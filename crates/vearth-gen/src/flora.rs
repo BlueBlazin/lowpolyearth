@@ -282,6 +282,11 @@ pub fn select_cultivation_calendar(
         PerennialVineyard, TemperateSummer, TropicalMultiCycle,
     };
     if curated_style != 0 {
+        if let Some(id) = FlowerDestinationId::from_u8(curated_style)
+            && flower_destination(id).calendar.is_dual_season()
+        {
+            return TropicalMultiCycle;
+        }
         return CuratedBloom;
     }
     match archetype {
@@ -1383,6 +1388,11 @@ pub fn curated_local_phase_shift(destination: &FlowerDestination) -> f32 {
 }
 
 pub fn curated_phenology_offset(destination: &FlowerDestination) -> u8 {
+    if destination.calendar.is_dual_season() {
+        // Aligns `TropicalMultiCycle` (`offset = -0.025`) to peak in both
+        // Spring (April Nemophila) and Autumn (Sept-Oct Kochia).
+        return 0;
+    }
     (((curated_local_phase_shift(destination) / 0.5 + 1.0) * 127.5).round() as i32).clamp(0, 255)
         as u8
 }
@@ -2696,6 +2706,45 @@ mod tests {
             assert!(in_season.bloom > 0.95, "{}", destination.name);
             assert!(out_of_season.bloom < 0.05, "{}", destination.name);
         }
+
+        // Hitachi Seaside Park blooms in BOTH Spring (April-May Nemophila)
+        // and Autumn (Sept-Oct Kochia), staying dormant in mid-winter & mid-summer.
+        let hitachi = flower_destination(FlowerDestinationId::HitachiSeasidePark);
+        let calendar = select_cultivation_calendar(
+            curated_archetype(hitachi),
+            CropEnvironment {
+                lat_deg: 36.40,
+                lon_deg: 140.59,
+                temp_c: 15.0,
+                elevation_m: 35.0,
+                slope_rad: 0.04,
+                relief_m: 12.0,
+                aridity: 0.22,
+                precipitation_mm_day: 3.5,
+                humidity: 0.74,
+                near_water: true,
+            },
+            hitachi.id as u8,
+        );
+        let encoded = curated_phenology_offset(hitachi);
+        let spring = flora_season_state(
+            calendar,
+            encoded,
+            season_inputs(0.28, 0.28, 16.0, 0.74, 0.0, 0.0),
+        );
+        let autumn = flora_season_state(
+            calendar,
+            encoded,
+            season_inputs(0.76, 0.76, 18.0, 0.74, 0.0, 0.0),
+        );
+        let winter = flora_season_state(
+            calendar,
+            encoded,
+            season_inputs(0.04, 0.04, 6.0, 0.70, 0.0, 0.0),
+        );
+        assert!(spring.bloom > 0.80, "Hitachi spring: {spring:?}");
+        assert!(autumn.bloom > 0.80, "Hitachi autumn: {autumn:?}");
+        assert!(winter.bloom < 0.05, "Hitachi winter: {winter:?}");
     }
 
     #[test]

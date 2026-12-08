@@ -61,6 +61,7 @@ impl VectorSource for Features {
                             min_height_m: 0.0,
                             seed,
                             kind: BuildingKind::Building,
+                            landmark_role: Default::default(),
                         });
                         if seed % 13 == 0 {
                             pack.buildings.push(Building {
@@ -72,6 +73,7 @@ impl VectorSource for Features {
                                 min_height_m: 12.0,
                                 seed: seed + 10_000,
                                 kind: BuildingKind::Building,
+                                landmark_role: Default::default(),
                             });
                         }
                     }

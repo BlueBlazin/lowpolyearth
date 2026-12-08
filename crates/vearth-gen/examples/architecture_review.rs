@@ -13,7 +13,7 @@ fn main() {
             let y = 4.0 * (0.85 + ((seed / 3) % 3) as f32 * 0.25);
             let height = 5.0 + (seed % 4) as f32 * 2.5;
             let building = Building { location_rad: Some([location.0, location.1]),
-                roof_shape: None, use_kind: BuildingUse::Unknown,
+                roof_shape: None, use_kind: BuildingUse::Unknown, landmark_role: Default::default(),
                 rings: vec![vec![[-x, -y], [x, -y], [x, y], [-x, y]]],
                 height_m: height, min_height_m: 0.0, seed, kind: BuildingKind::Building };
             let shape = TallBuildingShape { area_m2: 4.0*x*y, aspect: x.max(y)/x.min(y),

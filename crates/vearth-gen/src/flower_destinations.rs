@@ -8,7 +8,7 @@ use std::f64::consts::PI;
 use vearth_core::ellipsoid::MEAN_RADIUS;
 
 pub const FLOWER_DESTINATION_REGISTRY_VERSION: u16 = 1;
-pub const FLOWER_DESTINATION_COUNT: usize = 30;
+pub const FLOWER_DESTINATION_COUNT: usize = 35;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
@@ -43,6 +43,11 @@ pub enum FlowerDestinationId {
     LakeTekapo,
     MountRainierParadise,
     AtacamaDesert,
+    FujiShibazakura,
+    HitsujiyamaPark,
+    AndalusiaSunflowers,
+    ValDorciaSunflowers,
+    HallerbosBluebells,
 }
 
 impl FlowerDestinationId {
@@ -78,6 +83,11 @@ impl FlowerDestinationId {
             28 => Self::LakeTekapo,
             29 => Self::MountRainierParadise,
             30 => Self::AtacamaDesert,
+            31 => Self::FujiShibazakura,
+            32 => Self::HitsujiyamaPark,
+            33 => Self::AndalusiaSunflowers,
+            34 => Self::ValDorciaSunflowers,
+            35 => Self::HallerbosBluebells,
             _ => return None,
         })
     }
@@ -128,11 +138,14 @@ impl SurfaceMask {
     pub const GARDEN: Self = Self(1 << 1);
     pub const MEADOW: Self = Self(1 << 2);
     pub const NATURAL_GRASS: Self = Self(1 << 3);
+    pub const FOREST: Self = Self(1 << 4);
     pub const GARDEN_GRASS: Self = Self(Self::GARDEN.0 | Self::NATURAL_GRASS.0);
     pub const FARMLAND_MEADOW: Self = Self(Self::FARMLAND.0 | Self::MEADOW.0);
     pub const MEADOW_GRASS: Self = Self(Self::MEADOW.0 | Self::NATURAL_GRASS.0);
     pub const GARDEN_MEADOW_GRASS: Self =
         Self(Self::GARDEN.0 | Self::MEADOW.0 | Self::NATURAL_GRASS.0);
+    pub const WOODLAND_MEADOW: Self =
+        Self(Self::GARDEN.0 | Self::MEADOW.0 | Self::NATURAL_GRASS.0 | Self::FOREST.0);
     pub const FLOWERING_LAND: Self =
         Self(Self::FARMLAND.0 | Self::GARDEN.0 | Self::MEADOW.0 | Self::NATURAL_GRASS.0);
 
@@ -155,11 +168,37 @@ pub struct Rgb8(pub u8, pub u8, pub u8);
 pub struct CuratedBloomCalendar {
     pub start_month: u8,
     pub end_month: u8,
+    pub secondary_start_month: Option<u8>,
+    pub secondary_end_month: Option<u8>,
     pub moisture_gated: bool,
     pub snowmelt_gated: bool,
 }
 
 impl CuratedBloomCalendar {
+    pub const fn is_dual_season(self) -> bool {
+        self.secondary_start_month.is_some() && self.secondary_end_month.is_some()
+    }
+
+    pub const fn blooms_in_month(self, month: u8) -> bool {
+        if month < 1 || month > 12 {
+            return false;
+        }
+        const fn in_range(month: u8, start: u8, end: u8) -> bool {
+            if start <= end {
+                month >= start && month <= end
+            } else {
+                month >= start || month <= end
+            }
+        }
+        if in_range(month, self.start_month, self.end_month) {
+            return true;
+        }
+        if let (Some(s2), Some(e2)) = (self.secondary_start_month, self.secondary_end_month) {
+            return in_range(month, s2, e2);
+        }
+        false
+    }
+
     pub fn local_peak_phase(self, southern_hemisphere: bool) -> f32 {
         let start = (f32::from(self.start_month.clamp(1, 12)) - 0.5) / 12.0;
         let end = (f32::from(self.end_month.clamp(1, 12)) - 0.5) / 12.0;
@@ -193,6 +232,23 @@ const fn bloom(start_month: u8, end_month: u8) -> CuratedBloomCalendar {
     CuratedBloomCalendar {
         start_month,
         end_month,
+        secondary_start_month: None,
+        secondary_end_month: None,
+        moisture_gated: false,
+        snowmelt_gated: false,
+    }
+}
+const fn dual_bloom(
+    start_month: u8,
+    end_month: u8,
+    secondary_start_month: u8,
+    secondary_end_month: u8,
+) -> CuratedBloomCalendar {
+    CuratedBloomCalendar {
+        start_month,
+        end_month,
+        secondary_start_month: Some(secondary_start_month),
+        secondary_end_month: Some(secondary_end_month),
         moisture_gated: false,
         snowmelt_gated: false,
     }
@@ -201,6 +257,8 @@ const fn wet(start_month: u8, end_month: u8) -> CuratedBloomCalendar {
     CuratedBloomCalendar {
         start_month,
         end_month,
+        secondary_start_month: None,
+        secondary_end_month: None,
         moisture_gated: true,
         snowmelt_gated: false,
     }
@@ -209,6 +267,8 @@ const fn snowmelt(start_month: u8, end_month: u8) -> CuratedBloomCalendar {
     CuratedBloomCalendar {
         start_month,
         end_month,
+        secondary_start_month: None,
+        secondary_end_month: None,
         moisture_gated: true,
         snowmelt_gated: true,
     }
@@ -311,9 +371,9 @@ pub static FLOWER_DESTINATIONS: [FlowerDestination; FLOWER_DESTINATION_COUNT] = 
         42.0,
         244,
         [rgb(80, 145, 225), rgb(225, 50, 45), rgb(245, 230, 205)],
-        bloom(4, 5),
+        dual_bloom(4, 5, 9, 10),
         240,
-        "Hitachi Seaside Park official English flower calendar and park map"
+        "Hitachi Seaside Park official English flower calendar (April-May Nemophila and Sept-Oct Kochia)"
     ),
     destination!(
         AshikagaFlowerPark,
@@ -749,6 +809,86 @@ pub static FLOWER_DESTINATIONS: [FlowerDestination; FLOWER_DESTINATION_COUNT] = 
         60,
         "Chile CONAF and SERNATUR official desierto florido extent and rainfall guidance"
     ),
+    destination!(
+        FujiShibazakura,
+        "Fuji Shibazakura Festival, Motosuko",
+        "Japan",
+        circle!(35.4425, 138.5878, 550.0),
+        ExactSite,
+        SurfaceMask::GARDEN_MEADOW_GRASS,
+        BroadColorBlocks,
+        14.0,
+        22.0,
+        252,
+        [rgb(232, 46, 138), rgb(246, 126, 182), rgb(248, 240, 246)],
+        bloom(4, 5),
+        248,
+        "Fuji Motosuko Resort official Fuji Shibazakura Festival map and bloom calendar"
+    ),
+    destination!(
+        HitsujiyamaPark,
+        "Hitsujiyama Park Shibazakura Hill, Chichibu",
+        "Japan",
+        circle!(35.9896, 139.0886, 480.0),
+        ExactSite,
+        SurfaceMask::GARDEN_MEADOW_GRASS,
+        BroadColorBlocks,
+        24.0,
+        18.0,
+        250,
+        [rgb(236, 86, 156), rgb(174, 132, 226), rgb(248, 242, 248)],
+        bloom(4, 5),
+        248,
+        "Chichibu City official Hitsujiyama Park Shibazakura Hill guide and season calendar"
+    ),
+    destination!(
+        AndalusiaSunflowers,
+        "Andalusia sunflower plains, Carmona",
+        "Spain",
+        circle!(37.4712, -5.6410, 24000.0),
+        MappedFieldOverride,
+        SurfaceMask::FARMLAND,
+        BroadColorBlocks,
+        16.0,
+        46.0,
+        242,
+        [rgb(248, 198, 24), rgb(238, 168, 18), rgb(252, 222, 62)],
+        bloom(6, 7),
+        145,
+        "Andalucia regional tourism official Carmona sunflower plains bloom guidance"
+    ),
+    destination!(
+        ValDorciaSunflowers,
+        "Val d'Orcia sunflower hills, Tuscany",
+        "Italy",
+        circle!(43.0630, 11.6180, 18000.0),
+        MappedFieldOverride,
+        SurfaceMask::FARMLAND,
+        BroadColorBlocks,
+        28.0,
+        42.0,
+        236,
+        [rgb(242, 184, 22), rgb(228, 152, 18), rgb(250, 212, 58)],
+        bloom(6, 7),
+        145,
+        "Tuscany official Val d'Orcia agricultural landscape and summer sunflower season guide"
+    ),
+    destination!(
+        HallerbosBluebells,
+        "Hallerbos Bluebell Forest, Halle",
+        "Belgium",
+        circle!(50.7068, 4.2896, 2200.0),
+        ExactSite,
+        SurfaceMask::WOODLAND_MEADOW,
+        DenseNaturalMosaic,
+        0.0,
+        26.0,
+        228,
+        [rgb(96, 78, 224), rgb(134, 96, 236), rgb(74, 62, 198)],
+        bloom(4, 5),
+        235,
+        "Agentschap voor Natuur en Bos official Hallerbos hyacinth festival map and bloom window"
+    ),
 ];
 
 pub fn flower_destination(id: FlowerDestinationId) -> &'static FlowerDestination {
@@ -882,16 +1022,42 @@ mod tests {
     }
 
     #[test]
-    fn registry_v1_has_thirty_unique_complete_entries() {
+    fn registry_v1_has_thirty_five_unique_complete_entries() {
         assert_eq!(FLOWER_DESTINATION_REGISTRY_VERSION, 1);
-        assert_eq!(FLOWER_DESTINATIONS.len(), 30);
+        assert_eq!(FLOWER_DESTINATIONS.len(), 35);
         for (index, entry) in FLOWER_DESTINATIONS.iter().enumerate() {
             assert_eq!(entry.id as usize, index + 1);
+            assert_eq!(
+                FlowerDestinationId::from_u8((index + 1) as u8),
+                Some(entry.id)
+            );
             assert!(!entry.name.is_empty() && !entry.source_note.is_empty());
             assert!((1..=12).contains(&entry.calendar.start_month));
             assert!((1..=12).contains(&entry.calendar.end_month));
+            if let Some(m) = entry.calendar.secondary_start_month {
+                assert!((1..=12).contains(&m));
+            }
+            if let Some(m) = entry.calendar.secondary_end_month {
+                assert!((1..=12).contains(&m));
+            }
             assert!(entry.density > 0 && entry.strip_width_m > 0.0);
         }
+        let hitachi = flower_destination(FlowerDestinationId::HitachiSeasidePark);
+        assert!(hitachi.calendar.is_dual_season());
+        for month in [4, 5, 9, 10] {
+            assert!(
+                hitachi.calendar.blooms_in_month(month),
+                "Hitachi must bloom in month {month}"
+            );
+        }
+        for month in [1, 7, 12] {
+            assert!(!hitachi.calendar.blooms_in_month(month));
+        }
+        assert_eq!(FlowerDestinationId::FujiShibazakura as u8, 31);
+        assert_eq!(FlowerDestinationId::HitsujiyamaPark as u8, 32);
+        assert_eq!(FlowerDestinationId::AndalusiaSunflowers as u8, 33);
+        assert_eq!(FlowerDestinationId::ValDorciaSunflowers as u8, 34);
+        assert_eq!(FlowerDestinationId::HallerbosBluebells as u8, 35);
     }
 
     #[test]

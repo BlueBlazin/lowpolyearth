@@ -124,6 +124,12 @@ pub(super) fn append(
             tint: f.color,
         };
         let projecting = f.design == 3;
+        let light_variant = match f.design {
+            0 => 1,
+            1..=3 => 2,
+            4 => 3,
+            _ => 0,
+        };
         let mut panel = if projecting {
             Panel {
                 projection,
@@ -132,6 +138,7 @@ pub(super) fn append(
                 tangent: normal,
                 normal: tangent,
                 bottom,
+                light_variant,
             }
         } else {
             Panel {
@@ -141,6 +148,7 @@ pub(super) fn append(
                 tangent,
                 normal,
                 bottom,
+                light_variant,
             }
         };
         if f.design == 4 {
@@ -239,6 +247,7 @@ struct Panel<'a, 'b> {
     tangent: DVec2,
     normal: DVec2,
     bottom: f64,
+    light_variant: u8,
 }
 impl Panel<'_, '_> {
     fn point(&self, x: f64, y: f64, depth: f64) -> DVec3 {
@@ -260,7 +269,11 @@ impl Panel<'_, '_> {
         {
             points.reverse();
         }
+        let first = self.mesh.vertices.len();
         emit_quad(self.mesh, points, appearance, false);
+        if appearance.material == crate::material::CITY_LIGHT && self.light_variant != 0 {
+            super::apply_finish_variant(&mut self.mesh.vertices[first..], self.light_variant);
+        }
     }
     fn rect(&mut self, x0: f64, y0: f64, x1: f64, y1: f64, d: f64, a: SurfaceAppearance) {
         self.face([[x0, y0, d], [x1, y0, d], [x1, y1, d], [x0, y1, d]], a);
@@ -332,11 +345,23 @@ mod tests {
                 mesh
             };
             let mesh = generate(fixture.seed, &boundary);
+            let expected_variant = match design {
+                0 => 1,
+                1..=3 => 2,
+                4 => 3,
+                _ => 0,
+            };
+            let light_verts: Vec<_> = mesh
+                .vertices
+                .iter()
+                .filter(|v| (v.face_ao >> 5) & 255 == u32::from(crate::material::CITY_LIGHT))
+                .collect();
+            assert!(!light_verts.is_empty(), "design {design} emits no light");
             assert!(
-                mesh.vertices
+                light_verts
                     .iter()
-                    .any(|v| (v.face_ao >> 5) & 255 == u32::from(crate::material::CITY_LIGHT)),
-                "design {design} emits no light"
+                    .all(|v| ((v.face_ao >> 13) & 3) == expected_variant),
+                "design {design} must encode CITY_LIGHT variant {expected_variant}"
             );
             assert!(
                 mesh.vertices
@@ -441,6 +466,7 @@ mod tests {
                     location_rad: None,
                     roof_shape: None,
                     use_kind: Default::default(),
+                    landmark_role: Default::default(),
                     rings: vec![ring],
                     height_m: 200.0,
                     min_height_m: 0.0,

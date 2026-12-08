@@ -21,11 +21,31 @@ struct PostSettings {
     flags: vec4<u32>,
 };
 
+struct LookDev {
+    sun_color_intensity: vec4<f32>,
+    sky_zenith: vec4<f32>,
+    sky_mid: vec4<f32>,
+    sky_horizon_sun: vec4<f32>,
+    sky_horizon_away: vec4<f32>,
+    sky_glow: vec4<f32>,
+    fog_sun: vec4<f32>,
+    fog_away: vec4<f32>,
+    hemi_sky: vec4<f32>,
+    hemi_ground: vec4<f32>,
+    bounce_color: vec4<f32>,
+    cloud_lit: vec4<f32>,
+    cloud_shade: vec4<f32>,
+    grade_lift: vec4<f32>,
+    grade_gain: vec4<f32>,
+};
+
 @group(0) @binding(0) var<uniform> g: Globals;
+@group(0) @binding(7) var<uniform> ld: LookDev;
 @group(1) @binding(0) var hdr_tex: texture_2d<f32>;
 @group(1) @binding(1) var grade_lut: texture_3d<f32>;
 @group(1) @binding(2) var grade_sampler: sampler;
 @group(1) @binding(3) var scene_depth: texture_depth_2d;
+@group(1) @binding(4) var bloom_tex: texture_2d<f32>;
 @group(2) @binding(0) var<uniform> post: PostSettings;
 
 struct VsOut {
@@ -43,23 +63,32 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
     return out;
 }
 
-fn filmic_curve(color: vec3<f32>) -> vec3<f32> {
-    let a = 2.51;
-    let b = 0.03;
-    let c = 2.43;
-    let d = 0.59;
-    let e = 0.14;
-    return clamp((color * (a * color + b)) /
-        (color * (c * color + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
+// Exact True-Matrix ACES Filmic (Rec.709 -> AP1 -> Stephen Hill RRT+ODT fit -> Rec.709).
+// Pre-dividing by 0.6 matches standard sRGB/Three.js ACES midtone exposure
+// calibration while naturally rolling off bright sunlit emitters and preserving
+// crisp sky/foliage/snow hue integrity.
+fn aces_rrt_and_odt_fit(v: vec3<f32>) -> vec3<f32> {
+    let a = v * (v + 0.0245786) - 0.000090537;
+    let b = v * (0.983729 * v + 0.4329510) + 0.238081;
+    return a / b;
 }
 
 fn filmic_aces(color: vec3<f32>) -> vec3<f32> {
-    let mapped = filmic_curve(color);
-    let peak = max(color.r, max(color.g, color.b));
-    // A shared highlight gain retains pigment hue as the brightest channel
-    // enters the shoulder. Neutral highlights and the dark toe stay unchanged.
-    let highlight = color * (max(mapped.r, max(mapped.g, mapped.b)) / max(peak, 1e-5));
-    return mix(mapped, highlight, 0.65 * smoothstep(0.25, 0.90, peak));
+    let m_in = mat3x3<f32>(
+        vec3<f32>(0.59719, 0.07600, 0.02840),
+        vec3<f32>(0.35458, 0.90834, 0.13383),
+        vec3<f32>(0.04823, 0.01566, 0.83777),
+    );
+    let m_out = mat3x3<f32>(
+        vec3<f32>( 1.60475, -0.10208, -0.00327),
+        vec3<f32>(-0.53108,  1.10813, -0.07276),
+        vec3<f32>(-0.07367, -0.00605,  1.07602),
+    );
+    let pre = max(color, vec3<f32>(0.0)) * (1.0 / 0.6);
+    var v = m_in * pre;
+    v = aces_rrt_and_odt_fit(v);
+    v = m_out * v;
+    return clamp(v, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 fn linear_rgb_to_oklab(color: vec3<f32>) -> vec3<f32> {
@@ -108,19 +137,53 @@ fn compress_gamut(color: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(luminance) + (color - vec3<f32>(luminance)) * clamp(scale, 0.0, 1.0);
 }
 
-fn filmic_saturation(color: vec3<f32>) -> vec3<f32> {
-    var lab = linear_rgb_to_oklab(max(color, vec3<f32>(0.0)));
+fn apply_painterly_grade(color: vec3<f32>) -> vec3<f32> {
+    let clamped = max(color, vec3<f32>(0.0));
+    let luma = dot(clamped, vec3<f32>(0.2126, 0.7152, 0.0722));
+    // Warm sunlit highlight gain (`ld.grade_gain.rgb`, neutral fallback if zeroed in unit tests).
+    let gain_rgb = select(ld.grade_gain.rgb, vec3<f32>(1.0), dot(ld.grade_gain.rgb, vec3<f32>(1.0)) < 0.01);
+    let highlight_w = smoothstep(0.28, 0.85, luma);
+    var c = clamped * mix(vec3<f32>(1.0), gain_rgb, highlight_w);
+
+    // Subtle S-curve midtone contrast around perceptual pivot (default 1.06).
+    let contrast = select(ld.cloud_shade.w, 1.06, ld.cloud_shade.w < 0.01);
+    let pivot = 0.18;
+    // Deepen flat midday low-shadow band gently without crushing near-black
+    // detail or altering sunrise/sunset sky gradients or overcast shadows.
+    let clear_day = smoothstep(0.18, 0.42, ld.sky_glow.w)
+        * (1.0 - clamp(ld.sky_horizon_away.w, 0.0, 1.0) * 0.80);
+    let shadow_band = smoothstep(0.008, 0.045, luma) * (1.0 - smoothstep(0.09, 0.24, luma));
+    c *= 1.0 - 0.08 * clear_day * shadow_band;
+    c = pow(max(c / pivot, vec3<f32>(0.0)), vec3<f32>(contrast)) * pivot;
+    // Smooth C1 filmic highlight roll-off above 0.84 prevents clipping on
+    // sunlit snow peaks, cumulus tops, and breaking surf.
+    let knee = vec3<f32>(0.84);
+    let head = vec3<f32>(0.16);
+    let over = max(c - knee, vec3<f32>(0.0));
+    let rolled = knee + (over * head) / (over + head);
+    c = select(c, rolled, c > knee);
+
+    // Clean perceptual saturation + subtle clear-day midtone vibrance lift in
+    // Oklab (default 1.04) with highlight rolloff keeping snow/cumulus crisp white.
+    let sat = select(ld.grade_lift.w, 1.04, ld.grade_lift.w < 0.01);
+    var lab = linear_rgb_to_oklab(max(c, vec3<f32>(0.0)));
+    let highlight_rolloff = 1.0 - smoothstep(0.82, 1.0, lab.x);
     let chroma = length(lab.yz);
-    let midtone = smoothstep(0.08, 0.32, lab.x)
-        * (1.0 - smoothstep(0.72, 0.98, lab.x));
-    let unsaturated = 1.0 - smoothstep(0.055, 0.26, chroma);
-    let highlight_rolloff = 1.0 - smoothstep(0.78, 1.0, lab.x);
-    // Preserve the authored hue range; only lift subdued midtones, and roll
-    // already vivid colors gently inward instead of amplifying field greens.
-    let vivid = smoothstep(0.12, 0.27, chroma);
-    let gain = 1.0 + 0.06 * midtone * unsaturated * highlight_rolloff - 0.10 * vivid;
-    lab = vec3<f32>(lab.x, lab.yz * gain);
-    return clamp(compress_gamut(oklab_to_linear_rgb(lab)), vec3<f32>(0.0), vec3<f32>(1.0));
+    let vibrance_boost = 0.035 * clear_day * (1.0 - smoothstep(0.08, 0.22, chroma)) * highlight_rolloff;
+    let sat_gain = mix(1.0, sat + vibrance_boost, 0.20 + 0.80 * highlight_rolloff);
+    lab = vec3<f32>(lab.x, lab.yz * sat_gain);
+    c = clamp(compress_gamut(oklab_to_linear_rgb(lab)), vec3<f32>(0.0), vec3<f32>(1.0));
+
+    // Deep cool atmospheric shadow toe keeps valley & cliff shadows blue-slate.
+    let c_luma = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let toe = clamp(1.0 - c_luma / 0.22, 0.0, 1.0);
+    let sun_up = smoothstep(-0.08, 0.08, ld.sky_glow.w);
+    c += ld.grade_lift.rgb * (toe * toe * sun_up * ld.grade_gain.w);
+    return clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn filmic_saturation(color: vec3<f32>) -> vec3<f32> {
+    return apply_painterly_grade(color);
 }
 
 // Edge detection uses display-referred contrast; averaging HDR first would
@@ -128,14 +191,30 @@ fn filmic_saturation(color: vec3<f32>) -> vec3<f32> {
 fn exposed_color(pixel: vec2<i32>) -> vec3<f32> {
     let size = vec2<i32>(textureDimensions(hdr_tex));
     let address = clamp(pixel, vec2<i32>(0), size - vec2<i32>(1));
-    let hdr = max(textureLoad(hdr_tex, address, 0).rgb, vec3<f32>(0.0));
-    let ndc = (vec2<f32>(address) + vec2<f32>(0.5)) / vec2<f32>(size) * 2.0 - 1.0;
+    let uv = (vec2<f32>(address) + vec2<f32>(0.5)) / vec2<f32>(size);
+    let bloom = max(textureSampleLevel(bloom_tex, grade_sampler, uv, 0.0).rgb, vec3<f32>(0.0));
+    let bloom_weight = clamp(ld.cloud_lit.w, 0.0, 0.5);
+    let hdr = max(textureLoad(hdr_tex, address, 0).rgb, vec3<f32>(0.0)) + bloom * bloom_weight;
+    let ndc = uv * 2.0 - 1.0;
     let vignette = 1.0 - 0.045 * smoothstep(0.30, 1.45, dot(ndc, ndc));
     return filmic_aces(hdr * g.ambient.w * vignette);
 }
 
-fn perceptual_luma(color: vec3<f32>) -> f32 {
-    return sqrt(max(dot(color, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0));
+// Fast display-referred perceptual luma for FXAA edge detection & tangent
+// search without sampling bloom_tex or running 2x mat3x3 ACES matrices.
+fn exposed_luma(pixel: vec2<i32>) -> f32 {
+    let size = vec2<i32>(textureDimensions(hdr_tex));
+    let address = clamp(pixel, vec2<i32>(0), size - vec2<i32>(1));
+    let hdr = max(textureLoad(hdr_tex, address, 0).rgb, vec3<f32>(0.0));
+    let y = dot(hdr, vec3<f32>(0.2126, 0.7152, 0.0722)) * g.ambient.w;
+    let v = y * (1.0 / 0.6);
+    let mapped = clamp(
+        (v * (v + 0.0245786) - 0.000090537)
+            / (v * (0.983729 * v + 0.4329510) + 0.238081),
+        0.0,
+        1.0,
+    );
+    return sqrt(mapped);
 }
 
 fn creative_grade(color: vec3<f32>) -> vec3<f32> {
@@ -153,34 +232,29 @@ fn creative_grade(color: vec3<f32>) -> vec3<f32> {
 }
 
 fn edge_pair_luma(pixel: vec2<i32>, normal: vec2<i32>) -> f32 {
-    return 0.5 * (perceptual_luma(exposed_color(pixel))
-        + perceptual_luma(exposed_color(pixel + normal)));
+    return 0.5 * (exposed_luma(pixel) + exposed_luma(pixel + normal));
 }
 
 // Independent directional resolve, informed by Timothy Lottes' FXAA paper:
 // https://developer.download.nvidia.com/assets/gamedev/files/sdk/11/FXAA_WhitePaper.pdf
-// Five HDR reads on low-contrast pixels; at most 21 on an edge. Search and
-// interpolation stay in this pass and require no history or HDR sampler.
+// Uses cheap scalar exposed_luma for contrast detection and tangent search,
+// evaluating full bloom+ACES exposed_color at most once on active edge pixels.
 fn resolve_edges(pixel: vec2<i32>, center: vec3<f32>) -> vec3<f32> {
-    let north = exposed_color(pixel + vec2<i32>(0, -1));
-    let south = exposed_color(pixel + vec2<i32>(0, 1));
-    let west = exposed_color(pixel + vec2<i32>(-1, 0));
-    let east = exposed_color(pixel + vec2<i32>(1, 0));
-    let m = perceptual_luma(center);
-    let n = perceptual_luma(north);
-    let s = perceptual_luma(south);
-    let w = perceptual_luma(west);
-    let e = perceptual_luma(east);
+    let m = exposed_luma(pixel);
+    let n = exposed_luma(pixel + vec2<i32>(0, -1));
+    let s = exposed_luma(pixel + vec2<i32>(0, 1));
+    let w = exposed_luma(pixel + vec2<i32>(-1, 0));
+    let e = exposed_luma(pixel + vec2<i32>(1, 0));
     let low = min(m, min(min(n, s), min(w, e)));
     let high = max(m, max(max(n, s), max(w, e)));
     if high - low < max(0.03125, high * 0.125) {
         return creative_grade(center);
     }
 
-    let nw = perceptual_luma(exposed_color(pixel + vec2<i32>(-1, -1)));
-    let ne = perceptual_luma(exposed_color(pixel + vec2<i32>(1, -1)));
-    let sw = perceptual_luma(exposed_color(pixel + vec2<i32>(-1, 1)));
-    let se = perceptual_luma(exposed_color(pixel + vec2<i32>(1, 1)));
+    let nw = exposed_luma(pixel + vec2<i32>(-1, -1));
+    let ne = exposed_luma(pixel + vec2<i32>(1, -1));
+    let sw = exposed_luma(pixel + vec2<i32>(-1, 1));
+    let se = exposed_luma(pixel + vec2<i32>(1, 1));
     let bend_y = abs(nw - 2.0 * w + sw) + 2.0 * abs(n - 2.0 * m + s)
         + abs(ne - 2.0 * e + se);
     let bend_x = abs(nw - 2.0 * n + ne) + 2.0 * abs(w - 2.0 * m + e)
@@ -193,8 +267,6 @@ fn resolve_edges(pixel: vec2<i32>, center: vec3<f32>) -> vec3<f32> {
     let normal = select(vec2<i32>(1, 0), vec2<i32>(0, 1), horizontal)
         * select(1, -1, negative);
     let tangent = select(vec2<i32>(0, 1), vec2<i32>(1, 0), horizontal);
-    let neighbor = select(select(east, west, negative),
-        select(south, north, negative), horizontal);
     let reference = 0.5 * (m + neighbor_luma);
     let gradient = abs(neighbor_luma - m);
     if gradient < 0.00001 {
@@ -251,9 +323,8 @@ fn resolve_edges(pixel: vec2<i32>, center: vec3<f32>) -> vec3<f32> {
     if coverage <= 0.0 {
         return creative_grade(center);
     }
-    // Convex interpolation after the grade cannot introduce ringing, alter
-    // hue through a second tone-map, or spread a highlight beyond one pixel.
-    return mix(creative_grade(center), creative_grade(neighbor), min(coverage, 0.4375));
+    let neighbor = exposed_color(pixel + normal);
+    return creative_grade(mix(center, neighbor, min(coverage, 0.4375)));
 }
 
 // Camera-relative positions are in metres. Zero reversed-Z is sky; samples
@@ -283,6 +354,12 @@ fn contact_position(pixel: vec2<i32>) -> vec4<f32> {
 // No history or blur crosses silhouettes. At most thirteen depth reads; only
 // eight samples estimate occlusion, and the remainder reconstruct a normal.
 fn contact_visibility(pixel: vec2<i32>, hdr: vec3<f32>) -> f32 {
+    // Production frames (g.planet_center.w > 1.0) already apply half-res GTAO +
+    // contact shadows for all altitudes < 12 km (and > 12 km exceeds the 320 m
+    // fade anyway), so bypass the redundant full-res 13-tap Alchemy SSAO pass.
+    if g.planet_center.w > 1.0 {
+        return 1.0;
+    }
     let brightness = max(hdr.r, max(hdr.g, hdr.b)) * g.ambient.w;
     let emissive_guard = 1.0 - smoothstep(0.65, 1.4, brightness);
     if emissive_guard <= 0.0 {
@@ -354,14 +431,43 @@ fn contact_visibility(pixel: vec2<i32>, hdr: vec3<f32>) -> f32 {
         * distance_fade * emissive_guard;
 }
 
+// Robust Contrast-Adaptive Sharpening (RCAS) for TAAU-upscaled HDR output.
+// Runs 5 coalesced taps instead of 9-tap FXAA, restoring fine architectural
+// and foliage crispness without ringing on high-contrast silhouettes.
+fn rcas_sharpen(pixel: vec2<i32>, center: vec3<f32>) -> vec3<f32> {
+    let size = vec2<i32>(textureDimensions(hdr_tex));
+    let n = exposed_color(clamp(pixel + vec2<i32>(0, -1), vec2<i32>(0), size - vec2<i32>(1)));
+    let s = exposed_color(clamp(pixel + vec2<i32>(0, 1), vec2<i32>(0), size - vec2<i32>(1)));
+    let e = exposed_color(clamp(pixel + vec2<i32>(1, 0), vec2<i32>(0), size - vec2<i32>(1)));
+    let w = exposed_color(clamp(pixel + vec2<i32>(-1, 0), vec2<i32>(0), size - vec2<i32>(1)));
+    let mn = min(center, min(min(n, s), min(e, w)));
+    let mx = max(center, max(max(n, s), max(e, w)));
+    let amp = clamp(min(mn, vec3<f32>(1.0) - mx) / max(mx, vec3<f32>(1e-4)), vec3<f32>(0.0), vec3<f32>(1.0));
+    let weight = -0.14 * sqrt(amp);
+    let sharp = (center + (n + s + e + w) * weight) / max(vec3<f32>(1.0) + 4.0 * weight, vec3<f32>(0.25));
+    return clamp(sharp, mn, mx);
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let pixel = vec2<i32>(in.pos.xy);
-    let hdr = max(textureLoad(hdr_tex, pixel, 0).rgb, vec3<f32>(0.0));
+    let size = vec2<f32>(textureDimensions(hdr_tex));
+    let depth_size = vec2<f32>(textureDimensions(scene_depth));
+    let uv = (vec2<f32>(pixel) + vec2<f32>(0.5)) / size;
+    let bloom = max(textureSampleLevel(bloom_tex, grade_sampler, uv, 0.0).rgb, vec3<f32>(0.0));
+    let raw_hdr = max(textureLoad(hdr_tex, pixel, 0).rgb, vec3<f32>(0.0));
+    let bloom_weight = clamp(ld.cloud_lit.w, 0.0, 0.5);
+    let hdr = raw_hdr + bloom * bloom_weight;
     let vignette = 1.0 - 0.045 * smoothstep(0.30, 1.45, dot(in.ndc, in.ndc));
     let center = filmic_aces(hdr * g.ambient.w * vignette);
-    var mapped = resolve_edges(pixel, center);
-    mapped *= contact_visibility(pixel, hdr);
+    let upscaled = size.x > depth_size.x + 0.5 || size.y > depth_size.y + 0.5;
+    var mapped = select(resolve_edges(pixel, center), rcas_sharpen(pixel, center), upscaled);
+    let depth_pixel = clamp(
+        vec2<i32>(uv * depth_size),
+        vec2<i32>(0),
+        vec2<i32>(depth_size) - vec2<i32>(1),
+    );
+    mapped *= contact_visibility(depth_pixel, raw_hdr);
 
     // Dither is bounded in display codes, not linear light. A conservative
     // inverse-sRGB-slope approximation prevents amplified noise in dark roof

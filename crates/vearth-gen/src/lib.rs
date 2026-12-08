@@ -29,12 +29,14 @@ pub mod bridges;
 mod building_composition;
 mod building_surface;
 pub mod built_surface;
+mod cliff_relief;
 pub mod contracts;
 pub mod flora;
 #[doc(hidden)]
 pub mod flora_test_support;
 pub mod flower_destinations;
 mod great_wall;
+pub mod harbor_anchors;
 mod hedgerow;
 pub mod highrise;
 pub mod landmarks;
@@ -46,6 +48,8 @@ mod regional_landscape;
 mod road_catalog;
 pub mod road_materials;
 mod road_surface;
+pub mod rural_anchors;
+mod streetscape;
 pub mod tall_buildings;
 mod terrain_appearance;
 mod terrain_detail;
@@ -55,7 +59,9 @@ mod terrain_surface;
 mod water_catalog;
 mod water_color;
 pub use terrain_detail::{TerrainDetailGrid, TerrainDetailRange, TerrainDetailSummary};
+pub use water_color::encode_optical_depth_u8;
 pub mod water_surface;
+pub mod waterfalls;
 pub use terrain_surface::{TerrainCollision, TerrainCornerShading};
 pub mod tier0;
 pub mod tree_mesh;
@@ -65,7 +71,7 @@ pub mod vegetation;
 use tier0::{BuildingStamp, FacadeStyle, GroundKind, RoadClass};
 
 /// Cache namespace for generated output. Bump when generation changes incompatibly.
-pub const GEN_VERSION: u32 = 211;
+pub const GEN_VERSION: u32 = 263;
 
 /// Cache schema can advance for a localized output change without
 /// re-rolling unrelated terrain tint, bridge grading, or tree placement.
@@ -994,10 +1000,14 @@ fn apply_curated_flower_destinations(
                 FloraRegionKind::Orchard | FloraRegionKind::Vineyard => None,
             });
             let natural_surface = semantic.flora.is_none()
-                && matches!(
+                && (matches!(
                     semantic.ground,
                     None | Some(GroundKind::Green | GroundKind::NaturalGrass)
-                );
+                ) || (destination.allowed_surfaces.contains(SurfaceMask::FOREST)
+                    && matches!(
+                        semantic.ground,
+                        Some(GroundKind::Forest | GroundKind::RegionalForest)
+                    )));
             let eligible = match destination.mode {
                 DestinationMode::ExactSite => mapped_surface.map_or(natural_surface, |surface| {
                     destination.allowed_surfaces.contains(surface)
@@ -1050,7 +1060,12 @@ fn apply_curated_flower_destinations(
                 curated_style: destination.id as u8,
                 surface: flora::curated_field_surface(destination),
             });
-            col.ground = Some(GroundKind::Green);
+            if !matches!(
+                col.ground,
+                Some(GroundKind::Forest | GroundKind::RegionalForest)
+            ) {
+                col.ground = Some(GroundKind::Green);
+            }
         }
     }
 }
@@ -1552,6 +1567,9 @@ struct Col {
     top: f32,
     sea: f32,
     elev: f32,
+    /// Geodetic coordinates in degrees for smooth regional biome/desert blends.
+    lat_deg: f64,
+    lon_deg: f64,
     /// Positive ocean depth from the regional colour source level (or the
     /// ordinary globe pyramid before its L7 handoff). This is deliberately
     /// separate from `elev`, whose fine resolution follows terrain LOD and
@@ -1582,6 +1600,8 @@ impl Col {
         top: 0.0,
         sea: f32::NEG_INFINITY,
         elev: 0.0,
+        lat_deg: 0.0,
+        lon_deg: 0.0,
         bathymetry: 0.0,
         landscape_variation: [0.0; 2],
         regional: regional_landscape::Palette::EMPTY,
@@ -1677,11 +1697,37 @@ enum SurfaceFamily {
 }
 
 const ROCK_SEMANTIC_SLOPE_RAD: f32 = 0.55;
+const SAND_ROCK_SEMANTIC_SLOPE_RAD: f32 = 0.66;
 const ROCK_BLEND_START_RAD: f32 = 0.42;
 const ROCK_BLEND_END_RAD: f32 = 0.70;
+const SAND_ROCK_BLEND_START_RAD: f32 = 0.64;
+const SAND_ROCK_BLEND_END_RAD: f32 = 0.86;
 const ROCK_RELIEF_START_M: f32 = 50.0;
 const ROCK_RELIEF_END_M: f32 = 180.0;
 const ROCK_MATERIAL_EXPOSURE: f32 = 0.75;
+
+fn is_sandy_erg_candidate(col: &Col, desert: DesertWeights) -> bool {
+    if desert.canyon_weight() >= 0.35 {
+        return false;
+    }
+    let arid = col.climate.arid;
+    let temp = col.climate.temp_c;
+    if desert.erg_weight() >= 0.25 && arid > 0.48 && temp > 4.0 {
+        return true;
+    }
+    if arid > 0.68 && temp > 8.0 && col.relief <= 360.0 {
+        if let Some(rgb) = source_rgb(col) {
+            let value = (rgb[0] + rgb[1] + rgb[2]) / 3.0;
+            let max = rgb[0].max(rgb[1]).max(rgb[2]);
+            let min = rgb[0].min(rgb[1]).min(rgb[2]);
+            value >= 0.46 && (max - min >= 0.06 || value >= 0.66)
+        } else {
+            true
+        }
+    } else {
+        false
+    }
+}
 
 fn source_rgb(col: &Col) -> Option<[f32; 3]> {
     // Material identity uses a stable regional footprint. Roof-scale pixels
@@ -1703,7 +1749,15 @@ fn source_rgb(col: &Col) -> Option<[f32; 3]> {
 /// of the lawn material. All thresholds overlap broad continuous palette
 /// blends below, so the result is stable rather than random colour noise.
 fn classify_surface(col: &Col) -> SurfaceFamily {
-    classify_surface_with_steep_rock(col, col.slope > ROCK_SEMANTIC_SLOPE_RAD)
+    let desert = desert_weights(col.lat_deg, col.lon_deg);
+    let slope_threshold = if desert.white_gypsum >= 0.25 {
+        0.75
+    } else if is_sandy_erg_candidate(col, desert) {
+        SAND_ROCK_SEMANTIC_SLOPE_RAD
+    } else {
+        ROCK_SEMANTIC_SLOPE_RAD
+    };
+    classify_surface_with_steep_rock(col, col.slope > slope_threshold)
 }
 
 /// Evaluate the ordinary classifier with an explicit steep-rock decision.
@@ -1743,20 +1797,72 @@ fn classify_surface_with_steep_rock(col: &Col, steep_rock: bool) -> SurfaceFamil
     let redness = rgb[0] - (rgb[1] + rgb[2]) * 0.5;
     let green_excess = rgb[1] - (rgb[0] + rgb[2]) * 0.5;
     let arid = col.climate.arid;
-    let rugged = col.slope > 0.28 || col.relief > 90.0;
+    let desert = desert_weights(col.lat_deg, col.lon_deg);
+    let sandy_erg = is_sandy_erg_candidate(col, desert);
+    let in_canyon = desert.canyon_weight() >= 0.35;
+    // Active sand dunes reach 28°–34° (0.49–0.59 rad) slip faces with 100–300 m
+    // relief: never let dune slope/relief flip sandy ergs into sedimentary rock
+    // below 0.64 rad (~36.7°). In red-rock canyon provinces (Monument Valley,
+    // Wadi Rum), keep flat sandy canyon floors off rock while preserving steep
+    // mesa/jebel cliffs (> 0.56 rad).
+    let rugged = if sandy_erg {
+        steep_rock || col.slope > SAND_ROCK_SEMANTIC_SLOPE_RAD
+    } else if in_canyon {
+        steep_rock || col.slope > 0.56
+    } else {
+        col.slope > 0.28 || col.relief > 90.0
+    };
+
+    // White Sands gypsum dune field stays powdery SAND (Family 0 sub 0)
+    // across gentle-to-moderate dune slopes instead of wet glossy SALT (sub 2)
+    // or brown TanSedimentary ROCK; any true steep cliff uses pale Limestone.
+    if desert.white_gypsum >= 0.25 {
+        if !steep_rock && col.slope <= 0.75 {
+            return SurfaceFamily::PaleSand;
+        }
+        return SurfaceFamily::Limestone;
+    }
 
     if arid > 0.55 && value > 0.72 && chroma < 0.17 && col.slope < 0.20 {
         return SurfaceFamily::Salt;
     }
-    // Regional forest imagery is often olive: R ~= G with low B. Warmth
-    // alone therefore cannot establish a sedimentary rock appearance.
-    if arid > 0.40 && red_excess > 0.055 && warmth > 0.08 {
-        return if rugged {
-            SurfaceFamily::RedSedimentary
-        } else if redness > 0.11 {
+    if sandy_erg && desert.erg_weight() >= 0.25 && !rugged {
+        return if desert.white_gypsum >= desert.apricot_erg
+            && desert.white_gypsum >= desert.champagne_erg
+        {
+            SurfaceFamily::PaleSand
+        } else if desert.apricot_erg >= desert.champagne_erg {
+            SurfaceFamily::RedSand
+        } else {
+            SurfaceFamily::GoldSand
+        };
+    }
+    if in_canyon && arid > 0.40 && !rugged {
+        return if desert.wadi_rum >= desert.monument_canyon {
             SurfaceFamily::RedSand
         } else {
             SurfaceFamily::Clay
+        };
+    }
+    // Regional forest imagery is often olive: R ~= G with low B. Warmth
+    // alone therefore cannot establish a sedimentary rock appearance.
+    if arid > 0.40 && red_excess > 0.055 && warmth > 0.08 {
+        if rugged {
+            return SurfaceFamily::RedSedimentary;
+        }
+        if !sandy_erg {
+            return if redness > 0.145 && value >= 0.48 {
+                SurfaceFamily::RedSand
+            } else {
+                SurfaceFamily::Clay
+            };
+        }
+        return if red_excess > 0.115 && redness > 0.15 {
+            SurfaceFamily::RedSand
+        } else if value > 0.66 && red_excess <= 0.075 {
+            SurfaceFamily::PaleSand
+        } else {
+            SurfaceFamily::GoldSand
         };
     }
     if arid > 0.34 && red_excess > 0.03 && warmth > 0.055 && rugged {
@@ -1766,6 +1872,16 @@ fn classify_surface_with_steep_rock(col: &Col, steep_rock: bool) -> SurfaceFamil
         return SurfaceFamily::Volcanic;
     }
     if steep_rock {
+        if in_canyon && arid > 0.34 {
+            return if red_excess > 0.045
+                || desert.monument_canyon >= 0.35
+                || desert.wadi_rum >= 0.35
+            {
+                SurfaceFamily::RedSedimentary
+            } else {
+                SurfaceFamily::TanSedimentary
+            };
+        }
         return if value > 0.62 && chroma < 0.18 {
             SurfaceFamily::Limestone
         } else if warmth > 0.045 {
@@ -1777,20 +1893,36 @@ fn classify_surface_with_steep_rock(col: &Col, steep_rock: bool) -> SurfaceFamil
         };
     }
     if arid > 0.68 && temp > 8.0 {
-        return if redness > 0.035 {
+        if observed.is_some() && (value < 0.46 || (chroma < 0.06 && value < 0.66)) {
+            return if warmth > 0.05 {
+                SurfaceFamily::Loess
+            } else {
+                SurfaceFamily::Clay
+            };
+        }
+        return if red_excess > 0.105 && redness > 0.145 {
             SurfaceFamily::RedSand
-        } else if value > 0.66 {
+        } else if value > 0.66 && red_excess <= 0.075 {
             SurfaceFamily::PaleSand
         } else {
             SurfaceFamily::GoldSand
         };
     }
+    let lowland_marsh = col.elev >= 0.0
+        && col.elev < 15.0
+        && col.slope < 0.04
+        && col.relief < 12.0
+        && value < 0.42
+        && green_excess < 0.05
+        && col.climate.humidity > 0.62
+        && col.climate.precipitation_mm_day > 1.8;
     if source_rgb(col).is_some()
-        && value < 0.38
-        && green_excess < 0.06
-        && col.climate.precipitation_mm_day > 3.5
-        && col.climate.humidity > 0.70
-        && col.relief < 30.0
+        && ((value < 0.38
+            && green_excess < 0.06
+            && col.climate.precipitation_mm_day > 3.5
+            && col.climate.humidity > 0.70
+            && col.relief < 30.0)
+            || lowland_marsh)
     {
         return if temp < 8.0 {
             SurfaceFamily::Peat
@@ -1824,6 +1956,24 @@ fn classify_surface_with_steep_rock(col: &Col, steep_rock: bool) -> SurfaceFamil
 }
 
 fn rock_exposure(col: &Col) -> f32 {
+    let desert = desert_weights(col.lat_deg, col.lon_deg);
+    let ground_family = classify_surface_with_steep_rock(col, false);
+    if desert.canyon_weight() < 0.35
+        && matches!(
+            ground_family,
+            SurfaceFamily::PaleSand | SurfaceFamily::GoldSand | SurfaceFamily::RedSand
+        )
+    {
+        // Active sand dune slip faces (28°–35°) stay 100% pure sand; rock
+        // only blends in across genuine steep bedrock (37°–49°). White Sands
+        // gypsum dunes stay pure gypsum up to ~43° so crisp crests never speck.
+        let (start_rad, end_rad) = if desert.white_gypsum >= 0.25 {
+            (0.75, 0.96)
+        } else {
+            (SAND_ROCK_BLEND_START_RAD, SAND_ROCK_BLEND_END_RAD)
+        };
+        return smoothstep01((col.slope - start_rad) / (end_rad - start_rad));
+    }
     let slope = smoothstep01(
         (col.slope - ROCK_BLEND_START_RAD) / (ROCK_BLEND_END_RAD - ROCK_BLEND_START_RAD),
     );
@@ -1842,15 +1992,30 @@ fn surface_style(family: SurfaceFamily, col: &Col, sample_alt: f32) -> (u8, [f32
     let temp = col.climate.temp_c;
     let arid = col.climate.arid;
     let (mat, base) = match family {
-        SurfaceFamily::Seabed => (material::SEABED, p::SEABED),
-        SurfaceFamily::Ice => (
-            material::ICE,
-            lerp3(
+        SurfaceFamily::Seabed => {
+            if col.elev >= -6.0 && col.slope < 0.30 {
+                let deep_t = smoothstep01((-4.2 - col.elev) / 3.8);
+                (material::SAND, lerp3(p::COAST_SAND, p::SEABED, deep_t))
+            } else {
+                let deep_t = smoothstep01((-4.2 - col.elev) / 3.8);
+                (material::SEABED, lerp3(p::COAST_SAND, p::SEABED, deep_t))
+            }
+        }
+        SurfaceFamily::Ice => {
+            let cold_ice = lerp3(
                 p::GLACIER_ICE,
                 p::DEEP_SNOW,
                 ((-12.0 - temp) / 20.0).clamp(0.0, 1.0),
-            ),
-        ),
+            );
+            // Low-elevation glacier ablation tongues carry moraine dust and
+            // basal debris (`DIRTY_ICE`), while high cold ice stays blue-white.
+            let ablation = smoothstep01((temp + 3.0) / 8.0)
+                * (1.0 - smoothstep01((sample_alt - 1_400.0) / 1_400.0));
+            (
+                material::ICE,
+                lerp3(cold_ice, p::DIRTY_ICE, ablation * 0.65),
+            )
+        }
         SurfaceFamily::Snow => (material::SNOW, lerp3(p::OLD_SNOW, p::SNOW, 0.70)),
         SurfaceFamily::Volcanic => (material::VOLCANIC, lerp3(p::BASALT, p::VOLCANIC_ASH, 0.28)),
         SurfaceFamily::Slate => (material::ROCK, p::SLATE),
@@ -1894,7 +2059,35 @@ fn surface_style(family: SurfaceFamily, col: &Col, sample_alt: f32) -> (u8, [f32
             lerp3(p::PEAT, p::WETLAND, smoothstep01((temp - 2.0) / 10.0)),
         ),
     };
-    (mat, col.regional.substrate(mat, base))
+    let desert = desert_weights(col.lat_deg, col.lon_deg);
+    let base = if matches!(
+        family,
+        SurfaceFamily::PaleSand | SurfaceFamily::GoldSand | SurfaceFamily::RedSand
+    ) {
+        if let Some((archetype_rgb, w)) = desert_sand_archetype_rgb(col, desert) {
+            lerp3(base, archetype_rgb, w)
+        } else {
+            base
+        }
+    } else if family == SurfaceFamily::Clay && desert.canyon_weight() > 0.0 {
+        if let Some((archetype_rgb, w)) = desert_sand_archetype_rgb(col, desert) {
+            lerp3(base, archetype_rgb, w * 0.90)
+        } else {
+            base
+        }
+    } else {
+        base
+    };
+    let regional_base = col.regional.substrate(mat, base);
+    // Keep curated luminous ergs true to their exact archetype sand anchors so
+    // unmapped erg desert and mapped inland `GroundKind::Sand` match seamlessly
+    // with zero regional-offset tint boundary.
+    let regional_damp = if mat == material::SAND {
+        (1.0 - desert.erg_weight()).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    (mat, lerp3(base, regional_base, regional_damp))
 }
 
 fn ecological_palette(cover: terrain_ecology::Cover, col: &Col) -> [f32; 3] {
@@ -2022,6 +2215,124 @@ fn bridge_support_appearance(jitter: f32, jitter_scale: f32) -> SurfaceAppearanc
     }
 }
 
+fn ground_appearance_at(
+    kind: GroundKind,
+    col: &Col,
+    lat: f64,
+    lon: f64,
+    jitter: f32,
+    jitter_scale: f32,
+) -> SurfaceAppearance {
+    let mut owned = *col;
+    owned.lat_deg = lat.to_degrees();
+    owned.lon_deg = lon.to_degrees();
+    let col = &owned;
+    if kind == GroundKind::Urban {
+        use vearth_data::settlement::{SettlementAtlas, SettlementClass};
+        let class = SettlementAtlas::bundled().class_at(lat, lon);
+        if matches!(
+            class,
+            SettlementClass::Unknown | SettlementClass::Rural | SettlementClass::Village
+        ) {
+            // Rural island/alpine/coastal villages sit on natural local turf
+            // and earth rather than giant flat grey concrete slabs.
+            let terrain = terrain_appearance(col, col.elev, jitter, jitter_scale);
+            let t = [
+                terrain.tint[0] as f32,
+                terrain.tint[1] as f32,
+                terrain.tint[2] as f32,
+            ];
+            let base = lerp3(t, palette::ground::URBAN, 0.18);
+            let base = match col.img_hr {
+                Some(hr) => {
+                    art_direction::imagery_surface(terrain.material, hr.map(f32::from), base, 1.0)
+                }
+                None => base,
+            };
+            return SurfaceAppearance {
+                material: terrain.material,
+                tint: tint(base, 1.0),
+            };
+        }
+        if matches!(class, SettlementClass::Suburban | SettlementClass::Town) {
+            let terrain = terrain_appearance(col, col.elev, jitter, jitter_scale);
+            let t = [
+                terrain.tint[0] as f32,
+                terrain.tint[1] as f32,
+                terrain.tint[2] as f32,
+            ];
+            let base = lerp3(t, palette::ground::URBAN, 0.24);
+            let base = match col.img_hr {
+                Some(hr) => {
+                    art_direction::imagery_surface(terrain.material, hr.map(f32::from), base, 1.0)
+                }
+                None => base,
+            };
+            return SurfaceAppearance {
+                material: terrain.material,
+                tint: tint(base, 1.0),
+            };
+        }
+    }
+    if kind == GroundKind::Sand {
+        if (-8.0..=55.0).contains(&col.elev) && is_coastal_sand_column(col, Some(kind), col.elev) {
+            let beach = coastal_beach_tint_rgb(col.lat_deg, col.lon_deg, col, col.elev >= 0.0);
+            return SurfaceAppearance {
+                material: material::SAND,
+                tint: tint(beach, 1.0),
+            };
+        }
+        return inland_sand_appearance(col, jitter_scale);
+    }
+    // In active desert ergs (Namib Sossusvlei, Sahara ergs, Rub' al Khali,
+    // White Sands), route regional barren and hyper-arid coarse scrub/grassland/
+    // ephemeral-wetland polygons through the exact same unmapped erg terrain
+    // pipeline so there are zero polygon tint seams over active sand dunes.
+    // Genuine steep `BareRock` outcrops remain rock.
+    let desert = desert_weights(col.lat_deg, col.lon_deg);
+    if desert.erg_weight() >= 0.45 && col.slope <= SAND_ROCK_SEMANTIC_SLOPE_RAD {
+        if kind == GroundKind::RegionalBarren && col.climate.arid >= 0.48 {
+            return terrain_appearance(col, col.elev, jitter, jitter_scale);
+        }
+        if col.climate.arid >= 0.80
+            && matches!(
+                kind,
+                GroundKind::RegionalScrub
+                    | GroundKind::Scrub
+                    | GroundKind::RegionalGrassland
+                    | GroundKind::NaturalGrass
+            )
+        {
+            return terrain_appearance(col, col.elev, jitter, jitter_scale);
+        }
+        if kind == GroundKind::Wetland
+            && col.climate.arid >= 0.82
+            && col.climate.precipitation_mm_day < 0.25
+        {
+            return terrain_appearance(col, col.elev, jitter, jitter_scale);
+        }
+    }
+    if desert.white_gypsum >= 0.45 {
+        if col.slope <= 0.75
+            && matches!(
+                kind,
+                GroundKind::RegionalBarren
+                    | GroundKind::RegionalScrub
+                    | GroundKind::Scrub
+                    | GroundKind::RegionalGrassland
+                    | GroundKind::NaturalGrass
+                    | GroundKind::Wetland
+            )
+        {
+            return terrain_appearance(col, col.elev, jitter, jitter_scale);
+        }
+        if kind == GroundKind::BareRock && col.slope < 0.48 {
+            return terrain_appearance(col, col.elev, jitter, jitter_scale);
+        }
+    }
+    ground_appearance(kind, col, jitter, jitter_scale)
+}
+
 fn ground_appearance(
     kind: GroundKind,
     col: &Col,
@@ -2062,6 +2373,9 @@ fn ground_appearance(
     if kind.is_regional_semantic() {
         return regional_ground_appearance(kind, col, jitter, jitter_scale);
     }
+    if kind == GroundKind::Sand {
+        return inland_sand_appearance(col, jitter_scale);
+    }
     let terrain = terrain_appearance(col, col.elev, jitter, jitter_scale);
     let t = [
         terrain.tint[0] as f32,
@@ -2072,7 +2386,7 @@ fn ground_appearance(
         GroundKind::Green => (material::GRASS, lerp3(t, palette::ground::GREEN, 0.65)),
         GroundKind::Forest => unreachable!("natural forest returns above"),
         GroundKind::Paved => (material::PAVED, palette::ground::PAVED),
-        GroundKind::Sand => (material::SAND, palette::ground::SAND),
+        GroundKind::Sand => unreachable!("inland sand returns above"),
         // Warm concrete blended over the local terrain color, so cities
         // stay subtly climate-tinted rather than uniformly gray.
         GroundKind::Urban => (material::PAVED, lerp3(t, palette::ground::URBAN, 0.72)),
@@ -2329,6 +2643,661 @@ fn mapped_rock_family(col: &Col) -> SurfaceFamily {
     }
 }
 
+/// Smooth elliptical regional desert weights for global inland desert diversity
+/// and crack-free aerodynamic dune synthesis. Every zone uses a C1 elliptical
+/// falloff (full plateau in the inner 50% radius, smoothstep to 0 at 100%) so
+/// desert archetypes never produce polygonal or bounding-box seams.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct DesertWeights {
+    pub apricot_erg: f32,
+    pub champagne_erg: f32,
+    pub white_gypsum: f32,
+    pub wadi_rum: f32,
+    pub monument_canyon: f32,
+    /// Continuous erg-dune geometry amplitude multiplier in `[0, 1]`.
+    pub erg_dune: f32,
+}
+
+impl DesertWeights {
+    #[inline]
+    pub(crate) fn erg_weight(self) -> f32 {
+        (self.apricot_erg + self.champagne_erg + self.white_gypsum).min(1.0)
+    }
+
+    #[inline]
+    pub(crate) fn canyon_weight(self) -> f32 {
+        (self.wadi_rum + self.monument_canyon).min(1.0)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DesertZoneKind {
+    ApricotErg,
+    ChampagneErg,
+    WhiteGypsum,
+    WadiRum,
+    MonumentCanyon,
+}
+
+#[derive(Clone, Copy)]
+struct DesertZone {
+    kind: DesertZoneKind,
+    lat_deg: f64,
+    lon_deg: f64,
+    radius_lat_deg: f64,
+    radius_lon_deg: f64,
+    dune_strength: f32,
+}
+
+const DESERT_ZONES: &[DesertZone] = &[
+    // 1. Apricot-orange / iron-oxide erg sand seas (Sahara ergs, Namib, Simpson, Great Sandy).
+    DesertZone {
+        kind: DesertZoneKind::ApricotErg,
+        lat_deg: 31.16,
+        lon_deg: -3.97,
+        radius_lat_deg: 0.45,
+        radius_lon_deg: 0.50,
+        dune_strength: 1.0,
+    }, // Erg Chebbi, Morocco
+    DesertZone {
+        kind: DesertZoneKind::ApricotErg,
+        lat_deg: 29.82,
+        lon_deg: -6.18,
+        radius_lat_deg: 0.55,
+        radius_lon_deg: 0.85,
+        dune_strength: 0.95,
+    }, // Erg Chigaga, Morocco
+    DesertZone {
+        kind: DesertZoneKind::ApricotErg,
+        lat_deg: 30.30,
+        lon_deg: 7.50,
+        radius_lat_deg: 3.20,
+        radius_lon_deg: 2.80,
+        dune_strength: 1.0,
+    }, // Grand Erg Oriental
+    DesertZone {
+        kind: DesertZoneKind::ApricotErg,
+        lat_deg: 30.20,
+        lon_deg: 0.80,
+        radius_lat_deg: 2.40,
+        radius_lon_deg: 3.00,
+        dune_strength: 1.0,
+    }, // Grand Erg Occidental
+    DesertZone {
+        kind: DesertZoneKind::ApricotErg,
+        lat_deg: 24.50,
+        lon_deg: -5.00,
+        radius_lat_deg: 3.50,
+        radius_lon_deg: 4.50,
+        dune_strength: 0.95,
+    }, // Erg Iguidi / Erg Chech
+    DesertZone {
+        kind: DesertZoneKind::ApricotErg,
+        lat_deg: 25.80,
+        lon_deg: 12.80,
+        radius_lat_deg: 2.50,
+        radius_lon_deg: 2.80,
+        dune_strength: 1.0,
+    }, // Murzuq / Ubari Sand Sea
+    DesertZone {
+        kind: DesertZoneKind::ApricotErg,
+        lat_deg: 18.50,
+        lon_deg: 12.00,
+        radius_lat_deg: 3.00,
+        radius_lon_deg: 3.50,
+        dune_strength: 0.95,
+    }, // Tenere / Bilma Erg
+    DesertZone {
+        kind: DesertZoneKind::ApricotErg,
+        lat_deg: -24.75,
+        lon_deg: 15.20,
+        radius_lat_deg: 1.85,
+        radius_lon_deg: 0.95,
+        dune_strength: 1.0,
+    }, // Namib Sand Sea / Sossusvlei
+    DesertZone {
+        kind: DesertZoneKind::ApricotErg,
+        lat_deg: -25.20,
+        lon_deg: 137.00,
+        radius_lat_deg: 2.40,
+        radius_lon_deg: 2.80,
+        dune_strength: 0.95,
+    }, // Simpson Desert
+    DesertZone {
+        kind: DesertZoneKind::ApricotErg,
+        lat_deg: -21.20,
+        lon_deg: 124.50,
+        radius_lat_deg: 3.00,
+        radius_lon_deg: 4.50,
+        dune_strength: 0.85,
+    }, // Great Sandy / Gibson Desert
+    // 2. Champagne / pale golden erg sand seas (Arabia, Dubai/Liwa, Giza/Western, Thar, Central Asia, Mojave dunes).
+    DesertZone {
+        kind: DesertZoneKind::ChampagneErg,
+        lat_deg: 20.50,
+        lon_deg: 50.50,
+        radius_lat_deg: 3.80,
+        radius_lon_deg: 5.80,
+        dune_strength: 1.0,
+    }, // Rub' al Khali / Empty Quarter
+    DesertZone {
+        kind: DesertZoneKind::ChampagneErg,
+        lat_deg: 24.00,
+        lon_deg: 54.80,
+        radius_lat_deg: 1.80,
+        radius_lon_deg: 2.00,
+        dune_strength: 0.95,
+    }, // Dubai / Abu Dhabi / Liwa
+    DesertZone {
+        kind: DesertZoneKind::ChampagneErg,
+        lat_deg: 22.00,
+        lon_deg: 58.70,
+        radius_lat_deg: 1.10,
+        radius_lon_deg: 0.85,
+        dune_strength: 0.95,
+    }, // Wahiba / Sharqiya Sands
+    DesertZone {
+        kind: DesertZoneKind::ChampagneErg,
+        lat_deg: 28.30,
+        lon_deg: 41.00,
+        radius_lat_deg: 1.80,
+        radius_lon_deg: 3.00,
+        dune_strength: 0.90,
+    }, // An-Nafud & Ad-Dahna
+    DesertZone {
+        kind: DesertZoneKind::ChampagneErg,
+        lat_deg: 26.50,
+        lon_deg: 26.20,
+        radius_lat_deg: 3.20,
+        radius_lon_deg: 2.60,
+        dune_strength: 1.0,
+    }, // Great Sand Sea (Egypt/Libya)
+    DesertZone {
+        kind: DesertZoneKind::ChampagneErg,
+        lat_deg: 29.80,
+        lon_deg: 30.60,
+        radius_lat_deg: 1.10,
+        radius_lon_deg: 1.30,
+        dune_strength: 0.55,
+    }, // Giza / Western Desert Margin
+    DesertZone {
+        kind: DesertZoneKind::ChampagneErg,
+        lat_deg: 26.90,
+        lon_deg: 70.90,
+        radius_lat_deg: 2.40,
+        radius_lon_deg: 2.20,
+        dune_strength: 0.90,
+    }, // Thar Desert
+    DesertZone {
+        kind: DesertZoneKind::ChampagneErg,
+        lat_deg: 39.00,
+        lon_deg: 82.50,
+        radius_lat_deg: 2.20,
+        radius_lon_deg: 5.50,
+        dune_strength: 0.95,
+    }, // Taklamakan Desert
+    DesertZone {
+        kind: DesertZoneKind::ChampagneErg,
+        lat_deg: 39.80,
+        lon_deg: 102.20,
+        radius_lat_deg: 1.80,
+        radius_lon_deg: 2.50,
+        dune_strength: 0.90,
+    }, // Badain Jaran / Tengger
+    DesertZone {
+        kind: DesertZoneKind::ChampagneErg,
+        lat_deg: 34.89,
+        lon_deg: -115.70,
+        radius_lat_deg: 0.35,
+        radius_lon_deg: 0.40,
+        dune_strength: 0.85,
+    }, // Kelso Dunes, Mojave
+    DesertZone {
+        kind: DesertZoneKind::ChampagneErg,
+        lat_deg: 32.95,
+        lon_deg: -115.10,
+        radius_lat_deg: 0.45,
+        radius_lon_deg: 0.35,
+        dune_strength: 0.90,
+    }, // Algodones / Imperial Dunes
+    DesertZone {
+        kind: DesertZoneKind::ChampagneErg,
+        lat_deg: 36.61,
+        lon_deg: -117.11,
+        radius_lat_deg: 0.22,
+        radius_lon_deg: 0.25,
+        dune_strength: 0.80,
+    }, // Mesquite Flat Dunes
+    DesertZone {
+        kind: DesertZoneKind::ChampagneErg,
+        lat_deg: 37.76,
+        lon_deg: -105.55,
+        radius_lat_deg: 0.22,
+        radius_lon_deg: 0.25,
+        dune_strength: 0.85,
+    }, // Great Sand Dunes, Colorado
+    DesertZone {
+        kind: DesertZoneKind::ChampagneErg,
+        lat_deg: -14.10,
+        lon_deg: -75.76,
+        radius_lat_deg: 0.42,
+        radius_lon_deg: 0.38,
+        dune_strength: 0.90,
+    }, // Huacachina / Ica Coastal Erg
+    // 3. White gypsum dunes (White Sands NM, ~28 km smooth elliptical blend).
+    DesertZone {
+        kind: DesertZoneKind::WhiteGypsum,
+        lat_deg: 32.78,
+        lon_deg: -106.33,
+        radius_lat_deg: 0.25,
+        radius_lon_deg: 0.30,
+        dune_strength: 0.85,
+    },
+    // 4. Red sandstone canyon floors (Wadi Rum & Monument Valley / Colorado Plateau):
+    //    warm terracotta aprons on flat floors, stratified ROCK on steep mesa/jebel cliffs,
+    //    and zero mega-dune geometry.
+    DesertZone {
+        kind: DesertZoneKind::WadiRum,
+        lat_deg: 29.58,
+        lon_deg: 35.42,
+        radius_lat_deg: 0.48,
+        radius_lon_deg: 0.55,
+        dune_strength: 0.0,
+    },
+    DesertZone {
+        kind: DesertZoneKind::MonumentCanyon,
+        lat_deg: 36.99,
+        lon_deg: -110.10,
+        radius_lat_deg: 0.75,
+        radius_lon_deg: 0.90,
+        dune_strength: 0.0,
+    },
+    DesertZone {
+        kind: DesertZoneKind::MonumentCanyon,
+        lat_deg: 37.10,
+        lon_deg: -110.80,
+        radius_lat_deg: 2.60,
+        radius_lon_deg: 3.20,
+        dune_strength: 0.0,
+    },
+];
+
+pub(crate) fn desert_weights(lat_deg: f64, lon_deg: f64) -> DesertWeights {
+    let mut out = DesertWeights::default();
+    if !lat_deg.is_finite() || !lon_deg.is_finite() {
+        return out;
+    }
+    for zone in DESERT_ZONES {
+        let dy = (lat_deg - zone.lat_deg) / zone.radius_lat_deg;
+        if dy.abs() >= 1.0 {
+            continue;
+        }
+        let mut dlon = (lon_deg - zone.lon_deg).abs();
+        if dlon > 180.0 {
+            dlon = 360.0 - dlon;
+        }
+        let dx = dlon / zone.radius_lon_deg;
+        if dx >= 1.0 {
+            continue;
+        }
+        let r2 = (dx * dx + dy * dy) as f32;
+        if r2 >= 1.0 {
+            continue;
+        }
+        let w = 1.0 - smoothstep01((r2 - 0.25) / 0.75);
+        match zone.kind {
+            DesertZoneKind::ApricotErg => out.apricot_erg = out.apricot_erg.max(w),
+            DesertZoneKind::ChampagneErg => out.champagne_erg = out.champagne_erg.max(w),
+            DesertZoneKind::WhiteGypsum => out.white_gypsum = out.white_gypsum.max(w),
+            DesertZoneKind::WadiRum => out.wadi_rum = out.wadi_rum.max(w),
+            DesertZoneKind::MonumentCanyon => out.monument_canyon = out.monument_canyon.max(w),
+        }
+        out.erg_dune = out.erg_dune.max(w * zone.dune_strength);
+    }
+    out
+}
+
+fn desert_sand_archetype_rgb(col: &Col, desert: DesertWeights) -> Option<([f32; 3], f32)> {
+    let sum = desert.apricot_erg
+        + desert.champagne_erg
+        + desert.white_gypsum
+        + desert.wadi_rum
+        + desert.monument_canyon;
+    if sum <= 1e-4 {
+        return None;
+    }
+    let v = (col.landscape_variation[0] * 0.5 + 0.5).clamp(0.0, 1.0);
+    let apricot = lerp3([226.0, 154.0, 92.0], [234.0, 166.0, 104.0], v);
+    let champagne = lerp3([228.0, 196.0, 140.0], [234.0, 206.0, 156.0], v);
+    let gypsum = lerp3([234.0, 228.0, 215.0], [238.0, 232.0, 221.0], v);
+    let wadi_rum = lerp3([202.0, 130.0, 84.0], [210.0, 138.0, 92.0], v);
+    let monument = lerp3([182.0, 110.0, 74.0], [190.0, 118.0, 82.0], v);
+    let inv = 1.0 / sum;
+    let rgb = std::array::from_fn(|c| {
+        (apricot[c] * desert.apricot_erg
+            + champagne[c] * desert.champagne_erg
+            + gypsum[c] * desert.white_gypsum
+            + wadi_rum[c] * desert.wadi_rum
+            + monument[c] * desert.monument_canyon)
+            * inv
+    });
+    Some((rgb, sum.min(1.0)))
+}
+
+fn inland_sand_appearance(col: &Col, jitter_scale: f32) -> SurfaceAppearance {
+    let desert = desert_weights(col.lat_deg, col.lon_deg);
+    let base_sand = match classify_surface_with_steep_rock(col, false) {
+        SurfaceFamily::PaleSand => palette::terrain::PALE_SAND,
+        SurfaceFamily::RedSand => lerp3(
+            palette::terrain::IRON_SAND,
+            palette::terrain::RED_DUNE,
+            col.climate.arid,
+        ),
+        SurfaceFamily::GoldSand => lerp3(
+            palette::terrain::DUNE_SAND,
+            palette::terrain::GOLD_DUNE,
+            col.climate.arid,
+        ),
+        _ if col.climate.arid > 0.50 => lerp3(
+            palette::terrain::DUNE_SAND,
+            palette::terrain::GOLD_DUNE,
+            col.climate.arid,
+        ),
+        _ => palette::ground::SAND,
+    };
+    let procedural = if let Some((archetype_rgb, w)) = desert_sand_archetype_rgb(col, desert) {
+        let erg_rgb = lerp3(base_sand, archetype_rgb, w);
+        let regional_base = col.regional.substrate(material::SAND, erg_rgb);
+        let regional_damp = (1.0 - desert.erg_weight()).clamp(0.0, 1.0);
+        lerp3(erg_rgb, regional_base, regional_damp)
+    } else {
+        base_sand
+    };
+    let detail = smoothstep01((jitter_scale - 1.0 / 3.0) * 1.5);
+    let source = col.img_hr.or(col.img_detail).or(col.img);
+    let base = if col.elev < 0.0 {
+        procedural
+    } else if let Some(source) = source {
+        art_direction::imagery_surface(material::SAND, source.map(f32::from), procedural, detail)
+    } else {
+        procedural
+    };
+    let base =
+        art_direction::landscape_surface(material::SAND, base, col.landscape_variation, detail);
+    SurfaceAppearance {
+        material: material::SAND,
+        tint: tint(base, 1.0),
+    }
+}
+
+/// Physical coastal beach sand archetype for global coastal diversity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CoastalBeachKind {
+    /// Tropical white silica / coral reef sand (Whitsundays, Bora Bora, Maldives, Caribbean, Okinawa).
+    WhiteSilica,
+    /// Warm golden / honey quartz surf beaches (Bondi, Rainbow Beach, Copacabana, Santa Monica, Goa).
+    GoldenQuartz,
+    /// Volcanic black / charcoal basalt sand (Reynisfjara/Iceland, Big Island Hawaii, Canaries, Azores, Santorini, Reunion).
+    VolcanicBlack,
+    /// Cool neutral pebble / shingle & rocky pocket coves (Amalfi, Nice, Big Sur, UK shingle).
+    PebbleShingle,
+}
+
+/// Whether a `SAND` column is coastal/marine-influenced (assigned Family 0
+/// `subtype = 1` silky beach/dune sand) rather than interior desert erg dunes
+/// (`subtype = 0`).
+pub(crate) fn is_coastal_sand_column(col: &Col, ground: Option<GroundKind>, elev_m: f32) -> bool {
+    if !(-8.0..=55.0).contains(&elev_m) {
+        return false;
+    }
+    if col.sea > f32::NEG_INFINITY {
+        return true;
+    }
+    if elev_m <= 18.0 {
+        // Keep hyper-arid inland depressions on interior desert erg (`subtype = 0`)
+        // while ensuring semi-arid ocean beaches (e.g. Santa Monica) get silky coastal sand.
+        if col.climate.humidity >= 0.22 && col.climate.arid < 0.86 {
+            return true;
+        }
+        if ground == Some(GroundKind::Sand) && col.climate.arid < 0.86 {
+            return true;
+        }
+    }
+    col.climate.humidity >= 0.45 && col.climate.arid < 0.85
+}
+
+/// Resolve the regional coastal beach archetype from geography, climate, relief,
+/// and (when dry) observed imagery.
+pub(crate) fn coastal_beach_kind(
+    lat_deg: f64,
+    lon_deg: f64,
+    col: &Col,
+    allow_imagery: bool,
+) -> CoastalBeachKind {
+    // 1. Volcanic black / charcoal basalt coasts (strictly geographic volcanic
+    //    provinces so shadowed temperate/urban beaches like Bondi are never
+    //    misclassified as black sand from dark satellite pixels).
+    let in_iceland = (63.0..=66.6).contains(&lat_deg) && (-25.0..=-13.0).contains(&lon_deg);
+    let in_canaries = (27.6..=29.3).contains(&lat_deg) && (-18.2..=-13.4).contains(&lon_deg);
+    let in_azores = (36.8..=39.8).contains(&lat_deg) && (-31.5..=-24.8).contains(&lon_deg);
+    let in_santorini = (36.32..=36.49).contains(&lat_deg) && (25.32..=25.50).contains(&lon_deg);
+    let in_reunion = (-21.42..=-20.85).contains(&lat_deg) && (55.20..=55.85).contains(&lon_deg);
+    let in_nz_west_volcanic =
+        (-39.8..=-36.6).contains(&lat_deg) && (173.5..=174.8).contains(&lon_deg);
+    let in_galapagos = (-1.5..=0.7).contains(&lat_deg) && (-91.8..=-89.0).contains(&lon_deg);
+    let in_hawaii_volcanic = (18.8..=20.9).contains(&lat_deg)
+        && (-156.6..=-154.8).contains(&lon_deg)
+        && ((lat_deg < 20.15 && lon_deg > -155.85)
+            || (allow_imagery
+                && source_rgb(col).is_some_and(|rgb| {
+                    let v = (rgb[0] + rgb[1] + rgb[2]) / 3.0;
+                    v < 0.40 && rgb[1] - rgb[0] < 0.04
+                })));
+    if in_iceland
+        || in_canaries
+        || in_azores
+        || in_santorini
+        || in_reunion
+        || in_nz_west_volcanic
+        || in_galapagos
+        || in_hawaii_volcanic
+    {
+        return CoastalBeachKind::VolcanicBlack;
+    }
+
+    // 2. Pebble / shingle & steep rocky temperate pocket coves.
+    let in_amalfi_liguria = ((40.52..=40.72).contains(&lat_deg)
+        && (14.15..=14.82).contains(&lon_deg))
+        || ((44.08..=44.20).contains(&lat_deg) && (9.62..=9.78).contains(&lon_deg));
+    let in_nice = (43.55..=43.80).contains(&lat_deg) && (7.08..=7.45).contains(&lon_deg);
+    let in_big_sur = (35.75..=36.55).contains(&lat_deg) && (-122.00..=-121.30).contains(&lon_deg);
+    let in_uk_shingle = (50.10..=51.45).contains(&lat_deg) && (-3.60..=1.50).contains(&lon_deg);
+    let steep_temperate_cove = lat_deg.abs() > 30.0 && col.relief > 180.0;
+    if in_amalfi_liguria || in_nice || in_big_sur || in_uk_shingle || steep_temperate_cove {
+        return CoastalBeachKind::PebbleShingle;
+    }
+
+    // 3. Tropical white silica / coral reef sand.
+    let in_goa_india = (8.0..=22.5).contains(&lat_deg) && (68.0..=82.0).contains(&lon_deg);
+    let in_rio_se_brazil = (-25.0..=-18.0).contains(&lat_deg) && (-48.5..=-38.5).contains(&lon_deg);
+    let in_whitsundays = (-24.5..=-10.0).contains(&lat_deg) && (142.0..=154.0).contains(&lon_deg);
+    let in_caribbean_bahamas =
+        (10.0..=27.2).contains(&lat_deg) && (-88.5..=-59.0).contains(&lon_deg);
+    let in_okinawa = (24.0..=27.2).contains(&lat_deg) && (122.5..=131.5).contains(&lon_deg);
+    let in_maldives_seychelles = ((-1.0..=7.5).contains(&lat_deg)
+        && (72.0..=74.5).contains(&lon_deg))
+        || ((-10.5..=-3.5).contains(&lat_deg) && (52.0..=57.0).contains(&lon_deg));
+    let pale_silica_imagery = allow_imagery
+        && lat_deg.abs() < 26.5
+        && col.elev >= 0.0
+        && source_rgb(col).is_some_and(|rgb| {
+            let max = rgb[0].max(rgb[1]).max(rgb[2]);
+            let min = rgb[0].min(rgb[1]).min(rgb[2]);
+            let value = (rgb[0] + rgb[1] + rgb[2]) / 3.0;
+            value > 0.78 && (max - min) < 0.12
+        });
+    if in_whitsundays
+        || in_caribbean_bahamas
+        || in_okinawa
+        || in_maldives_seychelles
+        || pale_silica_imagery
+        || (lat_deg.abs() < 24.5
+            && !in_goa_india
+            && !in_rio_se_brazil
+            && col.climate.temp_c >= 21.5)
+    {
+        return CoastalBeachKind::WhiteSilica;
+    }
+
+    // 4. Warm golden / honey quartz surf beaches (default).
+    CoastalBeachKind::GoldenQuartz
+}
+
+/// Resolve the clean unlit sRGB `[0..255]` coastal beach tint for a location,
+/// honoring volcanic black basalt, white silica/coral, pink coral blush, golden
+/// quartz, Goa amber-gold, and temperate pebble/shingle without pulling volcanic
+/// or white sand toward muddy beige.
+pub(crate) fn coastal_beach_tint_rgb(
+    lat_deg: f64,
+    lon_deg: f64,
+    col: &Col,
+    allow_imagery: bool,
+) -> [f32; 3] {
+    let kind = coastal_beach_kind(lat_deg, lon_deg, col, allow_imagery);
+    let v = (col.landscape_variation[0] * 0.5 + 0.5).clamp(0.0, 1.0);
+    let anchor = match kind {
+        CoastalBeachKind::VolcanicBlack => lerp3([48.0, 50.0, 54.0], [64.0, 64.0, 68.0], v),
+        CoastalBeachKind::WhiteSilica => lerp3([208.0, 202.0, 190.0], [218.0, 212.0, 200.0], v),
+        CoastalBeachKind::PebbleShingle => lerp3([146.0, 138.0, 126.0], [164.0, 156.0, 142.0], v),
+        CoastalBeachKind::GoldenQuartz => {
+            let in_goa_india = (8.0..=22.5).contains(&lat_deg) && (68.0..=82.0).contains(&lon_deg);
+            if in_goa_india {
+                lerp3([182.0, 140.0, 96.0], [194.0, 152.0, 108.0], v)
+            } else {
+                lerp3([186.0, 160.0, 120.0], [198.0, 174.0, 136.0], v)
+            }
+        }
+    };
+    if !allow_imagery || col.elev < 0.0 {
+        return anchor;
+    }
+    let Some(obs_u8) = col.img_hr.or(col.img_detail).or(col.img) else {
+        return anchor;
+    };
+    let obs = obs_u8.map(f32::from);
+    let rgb = obs.map(|c| c / 255.0);
+    let value = (rgb[0] + rgb[1] + rgb[2]) / 3.0;
+    match kind {
+        CoastalBeachKind::VolcanicBlack => {
+            // Preserve authentic dark basalt grain when imagery is dark; never pull up toward beige.
+            if value < 0.34 && rgb[1] - rgb[0] < 0.04 {
+                let blended = lerp3(anchor, obs, 0.32);
+                blended.map(|c| c.clamp(42.0, 80.0))
+            } else {
+                anchor
+            }
+        }
+        CoastalBeachKind::WhiteSilica => {
+            // Preserve natural pink coral blush if observed, otherwise keep bright clean coral/silica.
+            let pink_blush = rgb[0] - rgb[1] > 0.035 && rgb[2] >= rgb[1] * 0.85 && value > 0.52;
+            if pink_blush {
+                lerp3(anchor, [234.0, 210.0, 204.0], 0.65)
+            } else if value > 0.58 && rgb[2] <= rgb[0] + 0.02 && rgb[1] <= rgb[0] + 0.02 {
+                lerp3(anchor, obs, 0.22)
+            } else {
+                anchor
+            }
+        }
+        CoastalBeachKind::GoldenQuartz | CoastalBeachKind::PebbleShingle => {
+            // Only adopt clean dry-sand/shingle imagery (reject blue ocean or green foliage bleed).
+            let clean_dry_sand =
+                value >= 0.38 && rgb[2] <= rgb[0] + 0.02 && rgb[1] <= rgb[0] + 0.02;
+            if clean_dry_sand {
+                lerp3(anchor, obs, 0.24)
+            } else {
+                anchor
+            }
+        }
+    }
+}
+
+/// Resolves the 2-bit physical sub-biome (`0..=3`) packed into payload bits
+/// `13..=14` on `TERRAIN_BLEND_FACE` vertices, synced with `terrain_material.wgsl`.
+pub(crate) fn terrain_corner_subtype(
+    col: &Col,
+    mat: u8,
+    ground: Option<GroundKind>,
+    elev_m: f32,
+) -> u8 {
+    match mat {
+        // Family 0 (Aggregate):
+        // 0 = Interior Desert Dune Sand
+        // 1 = Coastal Beach, Shallow Seabed & Barrier Dune Sand
+        // 2 = Evaporite Salt Flat / Gypsum / Saline-Lake Crust
+        // 3 = Red Outback / Laterite / Badlands Clay & Dry Wash
+        material::SALT => 2,
+        material::SEABED => 1,
+        material::SAND | material::SOIL => {
+            if ground == Some(GroundKind::Farmyard) {
+                3
+            } else if mat == material::SAND && is_coastal_sand_column(col, ground, elev_m) {
+                1
+            } else if mat == material::SOIL
+                && (0.5..=55.0).contains(&elev_m)
+                && col.climate.humidity >= 0.45
+                && col.climate.arid < 0.85
+            {
+                1
+            } else if mat == material::SOIL {
+                3
+            } else {
+                0
+            }
+        }
+        // Family 1 (Vegetation):
+        // 0 = Temperate/Alpine Meadow & Forest Floor
+        // 1 = Wetland / Marsh / Peatland
+        // 2 = Arid Heath / Mallee / Spinifex / Steppe Scrub
+        // 3 = Tundra / Sub-Arctic Lichen
+        material::WETLAND => 1,
+        material::GRASS => {
+            if ground == Some(GroundKind::Wetland) {
+                1
+            } else {
+                match classify_surface_with_steep_rock(col, false) {
+                    SurfaceFamily::Wetland | SurfaceFamily::Peat => 1,
+                    SurfaceFamily::Tundra => 3,
+                    SurfaceFamily::Steppe | SurfaceFamily::Savanna | SurfaceFamily::Chaparral => 2,
+                    _ if matches!(ground, Some(GroundKind::Scrub | GroundKind::RegionalScrub))
+                        && col.climate.arid >= 0.35 =>
+                    {
+                        2
+                    }
+                    _ => 0,
+                }
+            }
+        }
+        // Family 2 (Rock):
+        // 0 = Alpine Granite / Gneiss / Slate
+        // 1 = Volcanic Basalt / Pahoehoe & Aa Lava / Black-Sand Volcanic
+        // 2 = Banded Painted Badlands / Sedimentary
+        // 3 = Coastal Limestone / Karst / Chalk
+        material::VOLCANIC => 1,
+        material::ROCK => match mapped_rock_family(col) {
+            SurfaceFamily::Volcanic => 1,
+            SurfaceFamily::RedSedimentary | SurfaceFamily::TanSedimentary => 2,
+            SurfaceFamily::Limestone => 3,
+            _ => 0,
+        },
+        // Family 3 (Frozen):
+        // 0 = Drifted Snowpack
+        // 1 = Glacier Blue Ice, Crevasses & Moraine
+        material::ICE => 1,
+        material::SNOW => 0,
+        _ => 0,
+    }
+}
+
 // Flower-head colour belongs to seasonal geometry, not immutable terrain.
 // FIELD_FLOWER material semantics remain available to the renderer, but the
 // generated tint is the underlying observed/procedural substrate.
@@ -2346,6 +3315,109 @@ fn field_semantic_weight(kind: crate::flora::FieldSurfaceKind) -> f32 {
             FIELD_CULTIVATED_SEMANTIC_WEIGHT
         }
     }
+}
+
+/// Harmonious 6-parcel neighbor-contrasting patchwork for cultivated farmland.
+/// Uses an LOD-invariant `~80 m × 115 m` rotated Chebyshev parcel grid with
+/// `(2*bi + bj) % 5` Moore-neighbor contrast and soft grassy verges along
+/// parcel borders so adjacent fields knit gracefully without razor seams.
+fn farmland_patchwork_rgb(
+    stamp: tier0::FloraStamp,
+    col: &Col,
+    cell: CellId,
+    x: usize,
+    z: usize,
+    palette: u8,
+    variation: f32,
+) -> [f32; 3] {
+    const NOMINAL_FACE_METERS: f64 = 10_007_557.221;
+    const PARCEL_ALONG_M: f64 = 115.0;
+    const PARCEL_ACROSS_M: f64 = 80.0;
+    const VERGE_RGB: [f32; 3] = [119.0, 116.0, 58.0];
+
+    let edge = (1u64 << cell.level) as f64;
+    let fx = (x as f64 + 0.5) / N as f64;
+    let fz = (z as f64 + 0.5) / N as f64;
+    let u = (cell.i as f64 + fx) / edge;
+    let v = (cell.j as f64 + 1.0 - fz) / edge;
+    let east_m = (u - 0.5) * NOMINAL_FACE_METERS;
+    let north_m = (v - 0.5) * NOMINAL_FACE_METERS;
+
+    let heading = stamp.surface.heading_rad();
+    let along_m = east_m * heading.cos() + north_m * heading.sin();
+    let across_m = -east_m * heading.sin() + north_m * heading.cos();
+
+    let off_u = ((stamp.seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) as f64) / 16_777_216.0;
+    let off_v = ((stamp.seed.wrapping_mul(0xbf58_476d_1ce4_e5b9) >> 40) as f64) / 16_777_216.0;
+    let pu = along_m / PARCEL_ALONG_M + off_u;
+    let pv = across_m / PARCEL_ACROSS_M + off_v;
+    let bi = pu.floor() as i64;
+    let bj = pv.floor() as i64;
+    let fu = pu - bi as f64;
+    let fv = pv - bj as f64;
+
+    // Chebyshev distance in metres to the nearest rotated parcel boundary.
+    let dist_u_m = fu.min(1.0 - fu) * PARCEL_ALONG_M;
+    let dist_v_m = fv.min(1.0 - fv) * PARCEL_ACROSS_M;
+    let border_dist_m = dist_u_m.min(dist_v_m) as f32;
+
+    let mut h = stamp.seed
+        ^ (bi as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ (bj as u64).wrapping_mul(0x94d0_49bb_1331_11eb);
+    h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    let tone = ((h >> 40) as f32) / 16_777_216.0;
+    let sub = (((h >> 16) & 0xff) as f32) / 255.0;
+
+    let seed_shift = (stamp.seed.wrapping_mul(0x517c_c1b7_2722_0a95) >> 56) as i64;
+    // `(2*bi + bj) % 5` guarantees all 8 Moore neighbors take distinct slots.
+    let slot = (2 * bi + bj + seed_shift).rem_euclid(5) as usize;
+
+    let evergreen_crop = agriculture_catalog::treatment_for_palette(palette)
+        .is_some_and(|t| t.kind == agriculture_catalog::CropKind::Tea);
+    let humid_tropical =
+        evergreen_crop || (col.climate.temp_c >= 22.0 && col.climate.humidity >= 0.72);
+
+    let parcel = if humid_tropical {
+        match slot {
+            // Young green paddy / spring cereal
+            0 => lerp3([96.0, 134.0, 60.0], [112.0, 142.0, 66.0], tone),
+            // Grazed pasture
+            1 => lerp3([86.0, 106.0, 38.0], [117.0, 128.0, 50.0], tone),
+            // Lush meadow
+            2 => lerp3([82.0, 114.0, 44.0], [108.0, 132.0, 56.0], tone),
+            // Turned warm wet loam
+            3 => lerp3([104.0, 80.0, 56.0], [126.0, 96.0, 68.0], tone),
+            // Rich deep leaf crop
+            _ => lerp3([69.0, 88.0, 31.0], [93.0, 106.0, 36.0], tone),
+        }
+    } else {
+        match slot {
+            // Standing ripe honey-gold wheat (65%) or pale dry cut stubble (35%)
+            0 if sub < 0.35 => lerp3([186.0, 156.0, 98.0], [198.0, 166.0, 108.0], tone),
+            0 => lerp3([196.0, 154.0, 68.0], [217.0, 184.0, 98.0], tone),
+            // Grazed pasture: muted olive-emerald
+            1 => lerp3([86.0, 106.0, 38.0], [117.0, 128.0, 50.0], tone),
+            // Hay meadow: warm golden-olive
+            2 => lerp3([129.0, 127.0, 54.0], [168.0, 143.0, 82.0], tone),
+            // Turned plough / loam: warm umber-terracotta (never dead charcoal)
+            3 => lerp3([104.0, 80.0, 56.0], [128.0, 98.0, 70.0], tone),
+            // Green leaf crop: rich deep crop green
+            _ => lerp3([69.0, 88.0, 31.0], [93.0, 106.0, 36.0], tone),
+        }
+    };
+
+    let pitch_m = cell.sample_pitch_m() as f32;
+    let verge_width = (4.8_f32).max(pitch_m * 1.15);
+    let verge = (1.0 - smoothstep01((border_dist_m - 1.2) / verge_width)) * 0.72;
+    let with_verge = lerp3(parcel, VERGE_RGB, verge);
+    let gentle_drift = 1.0 + (variation - 0.5) * 0.08;
+    [
+        with_verge[0] * gentle_drift,
+        with_verge[1] * gentle_drift,
+        with_verge[2] * gentle_drift,
+    ]
 }
 
 fn field_surface_appearance(
@@ -2407,20 +3479,44 @@ fn field_surface_appearance(
             };
         }
     }
+    // Sculpted evergreen tea plantations (Nuwara Eliya, Uji, Darjeeling):
+    // always emerald-jade tea terraces with subtle estate-parcel variation,
+    // never golden wheat, cut stubble, or brown ploughed soil.
+    if agriculture_catalog::treatment_for_palette(sample.palette)
+        .is_some_and(|t| t.kind == agriculture_catalog::CropKind::Tea)
+    {
+        const NOMINAL_FACE_METERS: f64 = 10_007_557.221;
+        let edge = (1u64 << cell.level) as f64;
+        let fx = (x as f64 + 0.5) / N as f64;
+        let fz = (z as f64 + 0.5) / N as f64;
+        let east_m = ((cell.i as f64 + fx) / edge - 0.5) * NOMINAL_FACE_METERS;
+        let north_m = ((cell.j as f64 + 1.0 - fz) / edge - 0.5) * NOMINAL_FACE_METERS;
+        let heading = stamp.surface.heading_rad();
+        let along_m = east_m * heading.cos() + north_m * heading.sin();
+        let across_m = -east_m * heading.sin() + north_m * heading.cos();
+        let bi = (along_m / 95.0).floor() as i64;
+        let bj = (across_m / 75.0).floor() as i64;
+        let mut h = stamp.seed
+            ^ (bi as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ (bj as u64).wrapping_mul(0x94d0_49bb_1331_11eb);
+        h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^= h >> 31;
+        let parcel_tone = ((h >> 40) as f32) / 16_777_216.0;
+        let flush_mix =
+            (parcel_tone * 0.58 + sample.row * 0.28 + sample.variation * 0.14).clamp(0.0, 1.0);
+        let tea_rgb = lerp3([52.0, 108.0, 44.0], [76.0, 134.0, 56.0], flush_mix);
+        let base = lerp3(terrain.tint.map(f32::from), tea_rgb, 0.90);
+        return SurfaceAppearance {
+            material: material::FIELD_CROP,
+            tint: tint(base, 1.0 + (sample.variation - 0.5) * 0.03),
+        };
+    }
     let (mat, semantic) = match sample.kind {
         Kind::Crop => {
-            let (base, rows) = agriculture_catalog::treatment_for_palette(sample.palette)
-                .map_or_else(
-                    || p::CROP[sample.palette as usize % p::CROP.len()],
-                    |treatment| {
-                        let soil = treatment.soil.map(f32::from);
-                        (soil, lerp3(soil, treatment.green.map(f32::from), 0.46))
-                    },
-                );
-            (
-                material::FIELD_CROP,
-                lerp3(base, rows, 0.22 + sample.row * 0.66),
-            )
+            let patchwork =
+                farmland_patchwork_rgb(stamp, col, cell, x, z, sample.palette, sample.variation);
+            (material::FIELD_CROP, patchwork)
         }
         Kind::FlowerField => {
             let (green, _, _) = p::FLOWER[sample.palette as usize % p::FLOWER.len()];
@@ -2447,37 +3543,49 @@ fn field_surface_appearance(
             )
         }
         Kind::Meadow => {
-            let (low, lush) = p::MEADOW[sample.palette as usize % p::MEADOW.len()];
+            let meadow_low = [86.0, 106.0, 38.0];
+            let meadow_hi = [129.0, 127.0, 54.0];
             (
                 material::FIELD_MEADOW,
-                lerp3(low, lush, 0.20 + sample.variation * 0.58),
+                lerp3(meadow_low, meadow_hi, 0.18 + sample.variation * 0.64),
             )
         }
         Kind::Dormant => {
-            let (straw, rows) = p::DORMANT[sample.palette as usize % p::DORMANT.len()];
-            (
-                material::FIELD_DORMANT,
-                lerp3(straw, rows, 0.18 + sample.row * 0.58),
-            )
+            // Turned plough / warm umber-terracotta loam (never dead charcoal).
+            let loam = lerp3([104.0, 80.0, 56.0], [128.0, 98.0, 70.0], sample.variation);
+            (material::FIELD_DORMANT, loam)
         }
         Kind::Harvested => {
-            let (stubble, soil) = p::HARVESTED[sample.palette as usize % p::HARVESTED.len()];
-            (
-                material::FIELD_HARVESTED,
-                lerp3(stubble, soil, 0.12 + sample.row * 0.72),
-            )
+            // Cut stubble: pale dry straw over warm loam.
+            let straw = lerp3(
+                [168.0, 138.0, 84.0],
+                [194.0, 162.0, 104.0],
+                0.45 + sample.row * 0.45,
+            );
+            (material::FIELD_HARVESTED, straw)
         }
     };
 
-    // A field remains a restrained substrate at every terrain LOD. Row and
-    // strip detail already attenuate analytically with sampling footprint;
-    // changing color opacity by quadtree level created bright polygonal seams.
-    let base = if sample.kind == Kind::Crop
-        && agriculture_catalog::treatment_for_palette(sample.palette).is_some()
-    {
-        // Historical aerial crop color cannot dictate today's planting state.
-        // The neutral cultivated floor remains visible between seasonal plants.
-        lerp3(terrain.tint.map(f32::from), semantic, 0.84)
+    let base = if sample.kind == Kind::Crop {
+        // Harmonious patchwork drives arable land color strongly while letting
+        // high-res aerial imagery modulate macro contrast cleanly.
+        let patchwork_weight =
+            if agriculture_catalog::treatment_for_palette(sample.palette).is_some() {
+                0.84
+            } else if col.img_hr.is_some() {
+                0.64
+            } else {
+                0.80
+            };
+        let anchor = if agriculture_catalog::treatment_for_palette(sample.palette).is_some() {
+            terrain.tint.map(f32::from)
+        } else {
+            substrate_rgb
+        };
+        lerp3(anchor, semantic, patchwork_weight)
+    } else if matches!(sample.kind, Kind::Dormant | Kind::Harvested) {
+        let w = if col.img_hr.is_some() { 0.56 } else { 0.74 };
+        lerp3(substrate_rgb, semantic, w)
     } else if stamp.curated_style == 0
         && stamp.kind == vearth_data::vectors::FloraRegionKind::Meadow
         && sample.kind == Kind::Meadow
@@ -2549,6 +3657,18 @@ fn facade_grammar(stamp: &BuildingStamp) -> FacadeGrammar {
             base_y: (0.60, 0.80),
             crown_y: (0.58, 0.76),
             open_threshold: 235,
+        };
+    }
+    if stamp.design.construction == regional_architecture::ConstructionSystem::Glazed {
+        return FacadeGrammar {
+            floor_m: 3.6,
+            bay_m: 3.2,
+            middle_x: (0.14, 0.86),
+            base_x: (0.10, 0.90),
+            middle_y: (0.20, 0.86),
+            base_y: (0.06, 0.88),
+            crown_y: (0.20, 0.86),
+            open_threshold: 255,
         };
     }
     let width = window_width_ratio.clamp(0.25, 0.85);
@@ -2817,10 +3937,10 @@ fn inland_water_depth(terrain_depth_m: f32, shore: f32) -> f32 {
 /// bathymetry at the capped edge so open ocean remains data-driven.
 fn ocean_water_depth(bathymetry_m: f32, shore: f32) -> f32 {
     let shore = shore.clamp(0.0, 1.0);
-    // A mapped boundary alone does not establish a sunlit sand bank. Keep
-    // unmeasured coastal water optically substantial; observed offshore
-    // shoals can still become pale without outlining every cliff in cyan.
-    let coastal_shelf = 12.0 + 18.35 * smoothstep01(shore);
+    // Start shallow at the waterline (0.15 m) and ramp smoothly offshore so
+    // shallow coastal beaches transition continuously from translucent shallows
+    // to deep ocean before blending back into real bathymetry.
+    let coastal_shelf = 0.15 + 4.5 * shore + 22.0 * shore * shore;
     // OSM coastline authority can carve water over a positive/noisy DEM
     // sample. Zero here means "no bathymetry", not a physically zero-depth
     // rectangular patch. Fade that uncertainty over the first metre so
@@ -2835,19 +3955,31 @@ fn water_appearance(depth_m: f32, col: &Col, inland: bool) -> SurfaceAppearance 
     // Smooth shared weights keep both depth endpoints continuous when climate
     // or the local relief estimate straddles a classification boundary.
     let (glacial, sediment) = if inland {
+        let arid_sediment = smoothstep01((col.climate.arid - 0.48) / 0.20)
+            * smoothstep01((0.55 - col.climate.humidity) / 0.20);
+        // Warm, humid, low-relief equatorial rainforest rivers (Amazon, Congo,
+        // Orinoco, Mekong) carry suspended ochre silt and organic tannins rather
+        // than clear tropical coral-reef water.
+        let rainforest_sediment = smoothstep01((col.climate.temp_c - 22.0) / 4.0)
+            * smoothstep01((col.climate.humidity - 0.65) / 0.20)
+            * smoothstep01((col.climate.precipitation_mm_day - 3.0) / 2.5)
+            * (1.0 - smoothstep01((col.relief - 80.0) / 140.0));
         (
             smoothstep01((7.0 - col.climate.temp_c) / 6.0)
                 * smoothstep01((col.relief - 30.0) / 60.0),
-            smoothstep01((col.climate.arid - 0.48) / 0.20)
-                * smoothstep01((0.55 - col.climate.humidity) / 0.20),
+            arid_sediment.max(rainforest_sediment * 0.92),
         )
     } else {
         (0.0, 0.0)
     };
-    // Climate alone cannot distinguish a humid freshwater lake from a tidal
-    // harbour. Clear blue remains the base; more specific chemistry needs data.
-    let tropical = smoothstep01((col.climate.temp_c - 18.0) / 9.0)
-        * smoothstep01((col.climate.humidity - 0.45) / 0.35);
+    // Tropical coral-lagoon optics apply strictly to coastal ocean shelves,
+    // never to inland freshwater rivers or basins.
+    let tropical = if inland {
+        0.0
+    } else {
+        smoothstep01((col.climate.temp_c - 18.0) / 9.0)
+            * smoothstep01((col.climate.humidity - 0.45) / 0.35)
+    };
     let bottom = lerp3(
         lerp3(
             lerp3(palette::water::SHALLOW, palette::water::LAGOON, tropical),

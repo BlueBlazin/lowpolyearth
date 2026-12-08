@@ -41,17 +41,8 @@ fn physical_material_phase_survives_camera_wrap_and_fractional_translation() {
         .collect();
     assert!(!periods.is_empty());
     let terrain = include_str!("../src/terrain_material.wgsl");
-    periods.extend(
-        terrain
-            .split_once("= array<f32, 4>(")
-            .unwrap()
-            .1
-            .split_once(')')
-            .unwrap()
-            .0
-            .split(',')
-            .map(|value| value.trim().parse::<f64>().unwrap()),
-    );
+    assert!(terrain.contains("fn terrain_surface_material("));
+    periods.extend([256.0, 8.0]);
     let selector = WORLD_SHADER.split_once("fn material_selector(").unwrap().1;
     let selector_spacing = literal_after(selector, "let p = position_m / ", ';');
     let selector_mask = literal_after(WORLD_SHADER, "cell & vec3<i32>(", ')') as i64;

@@ -1,0 +1,430 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Low Poly Earth v2</title>
+  <meta name="description" content="A real-time 3D Earth built from open map and elevation data. Version 2 rebuilds lighting, weather, water, terrain, and cities across the planet.">
+  <meta property="og:title" content="Low Poly Earth v2">
+  <meta property="og:description" content="A real-time 3D Earth built from open map and elevation data. Version 2 rebuilds lighting, weather, water, terrain, and cities.">
+  <meta property="og:type" content="website">
+  <meta property="og:image" content="assets/v2/santorini-1920.webp">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="preload" href="fonts/f3.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="v2.css">
+  <script src="v2.js" defer></script>
+</head>
+<body id="top">
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <main id="main">
+    <section class="hero" aria-labelledby="hero-title">
+      <div class="hero-header">
+        <h1 class="hero-title" id="hero-title">
+          <span class="hero-title-main">Low Poly Earth</span>
+          <span class="hero-title-ver">v2</span>
+        </h1>
+        <p class="hero-lead">
+          A real-time 3D Earth built from open map and elevation data.
+        </p>
+      </div>
+
+      <div class="reel-frame">
+        <video
+          class="reel-video"
+          autoplay
+          muted
+          loop
+          playsinline
+          preload="auto"
+          poster="assets/v2/santorini-1920.webp">
+          <source src="assets/v2/reel-worlds.webm" type="video/webm">
+          <source src="assets/v2/reel-worlds.mp4" type="video/mp4">
+        </video>
+      </div>
+
+      <p class="hero-sub">
+        Version 2 rebuilds lighting, weather, water, terrain, and cities across the globe.
+      </p>
+    </section>
+
+    <hr class="divider">
+
+    <section class="section" id="compare" aria-labelledby="compare-title">
+      <div class="section-head section-head-center">
+        <h2 class="section-title" id="compare-title">v1 to v2</h2>
+        <div class="pill-group" role="tablist" aria-label="Choose comparison location">
+          <button class="pill" type="button" role="tab" aria-selected="true" data-compare-tab="santorini" data-caption="Santorini, Greece · Sunset">Santorini</button>
+          <button class="pill" type="button" role="tab" aria-selected="false" data-compare-tab="kyoto" data-caption="Kyoto, Japan · Autumn morning">Kyoto</button>
+          <button class="pill" type="button" role="tab" aria-selected="false" data-compare-tab="nyc" data-caption="New York Midtown, USA · Midday">New York</button>
+          <button class="pill" type="button" role="tab" aria-selected="false" data-compare-tab="lofoten-aurora" data-caption="Lofoten Fjords, Norway · Northern lights">Lofoten</button>
+          <button class="pill" type="button" role="tab" aria-selected="false" data-compare-tab="zermatt-snow" data-caption="Zermatt, Switzerland · Daytime snowfall">Zermatt</button>
+          <button class="pill" type="button" role="tab" aria-selected="false" data-compare-tab="bora-bora" data-caption="Bora Bora, French Polynesia · Midday lagoon">Bora Bora</button>
+        </div>
+      </div>
+
+      <div class="compare-stage" id="compare-stage">
+        <figure class="compare-pair" data-compare-pair="santorini">
+          <img class="compare-img" src="assets/v2/cmp-santorini-v2.webp" alt="Santorini in Low Poly Earth v2" width="1920" height="1080" fetchpriority="high">
+          <img class="compare-img compare-img-before" src="assets/v2/cmp-santorini-v1.webp" alt="Santorini in Low Poly Earth v1" width="1920" height="1080">
+        </figure>
+        <figure class="compare-pair" data-compare-pair="kyoto" hidden>
+          <img class="compare-img" src="assets/v2/cmp-kyoto-v2.webp" alt="Kyoto autumn in Low Poly Earth v2" width="1920" height="1080" loading="lazy">
+          <img class="compare-img compare-img-before" src="assets/v2/cmp-kyoto-v1.webp" alt="Kyoto autumn in Low Poly Earth v1" width="1920" height="1080" loading="lazy">
+        </figure>
+        <figure class="compare-pair" data-compare-pair="nyc" hidden>
+          <img class="compare-img" src="assets/v2/cmp-nyc-v2.webp" alt="New York Midtown in Low Poly Earth v2" width="1920" height="1080" loading="lazy">
+          <img class="compare-img compare-img-before" src="assets/v2/cmp-nyc-v1.webp" alt="New York Midtown in Low Poly Earth v1" width="1920" height="1080" loading="lazy">
+        </figure>
+        <figure class="compare-pair" data-compare-pair="lofoten-aurora" hidden>
+          <img class="compare-img" src="assets/v2/cmp-lofoten-aurora-v2.webp" alt="Lofoten northern lights in Low Poly Earth v2" width="1920" height="1080" loading="lazy">
+          <img class="compare-img compare-img-before" src="assets/v2/cmp-lofoten-aurora-v1.webp" alt="Lofoten northern lights in Low Poly Earth v1" width="1920" height="1080" loading="lazy">
+        </figure>
+        <figure class="compare-pair" data-compare-pair="zermatt-snow" hidden>
+          <img class="compare-img" src="assets/v2/cmp-zermatt-snow-v2.webp" alt="Zermatt snowfall in Low Poly Earth v2" width="1920" height="1080" loading="lazy">
+          <img class="compare-img compare-img-before" src="assets/v2/cmp-zermatt-snow-v1.webp" alt="Zermatt snowfall in Low Poly Earth v1" width="1920" height="1080" loading="lazy">
+        </figure>
+        <figure class="compare-pair" data-compare-pair="bora-bora" hidden>
+          <img class="compare-img" src="assets/v2/cmp-bora-bora-v2.webp" alt="Bora Bora lagoon in Low Poly Earth v2" width="1920" height="1080" loading="lazy">
+          <img class="compare-img compare-img-before" src="assets/v2/cmp-bora-bora-v1.webp" alt="Bora Bora lagoon in Low Poly Earth v1" width="1920" height="1080" loading="lazy">
+        </figure>
+
+        <span class="compare-badge compare-badge-left">v1</span>
+        <span class="compare-badge compare-badge-right">v2</span>
+        <div class="compare-divider" aria-hidden="true">
+          <span class="compare-handle">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M5.5 4L2 8l3.5 4M10.5 4L14 8l-3.5 4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </span>
+        </div>
+        <input class="compare-range" id="compare-range" type="range" min="0" max="100" value="50" aria-label="Compare v1 and v2">
+      </div>
+      <p class="compare-caption" id="compare-caption">Santorini, Greece · Sunset</p>
+    </section>
+
+    <hr class="divider">
+
+    <section class="section" id="cities" aria-labelledby="cities-title">
+      <div class="section-head">
+        <div class="section-copy">
+          <h2 class="section-title" id="cities-title">Cities and towns</h2>
+          <p class="section-lead">Buildings now use regional facades, pitched roofs, and lit evening windows alongside arched and suspension bridges. Skylines and hillside towns stay clear from high altitude down to street level.</p>
+        </div>
+      </div>
+
+      <div class="reel-frame">
+        <video
+          class="reel-video"
+          autoplay
+          muted
+          loop
+          playsinline
+          preload="metadata"
+          poster="assets/v2/rome-1920.webp">
+          <source src="assets/v2/reel-cities.webm" type="video/webm">
+          <source src="assets/v2/reel-cities.mp4" type="video/mp4">
+        </video>
+      </div>
+    </section>
+
+    <hr class="divider">
+
+    <section class="section" id="landscapes" aria-labelledby="landscapes-title">
+      <div class="section-head">
+        <div class="section-copy">
+          <h2 class="section-title" id="landscapes-title">Landscapes and seasons</h2>
+          <p class="section-lead">Slopes show layered rock strata, rolling farmlands, denser forests, and smoother horizon fog. Tree cover shifts through the year from summer green to autumn hills and winter snow.</p>
+        </div>
+      </div>
+
+      <div class="reel-frame">
+        <video
+          class="reel-video"
+          autoplay
+          muted
+          loop
+          playsinline
+          preload="metadata"
+          poster="assets/v2/big-sur-1920.webp">
+          <source src="assets/v2/reel-landscapes.webm" type="video/webm">
+          <source src="assets/v2/reel-landscapes.mp4" type="video/mp4">
+        </video>
+      </div>
+    </section>
+
+    <hr class="divider">
+
+    <section class="section section-deferred" id="gallery" aria-labelledby="gallery-title">
+      <div class="section-head">
+        <div class="section-copy">
+          <h2 class="section-title" id="gallery-title">Captures</h2>
+          <p class="section-lead">Select any frame to view it full screen.</p>
+        </div>
+        <div class="pill-group" role="group" aria-label="Filter captures">
+          <button class="pill" type="button" aria-pressed="true" data-filter="all">All</button>
+          <button class="pill" type="button" aria-pressed="false" data-filter="cities">Cities</button>
+          <button class="pill" type="button" aria-pressed="false" data-filter="towns">Towns</button>
+          <button class="pill" type="button" aria-pressed="false" data-filter="landscapes">Landscapes</button>
+          <button class="pill" type="button" aria-pressed="false" data-filter="weather">Weather &amp; Night</button>
+        </div>
+      </div>
+
+      <div class="gallery-grid">
+        <figure class="shot" data-category="towns">
+          <a class="shot-link" href="assets/v2/santorini-1920.webp">
+            <img src="assets/v2/santorini-960.webp" srcset="assets/v2/santorini-960.webp 960w, assets/v2/santorini-1920.webp 1920w" sizes="(max-width: 820px) 100vw, 50vw" alt="Santorini Caldera Coast, Greece at sunset" width="1920" height="1080" loading="lazy">
+          </a>
+          <figcaption class="shot-cap"><span class="shot-name">Santorini, Greece</span><span class="shot-mood">Sunset</span></figcaption>
+        </figure>
+
+        <figure class="shot" data-category="cities">
+          <a class="shot-link" href="assets/v2/london-1920.webp">
+            <img src="assets/v2/london-960.webp" srcset="assets/v2/london-960.webp 960w, assets/v2/london-1920.webp 1920w" sizes="(max-width: 820px) 100vw, 50vw" alt="London Thames and Tower Bridge at golden hour" width="1920" height="1080" loading="lazy">
+          </a>
+          <figcaption class="shot-cap"><span class="shot-name">London, United Kingdom</span><span class="shot-mood">Golden hour</span></figcaption>
+        </figure>
+
+        <figure class="shot" data-category="towns">
+          <a class="shot-link" href="assets/v2/dubrovnik-1920.webp">
+            <img src="assets/v2/dubrovnik-960.webp" srcset="assets/v2/dubrovnik-960.webp 960w, assets/v2/dubrovnik-1920.webp 1920w" sizes="(max-width: 820px) 100vw, 50vw" alt="Dubrovnik Old Town and cliffs in golden light" width="1920" height="1080" loading="lazy">
+          </a>
+          <figcaption class="shot-cap"><span class="shot-name">Dubrovnik, Croatia</span><span class="shot-mood">Golden hour</span></figcaption>
+        </figure>
+
+        <figure class="shot" data-category="weather">
+          <a class="shot-link" href="assets/v2/tokyo-rain-1920.webp">
+            <img src="assets/v2/tokyo-rain-960.webp" srcset="assets/v2/tokyo-rain-960.webp 960w, assets/v2/tokyo-rain-1920.webp 1920w" sizes="(max-width: 820px) 100vw, 50vw" alt="Tokyo Shinjuku towers in night rain" width="1920" height="1080" loading="lazy">
+          </a>
+          <figcaption class="shot-cap"><span class="shot-name">Tokyo Shinjuku, Japan</span><span class="shot-mood">Night rain</span></figcaption>
+        </figure>
+
+        <figure class="shot" data-category="landscapes">
+          <a class="shot-link" href="assets/v2/geirangerfjord-1920.webp">
+            <img src="assets/v2/geirangerfjord-960.webp" srcset="assets/v2/geirangerfjord-960.webp 960w, assets/v2/geirangerfjord-1920.webp 1920w" sizes="(max-width: 820px) 100vw, 50vw" alt="Geirangerfjord in Norway under summer clouds" width="1920" height="1080" loading="lazy">
+          </a>
+          <figcaption class="shot-cap"><span class="shot-name">Geirangerfjord, Norway</span><span class="shot-mood">Summer midday</span></figcaption>
+        </figure>
+
+        <figure class="shot" data-category="cities">
+          <a class="shot-link" href="assets/v2/rome-1920.webp">
+            <img src="assets/v2/rome-960.webp" srcset="assets/v2/rome-960.webp 960w, assets/v2/rome-1920.webp 1920w" sizes="(max-width: 820px) 100vw, 50vw" alt="Rome Tiber bridges and St. Peter's dome at golden hour" width="1920" height="1080" loading="lazy">
+          </a>
+          <figcaption class="shot-cap"><span class="shot-name">Rome, Italy</span><span class="shot-mood">Golden hour</span></figcaption>
+        </figure>
+
+        <figure class="shot" data-category="towns">
+          <a class="shot-link" href="assets/v2/eze-1920.webp">
+            <img src="assets/v2/eze-960.webp" srcset="assets/v2/eze-960.webp 960w, assets/v2/eze-1920.webp 1920w" sizes="(max-width: 820px) 100vw, 50vw" alt="Eze Village overlooking the Mediterranean coast" width="1920" height="1080" loading="lazy">
+          </a>
+          <figcaption class="shot-cap"><span class="shot-name">Èze, South of France</span><span class="shot-mood">Golden hour</span></figcaption>
+        </figure>
+
+        <figure class="shot" data-category="weather">
+          <a class="shot-link" href="assets/v2/tromso-aurora-1920.webp">
+            <img src="assets/v2/tromso-aurora-960.webp" srcset="assets/v2/tromso-aurora-960.webp 960w, assets/v2/tromso-aurora-1920.webp 1920w" sizes="(max-width: 820px) 100vw, 50vw" alt="Northern lights over Tromso city and fjord in winter" width="1920" height="1080" loading="lazy">
+          </a>
+          <figcaption class="shot-cap"><span class="shot-name">Tromsø, Norway</span><span class="shot-mood">Northern lights</span></figcaption>
+        </figure>
+
+        <figure class="shot" data-category="landscapes">
+          <a class="shot-link" href="assets/v2/hokkaido-farmland-1920.webp">
+            <img src="assets/v2/hokkaido-farmland-960.webp" srcset="assets/v2/hokkaido-farmland-960.webp 960w, assets/v2/hokkaido-farmland-1920.webp 1920w" sizes="(max-width: 820px) 100vw, 50vw" alt="Hokkaido Biei patchwork farmland and distant snow peaks" width="1920" height="1080" loading="lazy">
+          </a>
+          <figcaption class="shot-cap"><span class="shot-name">Biei, Hokkaido</span><span class="shot-mood">Farmland</span></figcaption>
+        </figure>
+
+        <figure class="shot" data-category="cities">
+          <a class="shot-link" href="assets/v2/dubai-1920.webp">
+            <img src="assets/v2/dubai-960.webp" srcset="assets/v2/dubai-960.webp 960w, assets/v2/dubai-1920.webp 1920w" sizes="(max-width: 820px) 100vw, 50vw" alt="Downtown Dubai skyline and Burj Khalifa at sunset" width="1920" height="1080" loading="lazy">
+          </a>
+          <figcaption class="shot-cap"><span class="shot-name">Dubai, UAE</span><span class="shot-mood">Sunset</span></figcaption>
+        </figure>
+
+        <figure class="shot" data-category="weather">
+          <a class="shot-link" href="assets/v2/hallstatt-rain-1920.webp">
+            <img src="assets/v2/hallstatt-rain-960.webp" srcset="assets/v2/hallstatt-rain-960.webp 960w, assets/v2/hallstatt-rain-1920.webp 1920w" sizes="(max-width: 820px) 100vw, 50vw" alt="Hallstatt lakeside village in evening rain" width="1920" height="1080" loading="lazy">
+          </a>
+          <figcaption class="shot-cap"><span class="shot-name">Hallstatt, Austria</span><span class="shot-mood">Evening rain</span></figcaption>
+        </figure>
+
+        <figure class="shot" data-category="landscapes">
+          <a class="shot-link" href="assets/v2/queenstown-1920.webp">
+            <img src="assets/v2/queenstown-960.webp" srcset="assets/v2/queenstown-960.webp 960w, assets/v2/queenstown-1920.webp 1920w" sizes="(max-width: 820px) 100vw, 50vw" alt="Queenstown and The Remarkables in winter sunrise" width="1920" height="1080" loading="lazy">
+          </a>
+          <figcaption class="shot-cap"><span class="shot-name">Queenstown, New Zealand</span><span class="shot-mood">Winter sunrise</span></figcaption>
+        </figure>
+
+        <figure class="shot" data-category="landscapes">
+          <a class="shot-link" href="assets/v2/big-sur-1920.webp">
+            <img src="assets/v2/big-sur-960.webp" srcset="assets/v2/big-sur-960.webp 960w, assets/v2/big-sur-1920.webp 1920w" sizes="(max-width: 820px) 100vw, 50vw" alt="Big Sur headlands and ocean in autumn late afternoon" width="1920" height="1080" loading="lazy">
+          </a>
+          <figcaption class="shot-cap"><span class="shot-name">Big Sur, California</span><span class="shot-mood">Autumn afternoon</span></figcaption>
+        </figure>
+
+        <figure class="shot" data-category="cities">
+          <a class="shot-link" href="assets/v2/monaco-1920.webp">
+            <img src="assets/v2/monaco-960.webp" srcset="assets/v2/monaco-960.webp 960w, assets/v2/monaco-1920.webp 1920w" sizes="(max-width: 820px) 100vw, 50vw" alt="Monaco hillside, Le Rocher, and Monte Carlo harbor" width="1920" height="1080" loading="lazy">
+          </a>
+          <figcaption class="shot-cap"><span class="shot-name">Monaco</span><span class="shot-mood">Golden hour</span></figcaption>
+        </figure>
+
+        <figure class="shot" data-category="towns">
+          <a class="shot-link" href="assets/v2/gordes-1920.webp">
+            <img src="assets/v2/gordes-960.webp" srcset="assets/v2/gordes-960.webp 960w, assets/v2/gordes-1920.webp 1920w" sizes="(max-width: 820px) 100vw, 50vw" alt="Gordes hilltop village in the Luberon valley, Provence" width="1920" height="1080" loading="lazy">
+          </a>
+          <figcaption class="shot-cap"><span class="shot-name">Gordes, Provence</span><span class="shot-mood">Golden hour</span></figcaption>
+        </figure>
+
+        <figure class="shot" data-category="weather">
+          <a class="shot-link" href="assets/v2/brisbane-rain-1920.webp">
+            <img src="assets/v2/brisbane-rain-960.webp" srcset="assets/v2/brisbane-rain-960.webp 960w, assets/v2/brisbane-rain-1920.webp 1920w" sizes="(max-width: 820px) 100vw, 50vw" alt="Brisbane River and CBD skyline during a summer rainstorm" width="1920" height="1080" loading="lazy">
+          </a>
+          <figcaption class="shot-cap"><span class="shot-name">Brisbane, Australia</span><span class="shot-mood">Summer rain</span></figcaption>
+        </figure>
+
+        <figure class="shot" data-category="landscapes">
+          <a class="shot-link" href="assets/v2/yosemite-1920.webp">
+            <img src="assets/v2/yosemite-960.webp" srcset="assets/v2/yosemite-960.webp 960w, assets/v2/yosemite-1920.webp 1920w" sizes="(max-width: 820px) 100vw, 50vw" alt="Yosemite Valley cliffs and pine forest in morning sun" width="1920" height="1080" loading="lazy">
+          </a>
+          <figcaption class="shot-cap"><span class="shot-name">Yosemite Valley, California</span><span class="shot-mood">Morning</span></figcaption>
+        </figure>
+
+        <figure class="shot" data-category="towns">
+          <a class="shot-link" href="assets/v2/kyoto-autumn-1920.webp">
+            <img src="assets/v2/kyoto-autumn-960.webp" srcset="assets/v2/kyoto-autumn-960.webp 960w, assets/v2/kyoto-autumn-1920.webp 1920w" sizes="(max-width: 820px) 100vw, 50vw" alt="Kyoto hills and Arashiyama river in autumn" width="1920" height="1080" loading="lazy">
+          </a>
+          <figcaption class="shot-cap"><span class="shot-name">Kyoto, Japan</span><span class="shot-mood">Autumn morning</span></figcaption>
+        </figure>
+
+        <figure class="shot" data-category="cities">
+          <a class="shot-link" href="assets/v2/budapest-1920.webp">
+            <img src="assets/v2/budapest-960.webp" srcset="assets/v2/budapest-960.webp 960w, assets/v2/budapest-1920.webp 1920w" sizes="(max-width: 820px) 100vw, 50vw" alt="Budapest Parliament reflected in the Danube at golden hour" width="1920" height="1080" loading="lazy">
+          </a>
+          <figcaption class="shot-cap"><span class="shot-name">Budapest, Hungary</span><span class="shot-mood">Golden hour</span></figcaption>
+        </figure>
+
+        <figure class="shot" data-category="towns">
+          <a class="shot-link" href="assets/v2/ronda-1920.webp">
+            <img src="assets/v2/ronda-960.webp" srcset="assets/v2/ronda-960.webp 960w, assets/v2/ronda-1920.webp 1920w" sizes="(max-width: 820px) 100vw, 50vw" alt="Ronda cliffside town above the El Tajo gorge in Spain" width="1920" height="1080" loading="lazy">
+          </a>
+          <figcaption class="shot-cap"><span class="shot-name">Ronda, Spain</span><span class="shot-mood">Golden hour</span></figcaption>
+        </figure>
+
+        <figure class="shot" data-category="landscapes">
+          <a class="shot-link" href="assets/v2/milford-sound-1920.webp">
+            <img src="assets/v2/milford-sound-960.webp" srcset="assets/v2/milford-sound-960.webp 960w, assets/v2/milford-sound-1920.webp 1920w" sizes="(max-width: 820px) 100vw, 50vw" alt="Milford Sound fjord peaks reflected in sunset water" width="1920" height="1080" loading="lazy">
+          </a>
+          <figcaption class="shot-cap"><span class="shot-name">Milford Sound, New Zealand</span><span class="shot-mood">Sunset</span></figcaption>
+        </figure>
+
+        <figure class="shot" data-category="landscapes">
+          <a class="shot-link" href="assets/v2/tuscany-farmland-1920.webp">
+            <img src="assets/v2/tuscany-farmland-960.webp" srcset="assets/v2/tuscany-farmland-960.webp 960w, assets/v2/tuscany-farmland-1920.webp 1920w" sizes="(max-width: 820px) 100vw, 50vw" alt="Val d'Orcia rolling farmland and hilltop town in Tuscany" width="1920" height="1080" loading="lazy">
+          </a>
+          <figcaption class="shot-cap"><span class="shot-name">Val d'Orcia, Tuscany</span><span class="shot-mood">Farmland</span></figcaption>
+        </figure>
+
+        <figure class="shot" data-category="landscapes">
+          <a class="shot-link" href="assets/v2/sahara-1920.webp">
+            <img src="assets/v2/sahara-960.webp" srcset="assets/v2/sahara-960.webp 960w, assets/v2/sahara-1920.webp 1920w" sizes="(max-width: 820px) 100vw, 50vw" alt="Erg Chebbi sand dunes in Morocco at sunrise" width="1920" height="1080" loading="lazy">
+          </a>
+          <figcaption class="shot-cap"><span class="shot-name">Erg Chebbi, Morocco</span><span class="shot-mood">Sunrise</span></figcaption>
+        </figure>
+
+        <figure class="shot" data-category="landscapes">
+          <a class="shot-link" href="assets/v2/namib-1920.webp">
+            <img src="assets/v2/namib-960.webp" srcset="assets/v2/namib-960.webp 960w, assets/v2/namib-1920.webp 1920w" sizes="(max-width: 820px) 100vw, 50vw" alt="Namib Desert dunes at Sossusvlei, Namibia in early morning light" width="1920" height="1080" loading="lazy">
+          </a>
+          <figcaption class="shot-cap"><span class="shot-name">Sossusvlei, Namibia</span><span class="shot-mood">Sunrise</span></figcaption>
+        </figure>
+
+        <figure class="shot" data-category="weather">
+          <a class="shot-link" href="assets/v2/lofoten-aurora-1920.webp">
+            <img src="assets/v2/lofoten-aurora-960.webp" srcset="assets/v2/lofoten-aurora-960.webp 960w, assets/v2/lofoten-aurora-1920.webp 1920w" sizes="(max-width: 820px) 100vw, 50vw" alt="Northern lights above the Lofoten fjords in Norway" width="1920" height="1080" loading="lazy">
+          </a>
+          <figcaption class="shot-cap"><span class="shot-name">Lofoten Fjords, Norway</span><span class="shot-mood">Northern lights</span></figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <hr class="divider">
+
+    <section class="section" id="weather" aria-labelledby="weather-title">
+      <div class="section-head">
+        <div class="section-copy">
+          <h2 class="section-title" id="weather-title">Weather and night</h2>
+          <p class="section-lead">Rain, snowfall, valley fog, and aurora render live and respond to local time and latitude. Wet streets, rivers, and oceans reflect clouds and city light as conditions change.</p>
+        </div>
+      </div>
+
+      <div class="reel-frame">
+        <video
+          class="reel-video"
+          autoplay
+          muted
+          loop
+          playsinline
+          preload="metadata"
+          poster="assets/v2/tokyo-rain-1920.webp">
+          <source src="assets/v2/reel-weather.webm" type="video/webm">
+          <source src="assets/v2/reel-weather.mp4" type="video/mp4">
+        </video>
+      </div>
+    </section>
+  </main>
+
+  <div class="aurora-finale" id="coming-soon">
+    <img
+      class="aurora-bg"
+      src="assets/v2/aurora-backdrop.webp"
+      alt=""
+      width="2560"
+      height="1440"
+      loading="lazy"
+      aria-hidden="true">
+    <div class="aurora-scrim" aria-hidden="true"></div>
+
+    <section class="coming-inner" aria-labelledby="coming-title">
+      <h2 class="section-title" id="coming-title">Coming soon</h2>
+      <p class="section-lead">Low Poly Earth v2 is coming soon.</p>
+    </section>
+
+    <footer class="footer">
+      <div class="footer-links">
+        <a href="index.html">v1 site</a>
+        <a href="privacy.html">Privacy</a>
+        <a href="contact.html">Contact</a>
+        <a href="https://github.com/BlueBlazin/lowpolyearth/issues">GitHub</a>
+      </div>
+      <div class="footer-credits">
+        Data from <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>,
+        <a href="https://protomaps.com/">Protomaps</a>,
+        <a href="https://mapterhorn.com/attribution">Mapterhorn</a>, and
+        <a href="https://science.nasa.gov/earth/earth-observatory/blue-marble-next-generation/base-map/">NASA Blue Marble</a>.
+      </div>
+    </footer>
+  </div>
+
+  <dialog class="lightbox" id="lightbox" closedby="any" aria-label="Full-size capture">
+    <div class="lightbox-body">
+      <div class="lightbox-stage">
+        <img class="lightbox-img" id="lightbox-img" src="assets/v2/santorini-1920.webp" alt="">
+      </div>
+      <div class="lightbox-bar">
+        <div class="lightbox-caption">
+          <span class="lightbox-title" id="lightbox-title"></span>
+          <span class="lightbox-sub" id="lightbox-sub"></span>
+        </div>
+        <div class="lightbox-controls">
+          <button class="lb-btn" id="lightbox-prev" type="button">Previous</button>
+          <button class="lb-btn" id="lightbox-next" type="button">Next</button>
+          <button class="lb-btn" id="lightbox-close" type="button">Close</button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+</body>
+</html>

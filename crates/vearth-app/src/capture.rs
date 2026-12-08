@@ -24,42 +24,28 @@ use vearth_platform::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PhotoResolution {
-    K1,
-    K2,
     #[default]
-    K4,
-    K8,
+    FullHd1080p,
 }
 
 impl PhotoResolution {
-    pub const ALL: [Self; 4] = [Self::K1, Self::K2, Self::K4, Self::K8];
+    pub const ALL: [Self; 1] = [Self::FullHd1080p];
 
     pub const fn label(self) -> &'static str {
-        match self {
-            Self::K1 => "1024",
-            Self::K2 => "2K",
-            Self::K4 => "4K UHD",
-            Self::K8 => "8K UHD",
-        }
+        "1080p (1920×1080)"
     }
 
     pub const fn long_edge(self) -> u32 {
-        match self {
-            Self::K1 => 1_024,
-            Self::K2 => 2_048,
-            Self::K4 => 3_840,
-            Self::K8 => 7_680,
-        }
+        crate::gfx::ENGINE_RENDER_WIDTH
     }
 
     pub fn parse(value: &str) -> Result<Self, String> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "1024" | "1k" => Ok(Self::K1),
-            "2048" | "2k" => Ok(Self::K2),
-            "3840" | "4k" | "4k-uhd" | "4k uhd" | "uhd" => Ok(Self::K4),
-            "7680" | "8k" | "8k-uhd" | "8k uhd" => Ok(Self::K8),
+            "1080" | "1080p" | "1920" | "1920x1080" | "1080p (1920×1080)" | "fhd" | "fullhd"
+            | "1024" | "1k" | "2048" | "2k" | "3840" | "4k" | "4k-uhd" | "4k uhd" | "uhd"
+            | "7680" | "8k" | "8k-uhd" | "8k uhd" => Ok(Self::FullHd1080p),
             _ => Err(format!(
-                "unknown photo quality {value:?}; expected 1024|2k|4k|8k"
+                "unknown photo quality {value:?}; engine resolution is fixed at 1080p"
             )),
         }
     }
@@ -110,17 +96,6 @@ impl PhotoAspect {
             )),
         }
     }
-
-    fn ratio(self, current_width: u32, current_height: u32) -> f64 {
-        match self {
-            Self::Current => current_width.max(1) as f64 / current_height.max(1) as f64,
-            Self::Landscape16x9 => 16.0 / 9.0,
-            Self::Photo3x2 => 3.0 / 2.0,
-            Self::Classic4x3 => 4.0 / 3.0,
-            Self::Square => 1.0,
-            Self::Portrait9x16 => 9.0 / 16.0,
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -133,19 +108,19 @@ pub struct PhotoSettings {
 impl Default for PhotoSettings {
     fn default() -> Self {
         Self {
-            resolution: PhotoResolution::K4,
-            aspect: PhotoAspect::Current,
+            resolution: PhotoResolution::FullHd1080p,
+            aspect: PhotoAspect::Landscape16x9,
             output_dir: crate::platform_paths::RuntimePaths::discover().photos,
         }
     }
 }
 
 impl PhotoSettings {
-    /// Fit the selected aspect ratio inside the preset's named long edge.
-    pub fn dimensions(&self, current_width: u32, current_height: u32) -> (u32, u32) {
-        dimensions_for_long_edge(
-            self.resolution.long_edge(),
-            self.aspect.ratio(current_width, current_height),
+    /// Engine output is strictly locked to 1920×1080 (1080p).
+    pub fn dimensions(&self, _current_width: u32, _current_height: u32) -> (u32, u32) {
+        (
+            crate::gfx::ENGINE_RENDER_WIDTH,
+            crate::gfx::ENGINE_RENDER_HEIGHT,
         )
     }
 }
@@ -595,6 +570,114 @@ pub fn still_render_samples() -> usize {
     CLOUD_HISTORY_WARMUP_FRAMES
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+const LOCKED_LOD_MAX_TRAVEL_M: f64 = 2_500.0;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn locked_wanted_for_poses(
+    poses: &[crate::replay::ReplayPose],
+    width: u32,
+    height: u32,
+) -> Option<(Vec<crate::streaming::WantedCell>, HashSet<CellId>)> {
+    if poses.len() < 2 {
+        return None;
+    }
+    let aspect = width as f64 / height as f64;
+    let fov_y = 55f64.to_radians();
+    let camera_for = |pose: &crate::replay::ReplayPose| crate::camera::Camera {
+        lat: pose.lat_deg.to_radians(),
+        lon: pose.lon_deg.to_radians(),
+        alt_m: pose.alt_m,
+        heading: pose.heading_deg.to_radians(),
+        pitch: pose.pitch_deg.to_radians(),
+        fov_y,
+        aspect,
+    };
+    let first_eye = camera_for(&poses[0]).eye_ecef();
+    let mut max_travel_m = 0.0_f64;
+    for pose in poses {
+        max_travel_m = max_travel_m.max(camera_for(pose).eye_ecef().distance(first_eye));
+    }
+    if max_travel_m > LOCKED_LOD_MAX_TRAVEL_M {
+        return None;
+    }
+
+    let last = poses.len() - 1;
+    let mut sample_indices = vec![0, last / 4, last / 2, (last * 3) / 4, last];
+    sample_indices.dedup();
+
+    let mut union_split = HashSet::new();
+    let mut horizons = Vec::with_capacity(sample_indices.len());
+    let mut best_meta: std::collections::HashMap<CellId, (f64, crate::streaming::ViewLane)> =
+        std::collections::HashMap::new();
+    let empty_prev = HashSet::new();
+    for idx in sample_indices {
+        let cam = camera_for(&poses[idx]);
+        let eye = cam.eye_ecef();
+        let view = LodView::new(cam.view_rotation(), cam.fov_y, cam.aspect);
+        let (wanted, split) = compute_wanted_for_view(eye, height as f64, &view, &empty_prev);
+        horizons.push(vearth_core::lod::HorizonCuller::new(eye));
+        for cell in split {
+            let mut cur = Some(cell);
+            while let Some(c) = cur {
+                if c.level < vearth_core::cell::MIN_RENDER_LEVEL {
+                    break;
+                }
+                if !union_split.insert(c) {
+                    break;
+                }
+                cur = c.parent();
+            }
+        }
+        for w in wanted {
+            best_meta
+                .entry(w.cell)
+                .and_modify(|(px, lane)| {
+                    if w.lane > *lane {
+                        *lane = w.lane;
+                    }
+                    if w.screen_px > *px {
+                        *px = w.screen_px;
+                    }
+                })
+                .or_insert((w.screen_px, w.lane));
+        }
+    }
+
+    let mut wanted = Vec::new();
+    let mut stack = Vec::new();
+    for face in 0..6 {
+        stack.push(CellId::root(vearth_core::cubesphere::Face(face)));
+    }
+    while let Some(cell) = stack.pop() {
+        if cell.level < vearth_core::cell::MIN_RENDER_LEVEL {
+            stack.extend(cell.children());
+            continue;
+        }
+        if horizons.iter().all(|h| h.culled(cell)) {
+            continue;
+        }
+        if union_split.contains(&cell) && cell.level < crate::streaming::MAX_STREAM_LEVEL {
+            stack.extend(cell.children());
+        } else {
+            let (screen_px, lane) = best_meta
+                .get(&cell)
+                .copied()
+                .unwrap_or((1.0, crate::streaming::ViewLane::Visible));
+            wanted.push(crate::streaming::WantedCell {
+                cell,
+                screen_px,
+                lane,
+            });
+        }
+    }
+    if wanted.len() >= crate::streaming::RESIDENT_CAP {
+        return None;
+    }
+    wanted.sort_by(crate::streaming::WantedCell::stream_order);
+    Some((wanted, union_split))
+}
+
 /// Long-lived, command-line-only renderer for film frames.
 ///
 /// Each pose blocks until its complete wanted set and near-tree assets are
@@ -608,6 +691,7 @@ pub struct CinematicCaptureSession {
     pool: GenPool,
     index: ResidentStore,
     split_set: HashSet<CellId>,
+    locked_wanted: Option<Vec<crate::streaming::WantedCell>>,
     vehicle_parts: crate::vehicles::VehicleRenderParts,
     rendered_frames: u64,
     last_vehicle_heading: Option<f64>,
@@ -665,6 +749,7 @@ impl CinematicCaptureSession {
             ),
             index: ResidentStore::new(),
             split_set: HashSet::new(),
+            locked_wanted: None,
             vehicle_parts: vehicle.parts,
             rendered_frames: 0,
             last_vehicle_heading: None,
@@ -676,6 +761,21 @@ impl CinematicCaptureSession {
     /// the full cloud history.
     pub fn set_samples_per_frame(&mut self, samples: usize) {
         self.samples_per_frame = samples.max(1);
+    }
+
+    /// Precomputes and locks a single watertight union LOD cut across all poses
+    /// of a short camera sweep so quadtree cells never snap mid-clip.
+    pub fn lock_lod_for_poses(&mut self, poses: &[crate::replay::ReplayPose]) {
+        if let Some((wanted, union_split)) = locked_wanted_for_poses(
+            poses,
+            crate::gfx::ENGINE_RENDER_WIDTH,
+            crate::gfx::ENGINE_RENDER_HEIGHT,
+        ) {
+            self.split_set = union_split;
+            self.locked_wanted = Some(wanted);
+        } else {
+            self.locked_wanted = None;
+        }
     }
 
     fn drain_ready(&mut self) {
@@ -718,6 +818,8 @@ impl CinematicCaptureSession {
         if args.stage.is_some() {
             return Err("cinematic capture does not support object-stage frames".into());
         }
+        let width = crate::gfx::ENGINE_RENDER_WIDTH;
+        let height = crate::gfx::ENGINE_RENDER_HEIGHT;
         let mut camera = crate::camera::Camera {
             lat: args.lat_deg.to_radians(),
             lon: args.lon_deg.to_radians(),
@@ -725,14 +827,19 @@ impl CinematicCaptureSession {
             heading: args.heading_deg.to_radians(),
             pitch: args.pitch_deg.to_radians(),
             fov_y: 55f64.to_radians(),
-            aspect: args.width as f64 / args.height.max(1) as f64,
+            aspect: width as f64 / height as f64,
         };
         let mut cam_pos = camera.eye_ecef();
-        let lod_view = LodView::new(camera.view_rotation(), camera.fov_y, camera.aspect);
-        let (mut wanted, split) =
-            compute_wanted_for_view(cam_pos, args.height as f64, &lod_view, &self.split_set);
-        self.split_set = split;
-        wanted.sort_by(crate::streaming::WantedCell::stream_order);
+        let mut wanted = if let Some(locked) = &self.locked_wanted {
+            locked.clone()
+        } else {
+            let lod_view = LodView::new(camera.view_rotation(), camera.fov_y, camera.aspect);
+            let (mut wanted, split) =
+                compute_wanted_for_view(cam_pos, height as f64, &lod_view, &self.split_set);
+            self.split_set = split;
+            wanted.sort_by(crate::streaming::WantedCell::stream_order);
+            wanted
+        };
 
         let started = vearth_platform::time::Instant::now();
         loop {
@@ -769,12 +876,8 @@ impl CinematicCaptureSession {
             camera.alt_m = f64::from(terrain_top.max(0.0)) + clearance_m;
             cam_pos = camera.eye_ecef();
             let clearance_view = LodView::new(camera.view_rotation(), camera.fov_y, camera.aspect);
-            let (updated_wanted, updated_split) = compute_wanted_for_view(
-                cam_pos,
-                args.height as f64,
-                &clearance_view,
-                &self.split_set,
-            );
+            let (updated_wanted, updated_split) =
+                compute_wanted_for_view(cam_pos, height as f64, &clearance_view, &self.split_set);
             wanted = updated_wanted;
             self.split_set = updated_split;
             wanted.sort_by(crate::streaming::WantedCell::stream_order);
@@ -885,8 +988,8 @@ impl CinematicCaptureSession {
         let capture = render_rgba(
             &mut self.renderer,
             CaptureFrame {
-                width: args.width,
-                height: args.height,
+                width,
+                height,
                 output_format: self.output_format,
                 cam_pos,
                 view_rot: camera.view_rotation(),
@@ -902,7 +1005,7 @@ impl CinematicCaptureSession {
                 },
             },
         )?;
-        write_png(&args.out, args.width, args.height, &capture.rgba)?;
+        write_png(&args.out, width, height, &capture.rgba)?;
         self.rendered_frames += 1;
 
         let victims = self.index.eviction_victims(self.rendered_frames);
@@ -967,37 +1070,85 @@ mod tests {
     }
 
     #[test]
-    fn named_photo_presets_cover_1024_through_8k() {
-        assert_eq!(PhotoResolution::K1.long_edge(), 1_024);
-        assert_eq!(PhotoResolution::K2.long_edge(), 2_048);
-        assert_eq!(PhotoResolution::K4.long_edge(), 3_840);
-        assert_eq!(PhotoResolution::K8.long_edge(), 7_680);
+    fn photo_resolution_is_locked_to_1080p_and_accepts_legacy_cli_aliases() {
+        assert_eq!(PhotoResolution::FullHd1080p.long_edge(), 1_920);
         for preset in PhotoResolution::ALL {
             assert_eq!(PhotoResolution::parse(preset.label()).unwrap(), preset);
+        }
+        for alias in ["1080p", "1920x1080", "1024", "2k", "4k", "8k"] {
+            assert_eq!(
+                PhotoResolution::parse(alias).unwrap(),
+                PhotoResolution::FullHd1080p
+            );
         }
     }
 
     #[test]
-    fn aspect_presets_fit_the_named_long_edge() {
-        let settings = PhotoSettings {
-            resolution: PhotoResolution::K4,
-            aspect: PhotoAspect::Landscape16x9,
-            ..Default::default()
-        };
-        assert_eq!(settings.dimensions(1200, 800), (3_840, 2_160));
+    fn photo_settings_always_output_1920x1080() {
+        for aspect in PhotoAspect::ALL {
+            let settings = PhotoSettings {
+                resolution: PhotoResolution::FullHd1080p,
+                aspect,
+                ..Default::default()
+            };
+            assert_eq!(settings.dimensions(1200, 800), (1_920, 1_080));
+        }
+    }
 
-        let portrait = PhotoSettings {
-            resolution: PhotoResolution::K8,
-            aspect: PhotoAspect::Portrait9x16,
-            ..Default::default()
-        };
-        assert_eq!(portrait.dimensions(1200, 800), (4_320, 7_680));
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn locked_lod_cut_is_watertight_and_skips_long_flights() {
+        let short_poses = [
+            crate::replay::ReplayPose {
+                frame: 0,
+                lat_deg: -44.205,
+                lon_deg: 170.165,
+                alt_m: 1180.0,
+                heading_deg: 356.0,
+                pitch_deg: 76.5,
+            },
+            crate::replay::ReplayPose {
+                frame: 120,
+                lat_deg: -44.204,
+                lon_deg: 170.166,
+                alt_m: 1205.0,
+                heading_deg: 2.0,
+                pitch_deg: 75.8,
+            },
+        ];
+        let (wanted, split) = locked_wanted_for_poses(&short_poses, 1920, 1080)
+            .expect("short sweep should lock a union LOD cut");
+        assert!(!wanted.is_empty());
+        assert!(wanted.len() < crate::streaming::RESIDENT_CAP);
 
-        let current = PhotoSettings {
-            resolution: PhotoResolution::K1,
-            aspect: PhotoAspect::Current,
-            ..Default::default()
-        };
-        assert_eq!(current.dimensions(1600, 1000), (1_024, 640));
+        let leaf_set: HashSet<CellId> = wanted.iter().map(|w| w.cell).collect();
+        assert_eq!(leaf_set.len(), wanted.len(), "no duplicate cells in cut");
+        for &cell in &leaf_set {
+            assert!(!split.contains(&cell), "leaf must not be in split_set");
+            let mut ancestor = cell.parent();
+            while let Some(parent) = ancestor {
+                assert!(
+                    !leaf_set.contains(&parent),
+                    "overlapping ancestor/descendant in locked cut"
+                );
+                ancestor = parent.parent();
+            }
+        }
+
+        let long_poses = [
+            short_poses[0],
+            crate::replay::ReplayPose {
+                frame: 120,
+                lat_deg: -43.5,
+                lon_deg: 170.165,
+                alt_m: 1180.0,
+                heading_deg: 356.0,
+                pitch_deg: 76.5,
+            },
+        ];
+        assert!(
+            locked_wanted_for_poses(&long_poses, 1920, 1080).is_none(),
+            "long flight must not lock a single static LOD cut"
+        );
     }
 }

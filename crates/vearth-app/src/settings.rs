@@ -39,7 +39,7 @@ impl ShadowPreference {
     pub const fn strength(self) -> f32 {
         match self {
             Self::Dark => 1.0,
-            Self::Normal => 0.5,
+            Self::Normal => 0.86,
             Self::Off => 0.0,
         }
     }
@@ -90,34 +90,76 @@ impl VehiclePreference {
     }
 }
 
-/// Render resolution: caps the pixels per point the app renders at, trading
-/// sharpness on high-density displays for frame rate. The interface keeps its
-/// size; the system scales the rendered image to the window.
+/// Internal 3D render resolution scale; the swapchain and UI always render at
+/// native physical display resolution while TAAU temporally upscales the world.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RenderResolutionPreference {
-    #[default]
     Native,
+    Quality,
+    #[default]
+    #[serde(alias = "full_hd1080p")]
     Balanced,
     Performance,
 }
 
 impl RenderResolutionPreference {
-    pub const ALL: [Self; 3] = [Self::Native, Self::Balanced, Self::Performance];
+    pub const ALL: [Self; 4] = [
+        Self::Native,
+        Self::Quality,
+        Self::Balanced,
+        Self::Performance,
+    ];
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Native => "Native",
-            Self::Balanced => "Balanced (1.5x)",
-            Self::Performance => "Performance (1x)",
+            Self::Native => "Native (100%)",
+            Self::Quality => "Quality (75% TAAU)",
+            Self::Balanced => "Balanced (67% TAAU)",
+            Self::Performance => "Performance (50% TAAU)",
         }
     }
 
-    /// Largest device pixels per CSS pixel to render; `None` is uncapped.
+    /// Linear internal render scale relative to the native display swapchain.
+    pub const fn render_scale(self) -> f64 {
+        match self {
+            Self::Native => 1.0,
+            Self::Quality => 0.75,
+            Self::Balanced => 0.67,
+            Self::Performance => 0.50,
+        }
+    }
+
+    /// Computes aligned even internal render dimensions for a native display size.
+    /// On <= 1080p displays, `Balanced`/`Quality` avoid downscaling below 1080p
+    /// unless `Performance` is selected.
+    pub fn internal_size(self, display_w: u32, display_h: u32) -> (u32, u32) {
+        if let Ok(raw) = vearth_platform::env::var("VEARTH_RENDER_SCALE")
+            && let Ok(scale) = raw.trim().parse::<f64>()
+            && scale.is_finite()
+        {
+            let s = scale.clamp(0.35, 1.0);
+            let rw = (((f64::from(display_w.max(1)) * s).round() as u32) & !1).max(320);
+            let rh = (((f64::from(display_h.max(1)) * s).round() as u32) & !1).max(180);
+            return (rw.min(display_w.max(1)), rh.min(display_h.max(1)));
+        }
+        let scale = match self {
+            Self::Native => 1.0,
+            Self::Quality if display_w <= 1920 && display_h <= 1080 => 1.0,
+            Self::Balanced if display_w <= 1920 && display_h <= 1080 => 1.0,
+            other => other.render_scale(),
+        };
+        let rw = (((f64::from(display_w.max(1)) * scale).round() as u32) & !1).max(320);
+        let rh = (((f64::from(display_h.max(1)) * scale).round() as u32) & !1).max(180);
+        (rw.min(display_w.max(1)), rh.min(display_h.max(1)))
+    }
+
+    /// Effective pixel ratio cap for the performance advisor.
     pub const fn max_pixel_ratio(self) -> Option<f64> {
         match self {
             Self::Native => None,
-            Self::Balanced => Some(1.5),
+            Self::Quality => Some(1.5),
+            Self::Balanced => Some(1.34),
             Self::Performance => Some(1.0),
         }
     }
@@ -279,7 +321,7 @@ impl Default for UserPreferences {
             shadows: ShadowPreference::default(),
             color_grading: true,
             filmic_saturation: true,
-            render_resolution: RenderResolutionPreference::Native,
+            render_resolution: RenderResolutionPreference::Balanced,
             pan_speed: PanSpeedPreference::Standard,
             selected_vehicle: VehiclePreference::Kestrel,
             cache_limit_gb: DEFAULT_CACHE_LIMIT_GB,
@@ -728,7 +770,7 @@ mod tests {
         let root = temporary_directory("shadows");
         let (store, preferences) = PreferencesStore::load(&root);
         assert_eq!(preferences.shadows, ShadowPreference::Normal);
-        assert_eq!(preferences.shadows.strength(), 0.5);
+        assert_eq!(preferences.shadows.strength(), 0.86);
         // A pre-shadows preferences file must retain its other choices.
         std::fs::write(
             root.join(PREFERENCES_FILE),
@@ -845,5 +887,29 @@ mod tests {
         assert_eq!(usage.bytes, 10);
         assert_eq!(usage.files, 1);
         std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn render_resolution_preferences_round_trip_and_migrate_legacy_1080p() {
+        for (raw, expected) in [
+            ("native", RenderResolutionPreference::Native),
+            ("quality", RenderResolutionPreference::Quality),
+            ("balanced", RenderResolutionPreference::Balanced),
+            ("performance", RenderResolutionPreference::Performance),
+            ("full_hd1080p", RenderResolutionPreference::Balanced),
+        ] {
+            let json = format!(r#"{{"render_resolution":"{raw}","show_compass":false}}"#);
+            let loaded: UserPreferences = serde_json::from_str(&json).unwrap();
+            assert_eq!(loaded.render_resolution, expected);
+            assert!(!loaded.show_compass);
+        }
+        assert_eq!(
+            RenderResolutionPreference::Performance.internal_size(3840, 2160),
+            (1920, 1080)
+        );
+        assert_eq!(
+            RenderResolutionPreference::Balanced.internal_size(1920, 1080),
+            (1920, 1080)
+        );
     }
 }

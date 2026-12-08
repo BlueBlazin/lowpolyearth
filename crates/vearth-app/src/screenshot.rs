@@ -154,8 +154,8 @@ impl Default for Args {
             alt_m: 16_000_000.0,
             heading_deg: 0.0,
             pitch_deg: 0.0,
-            width: 1280,
-            height: 800,
+            width: crate::gfx::ENGINE_RENDER_WIDTH,
+            height: crate::gfx::ENGINE_RENDER_HEIGHT,
             timeout_s: 90.0,
             play: false,
             play_vehicle: crate::vehicles::VehicleKind::Kestrel,
@@ -177,14 +177,22 @@ impl Default for Args {
     }
 }
 
-pub fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
-    if let Some(stage) = args.stage.clone() {
-        return crate::staging::run_screenshot(
-            &args.out,
-            args.width.max(1),
-            args.height.max(1),
-            stage,
+pub fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
+    if args.width != crate::gfx::ENGINE_RENDER_WIDTH
+        || args.height != crate::gfx::ENGINE_RENDER_HEIGHT
+    {
+        log::info!(
+            "screenshot: enforcing engine 1080p resolution ({}x{}, requested {}x{})",
+            crate::gfx::ENGINE_RENDER_WIDTH,
+            crate::gfx::ENGINE_RENDER_HEIGHT,
+            args.width,
+            args.height,
         );
+        args.width = crate::gfx::ENGINE_RENDER_WIDTH;
+        args.height = crate::gfx::ENGINE_RENDER_HEIGHT;
+    }
+    if let Some(stage) = args.stage.clone() {
+        return crate::staging::run_screenshot(&args.out, args.width, args.height, stage);
     }
     let instance =
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
@@ -509,11 +517,59 @@ pub fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         "gpu_shadow_ms": sample_distribution(
             gpu_samples.iter().filter_map(|sample| sample.gpu_shadow_ms),
         ),
+        "gpu_sky_env_ms": sample_distribution(
+            gpu_samples.iter().filter_map(|sample| sample.gpu_sky_env_ms),
+        ),
+        "gpu_planar_refl_ms": sample_distribution(
+            gpu_samples.iter().filter_map(|sample| sample.gpu_planar_refl_ms),
+        ),
         "gpu_world_ms": sample_distribution(
             gpu_samples.iter().filter_map(|sample| sample.gpu_world_ms),
         ),
+        "gpu_depth_resolve_ms": sample_distribution(
+            gpu_samples.iter().filter_map(|sample| sample.gpu_depth_resolve_ms),
+        ),
         "gpu_flora_ms": sample_distribution(
             gpu_samples.iter().filter_map(|sample| sample.gpu_flora_ms),
+        ),
+        "gpu_atmosphere_ms": sample_distribution(
+            gpu_samples.iter().filter_map(|sample| sample.gpu_atmosphere_ms),
+        ),
+        "gpu_gtao_ms": sample_distribution(
+            gpu_samples.iter().filter_map(|sample| sample.gpu_gtao_ms),
+        ),
+        "gpu_water_prep_ms": sample_distribution(
+            gpu_samples.iter().filter_map(|sample| sample.gpu_water_prep_ms),
+        ),
+        "gpu_cloud_march_ms": sample_distribution(
+            gpu_samples.iter().filter_map(|sample| sample.gpu_cloud_march_ms),
+        ),
+        "gpu_cloud_composite_ms": sample_distribution(
+            gpu_samples.iter().filter_map(|sample| sample.gpu_cloud_composite_ms),
+        ),
+        "gpu_cloud_ms": sample_distribution(
+            gpu_samples.iter().filter_map(|sample| sample.gpu_cloud_ms),
+        ),
+        "gpu_water_ms": sample_distribution(
+            gpu_samples.iter().filter_map(|sample| sample.gpu_water_ms),
+        ),
+        "gpu_waterfall_ms": sample_distribution(
+            gpu_samples.iter().filter_map(|sample| sample.gpu_waterfall_ms),
+        ),
+        "gpu_precipitation_ms": sample_distribution(
+            gpu_samples.iter().filter_map(|sample| sample.gpu_precipitation_ms),
+        ),
+        "gpu_volumetric_ms": sample_distribution(
+            gpu_samples.iter().filter_map(|sample| sample.gpu_volumetric_ms),
+        ),
+        "gpu_taa_ms": sample_distribution(
+            gpu_samples.iter().filter_map(|sample| sample.gpu_taa_ms),
+        ),
+        "gpu_bloom_ms": sample_distribution(
+            gpu_samples.iter().filter_map(|sample| sample.gpu_bloom_ms),
+        ),
+        "gpu_tonemap_ms": sample_distribution(
+            gpu_samples.iter().filter_map(|sample| sample.gpu_tonemap_ms),
         ),
         "crop_geometry": vearth_platform::env::var("VEARTH_CROP_GEOMETRY").unwrap_or_else(|_| "canopy".into()),
         "ruggedness_policy": crate::streaming::ruggedness_policy().label(),
@@ -582,7 +638,7 @@ pub fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         });
         let flora_debug = serde_json::json!({
             "visible_by_calendar": stats.flora.visible_by_calendar,
-            "visible_by_registry": stats.flora.visible_by_registry,
+            "visible_by_registry": stats.flora.visible_by_registry.as_slice(),
             "glyph_budget": stats.flora.glyph_budget,
             "instances": stats.flora.admitted_instances,
             "instance_upload_budget_bytes": stats.flora.instance_upload_budget_bytes,
@@ -637,7 +693,27 @@ pub fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 "queue_upload_ms": stats.queue_upload_ms,
                 "gpu_total_ms": stats.gpu_total_ms,
                 "gpu_shadow_ms": stats.gpu_shadow_ms,
+                "gpu_sky_env_ms": stats.gpu_sky_env_ms,
+                "gpu_planar_refl_ms": stats.gpu_planar_refl_ms,
                 "gpu_world_ms": stats.gpu_world_ms,
+                "gpu_depth_resolve_ms": stats.gpu_depth_resolve_ms,
+                "gpu_atmosphere_ms": stats.gpu_atmosphere_ms,
+                "gpu_gtao_ms": stats.gpu_gtao_ms,
+                "gpu_water_prep_ms": stats.gpu_water_prep_ms,
+                "gpu_cloud_march_ms": stats.gpu_cloud_march_ms,
+                "gpu_cloud_composite_ms": stats.gpu_cloud_composite_ms,
+                "gpu_cloud_ms": stats.gpu_cloud_ms,
+                "gpu_water_ms": stats.gpu_water_ms,
+                "gpu_waterfall_ms": stats.gpu_waterfall_ms,
+                "gpu_precipitation_ms": stats.gpu_precipitation_ms,
+                "gpu_volumetric_ms": stats.gpu_volumetric_ms,
+                "gpu_taa_ms": stats.gpu_taa_ms,
+                "gpu_bloom_ms": stats.gpu_bloom_ms,
+                "gpu_tonemap_ms": stats.gpu_tonemap_ms,
+                "submitted_tree_impostors": stats.submitted_tree_impostors,
+                "impostor_upload_bytes": stats.impostor_upload_bytes,
+                "submitted_ground_cover_instances": stats.submitted_ground_cover_instances,
+                "ground_cover_upload_bytes": stats.ground_cover_upload_bytes,
             },
             "render_samples": render_sample_report,
             "generation": {

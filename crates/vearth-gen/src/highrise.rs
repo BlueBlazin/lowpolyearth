@@ -10,6 +10,61 @@ use vearth_data::vectors::BuildingUse;
 
 pub(crate) const MIN_HEIGHT_M: f32 = 36.0;
 
+/// Regional skyline profile used to select authentic skyscraper facade mixes
+/// and shader variants without introducing extra vertex bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HighriseRegion {
+    GulfAndModernAsiaCbd,
+    EastAsiaMetro,
+    NorthAmerica,
+    Default,
+}
+
+impl HighriseRegion {
+    pub(crate) fn from_location(location_rad: (f64, f64)) -> Self {
+        let lat = location_rad.0.to_degrees();
+        let lon = location_rad.1.to_degrees();
+        if !lat.is_finite() || !lon.is_finite() || (lat.abs() < 0.01 && lon.abs() < 0.01) {
+            return Self::Default;
+        }
+        // Gulf (Dubai / Abu Dhabi / Doha / UAE / Qatar), Singapore, Hong Kong /
+        // Shenzhen, Shanghai, Taipei, Bangkok, Kuala Lumpur.
+        let in_gulf = (22.0..=27.0).contains(&lat) && (46.0..=57.0).contains(&lon);
+        let in_singapore = (1.0..=1.6).contains(&lat) && (103.5..=104.2).contains(&lon);
+        let in_hk_prd = (22.0..=23.3).contains(&lat) && (113.2..=114.6).contains(&lon);
+        let in_shanghai = (30.5..=32.0).contains(&lat) && (120.5..=122.2).contains(&lon);
+        let in_taipei = (24.8..=25.3).contains(&lat) && (121.2..=121.9).contains(&lon);
+        let in_bangkok = (13.5..=14.0).contains(&lat) && (100.3..=100.8).contains(&lon);
+        let in_kl = (2.9..=3.4).contains(&lat) && (101.4..=101.9).contains(&lon);
+        if in_gulf || in_singapore || in_hk_prd || in_shanghai || in_taipei || in_bangkok || in_kl {
+            return Self::GulfAndModernAsiaCbd;
+        }
+        // Japan & South Korea dense urban skylines (Tokyo, Osaka, Seoul, Busan).
+        let in_japan = (30.0..=46.0).contains(&lat) && (128.0..=146.5).contains(&lon);
+        let in_korea = (34.5..=38.2).contains(&lat) && (126.0..=129.6).contains(&lon);
+        if in_japan || in_korea {
+            return Self::EastAsiaMetro;
+        }
+        // North America (NYC, Chicago, Toronto, Miami, LA, SF).
+        if (24.0..=55.0).contains(&lat) && (-130.0..=-60.0).contains(&lon) {
+            return Self::NorthAmerica;
+        }
+        Self::Default
+    }
+}
+
+fn mix_seed(mut state: u64) -> u64 {
+    state = (state ^ (state >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    state = (state ^ (state >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    state ^ (state >> 31)
+}
+
+fn is_miami_coast(location_rad: (f64, f64)) -> bool {
+    let lat = location_rad.0.to_degrees();
+    let lon = location_rad.1.to_degrees();
+    (25.0..=26.6).contains(&lat) && (-80.6..=-79.9).contains(&lon)
+}
+
 /// Established procedural prior when no explicit high-rise recipe is applicable.
 /// This chooses a representation; it does not relabel unknown source use.
 pub(crate) fn fallback_system(
@@ -37,6 +92,187 @@ pub(crate) fn fallback_system(
             _ => System::Residential,
         }
     }
+}
+
+/// Region-aware high-rise facade system selection. Preserves source use
+/// ownership while matching iconic global skylines (Gulf/Asian glass CBDs,
+/// North American Art Deco + Miesian + mirrored glass, Tokyo/Seoul high-rises).
+pub(crate) fn fallback_system_for_location(
+    use_kind: BuildingUse,
+    height: f32,
+    seed: u64,
+    urban_glazed_prior: bool,
+    location_rad: (f64, f64),
+) -> System {
+    let region = HighriseRegion::from_location(location_rad);
+    if region == HighriseRegion::Default {
+        return fallback_system(use_kind, height, seed, urban_glazed_prior);
+    }
+    let key = seed ^ (seed >> 29) ^ (seed >> 47);
+    let m = mix_seed(seed ^ 0x4849_4748_5249_5345);
+    match region {
+        HighriseRegion::GulfAndModernAsiaCbd => {
+            let office = matches!(use_kind, BuildingUse::Commercial | BuildingUse::Civic)
+                || (use_kind == BuildingUse::Unknown
+                    && (urban_glazed_prior || (height >= 45.0 && (m % 100) < 78)));
+            if office {
+                const TABLE: [System; 16] = [
+                    System::SilverOffice,
+                    System::ClearOffice,
+                    System::SilverOffice,
+                    System::ClearOffice,
+                    System::BronzeOffice,
+                    System::SilverOffice,
+                    System::ClearOffice,
+                    System::HorizontalOffice,
+                    System::SilverOffice,
+                    System::ClearOffice,
+                    System::BronzeOffice,
+                    System::SilverOffice,
+                    System::ClearOffice,
+                    System::BronzeOffice,
+                    System::HorizontalOffice,
+                    System::StoneOffice,
+                ];
+                TABLE[(m as usize) % TABLE.len()]
+            } else {
+                const RES: [System; 10] = [
+                    System::RecessedResidential,
+                    System::RecessedResidential,
+                    System::RecessedResidential,
+                    System::RecessedResidential,
+                    System::RecessedResidential,
+                    System::RecessedResidential,
+                    System::RecessedResidential,
+                    System::Residential,
+                    System::Residential,
+                    System::ConcreteFrame,
+                ];
+                RES[(m as usize) % RES.len()]
+            }
+        }
+        HighriseRegion::EastAsiaMetro => {
+            let office = matches!(use_kind, BuildingUse::Commercial | BuildingUse::Civic)
+                || (use_kind == BuildingUse::Unknown
+                    && (urban_glazed_prior || (height >= 55.0 && (m % 100) < 72)));
+            if office {
+                const TABLE: [System; 16] = [
+                    System::SilverOffice,
+                    System::ClearOffice,
+                    System::HorizontalOffice,
+                    System::SilverOffice,
+                    System::ClearOffice,
+                    System::HorizontalOffice,
+                    System::SilverOffice,
+                    System::BronzeOffice,
+                    System::ClearOffice,
+                    System::HorizontalOffice,
+                    System::SilverOffice,
+                    System::ClearOffice,
+                    System::HorizontalOffice,
+                    System::SilverOffice,
+                    System::BronzeOffice,
+                    System::StoneOffice,
+                ];
+                TABLE[(m as usize) % TABLE.len()]
+            } else {
+                const RES: [System; 10] = [
+                    System::RecessedResidential,
+                    System::RecessedResidential,
+                    System::RecessedResidential,
+                    System::RecessedResidential,
+                    System::RecessedResidential,
+                    System::RecessedResidential,
+                    System::RecessedResidential,
+                    System::ConcreteFrame,
+                    System::ConcreteFrame,
+                    System::Residential,
+                ];
+                RES[(m as usize) % RES.len()]
+            }
+        }
+        HighriseRegion::NorthAmerica => {
+            let office = matches!(use_kind, BuildingUse::Commercial | BuildingUse::Civic)
+                || (use_kind == BuildingUse::Unknown
+                    && (urban_glazed_prior || (height >= 90.0 && key % 4 != 0)));
+            if office {
+                const TABLE: [System; 16] = [
+                    System::StoneOffice,
+                    System::BronzeOffice,
+                    System::ClearOffice,
+                    System::SilverOffice,
+                    System::StoneOffice,
+                    System::BronzeOffice,
+                    System::ClearOffice,
+                    System::SilverOffice,
+                    System::StoneOffice,
+                    System::BronzeOffice,
+                    System::ClearOffice,
+                    System::SilverOffice,
+                    System::StoneOffice,
+                    System::BronzeOffice,
+                    System::ClearOffice,
+                    System::HorizontalOffice,
+                ];
+                TABLE[(m as usize) % TABLE.len()]
+            } else if is_miami_coast(location_rad) {
+                match m % 5 {
+                    0..=2 => System::RecessedResidential,
+                    3 => System::Residential,
+                    _ => System::ConcreteFrame,
+                }
+            } else {
+                match key % 4 {
+                    0 => System::ConcreteFrame,
+                    1 => System::RecessedResidential,
+                    _ => System::Residential,
+                }
+            }
+        }
+        HighriseRegion::Default => unreachable!(),
+    }
+}
+
+/// Deterministic high-rise facade shader variant (`face_ao` bits `13..=14`):
+/// - `0`: standard detailed curtain wall / office / residential facade
+/// - `2`: Diagrid / braced-frame supertall curtain wall
+/// - `3`: Recessed balcony / Asian high-rise / ribbed brise-soleil tower
+pub(crate) fn facade_variant(
+    system: System,
+    height: f32,
+    seed: u64,
+    location_rad: (f64, f64),
+) -> u8 {
+    let region = HighriseRegion::from_location(location_rad);
+    let m = mix_seed(seed ^ 0x5641_5249_414e_5432);
+    if !system.residential() && system != System::StoneOffice {
+        let diagrid_pct = match region {
+            HighriseRegion::GulfAndModernAsiaCbd | HighriseRegion::EastAsiaMetro
+                if height >= 95.0 =>
+            {
+                22
+            }
+            HighriseRegion::NorthAmerica if height >= 100.0 => 18,
+            HighriseRegion::Default if height >= 115.0 => 14,
+            _ => 0,
+        };
+        if diagrid_pct > 0 && (m % 100) < diagrid_pct {
+            return 2;
+        }
+    }
+    if system == System::RecessedResidential {
+        return 3;
+    }
+    if system.residential()
+        && (matches!(
+            region,
+            HighriseRegion::GulfAndModernAsiaCbd | HighriseRegion::EastAsiaMetro
+        ) || is_miami_coast(location_rad))
+        && (m % 100) < 45
+    {
+        return 3;
+    }
+    0
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -391,5 +627,68 @@ mod tests {
             }
         }
         assert_eq!(resolve(BuildingDesign::default(), 180.0, 0), None);
+    }
+
+    #[test]
+    fn regional_skyline_mixes_and_diagrid_recessed_variants_match_city_idioms() {
+        let dubai = (25.1972_f64.to_radians(), 55.2744_f64.to_radians());
+        let nyc = (40.7545_f64.to_radians(), (-73.98_f64).to_radians());
+        let tokyo = (35.6895_f64.to_radians(), 139.6917_f64.to_radians());
+
+        let mut dubai_glass = 0usize;
+        let mut dubai_diagrid = 0usize;
+        let mut nyc_stone = 0usize;
+        let mut nyc_bronze = 0usize;
+        let mut nyc_diagrid = 0usize;
+        let mut tokyo_recessed = 0usize;
+
+        for seed in 0..200_u64 {
+            let ds = fallback_system_for_location(BuildingUse::Unknown, 140.0, seed, false, dubai);
+            if matches!(
+                ds,
+                System::ClearOffice
+                    | System::SilverOffice
+                    | System::BronzeOffice
+                    | System::HorizontalOffice
+            ) {
+                dubai_glass += 1;
+            }
+            if facade_variant(ds, 140.0, seed, dubai) == 2 {
+                dubai_diagrid += 1;
+            }
+
+            let ns = fallback_system_for_location(BuildingUse::Commercial, 140.0, seed, false, nyc);
+            nyc_stone += usize::from(ns == System::StoneOffice);
+            nyc_bronze += usize::from(ns == System::BronzeOffice);
+            if facade_variant(ns, 140.0, seed, nyc) == 2 {
+                nyc_diagrid += 1;
+            }
+
+            let ts =
+                fallback_system_for_location(BuildingUse::Residential, 70.0, seed, false, tokyo);
+            if facade_variant(ts, 70.0, seed, tokyo) == 3 {
+                tokyo_recessed += 1;
+            }
+        }
+        assert!(
+            dubai_glass >= 140,
+            "Dubai must strongly favor glass towers: {dubai_glass}/200"
+        );
+        assert!(
+            dubai_diagrid >= 20,
+            "Dubai supertalls should get diagrid variant: {dubai_diagrid}"
+        );
+        assert!(
+            nyc_stone >= 30 && nyc_bronze >= 30,
+            "NYC needs Art Deco limestone and bronze towers"
+        );
+        assert!(
+            nyc_diagrid >= 12,
+            "NYC tall modern towers should include diagrid variant: {nyc_diagrid}"
+        );
+        assert!(
+            tokyo_recessed >= 130,
+            "Tokyo residential high-rises should strongly favor variant 3: {tokyo_recessed}/200"
+        );
     }
 }

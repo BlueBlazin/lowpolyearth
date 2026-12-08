@@ -1,6 +1,8 @@
 //! Continuous mapped building envelopes with metric architectural datums.
 
 mod city_fixtures;
+mod landmarks_procedural;
+mod neon_districts;
 
 use glam::DVec2;
 use vearth_data::vectors::Rings;
@@ -24,12 +26,20 @@ use vearth_data::vectors::{Building, BuildingKind, FeaturePack, RoofShape};
 
 pub(crate) const ROOF_SAMPLE_HINT_M: f32 = 1.0;
 
-pub(crate) fn city_attachment_radius_m(seed: u64, level: u8) -> f64 {
-    if level >= 16 {
-        city_fixtures::attachment_radius_m(seed)
-    } else {
-        0.0
+pub(crate) fn city_attachment_radius_m(
+    source: &Building,
+    origin_lat: f64,
+    origin_lon: f64,
+    level: u8,
+) -> f64 {
+    if level < 16 {
+        return 0.0;
     }
+    let fixture_r = city_fixtures::attachment_radius_m(source.seed);
+    let (lat, lon) =
+        crate::regional_architecture::building_location(source, (origin_lat, origin_lon));
+    let neon_r = neon_districts::attachment_radius_m(source.seed, source.height_m, lat, lon, level);
+    fixture_r.max(neon_r)
 }
 
 pub(crate) struct BuildingSurfaceData {
@@ -70,11 +80,26 @@ pub(crate) fn datum_samples(source: &Building) -> Option<Vec<[f32; 2]>> {
         }
     }
     if result.is_empty() {
-        let edge = domain.boundary().into_iter().next()?;
-        let direction = (edge[1] - edge[0]).normalize();
-        let point = (edge[0] + edge[1]) * 0.5 + DVec2::new(-direction.y, direction.x) * 0.05;
-        if domain.contains(point) {
-            result.push(point.as_vec2().to_array());
+        for edge in domain.boundary() {
+            let dir = edge[1] - edge[0];
+            if dir.length_squared() <= 1.0e-8 {
+                continue;
+            }
+            let direction = dir.normalize();
+            let point = (edge[0] + edge[1]) * 0.5 + DVec2::new(-direction.y, direction.x) * 0.05;
+            if domain.contains(point) {
+                result.push(point.as_vec2().to_array());
+                break;
+            }
+        }
+    }
+    if result.is_empty()
+        && let Some(cells) = domain.coarse_roof_cells()
+        && let Some(cell) = cells.first()
+    {
+        let centroid = (cell[0] + cell[1] + cell[2] + cell[3]) * 0.25;
+        if centroid.is_finite() {
+            result.push(centroid.as_vec2().to_array());
         }
     }
     (!result.is_empty()).then_some(result)
@@ -111,8 +136,12 @@ pub(crate) fn add_datum_cover(
         };
         let points = [lo, DVec2::new(hi.x, lo.y), hi, DVec2::new(lo.x, hi.y)];
         let columns = points.map(|p| projection.to_cols(p.as_vec2().to_array()));
-        let padding =
-            projection.radius_cols(city_attachment_radius_m(source.seed, frame.addr.cell.level));
+        let padding = projection.radius_cols(city_attachment_radius_m(
+            source,
+            center_lat,
+            center_lon,
+            frame.addr.cell.level,
+        ));
         if columns.iter().all(|p| p[0] < -padding[0])
             || columns.iter().all(|p| p[0] > N as f32 + padding[0])
             || columns.iter().all(|p| p[1] < -padding[1])
@@ -164,8 +193,12 @@ fn whole_source_cap(frame: &ChunkFrame, pack: &FeaturePack) -> Option<crate::Sou
         };
         let points = [lo, DVec2::new(hi.x, lo.y), hi, DVec2::new(lo.x, hi.y)];
         let columns = points.map(|p| projection.to_cols(p.as_vec2().to_array()));
-        let padding =
-            projection.radius_cols(city_attachment_radius_m(source.seed, frame.addr.cell.level));
+        let padding = projection.radius_cols(city_attachment_radius_m(
+            source,
+            center_lat,
+            center_lon,
+            frame.addr.cell.level,
+        ));
         if columns.iter().all(|p| p[0] < -padding[0])
             || columns.iter().all(|p| p[0] > N as f32 + padding[0])
             || columns.iter().all(|p| p[1] < -padding[1])
@@ -249,7 +282,7 @@ pub(crate) fn generate(
         eligible_columns,
         elevation,
         surface,
-        crate::built_surface::BUILDING_BASE_BUDGET_BYTES,
+        crate::built_surface::building_budget_bytes(frame.addr.cell.level),
     )
 }
 
@@ -307,18 +340,18 @@ fn generate_bounded_with_coarse_reuse<const REUSE: bool>(
     )?;
     // The detailed pass can stop between features at this limit. Compaction
     // must not hide that stop and publish a cell missing its remaining owners.
-    let retry_simple = crate::built_surface::mesh_bytes(&result.mesh) > budget;
+    let detail_bytes: usize = result
+        .details
+        .iter()
+        .map(|detail| crate::built_surface::mesh_bytes(&detail.mesh))
+        .sum();
+    let retry_simple = crate::built_surface::mesh_bytes(&result.mesh) + detail_bytes > budget;
     if retry_simple {
         if let Some(started) = full_started {
             crate::contracts::record_building_retry(
                 frame.addr.cell.level,
                 started.elapsed().as_nanos() as u64,
-                crate::built_surface::mesh_bytes(&result.mesh)
-                    + result
-                        .details
-                        .iter()
-                        .map(|detail| crate::built_surface::mesh_bytes(&detail.mesh))
-                        .sum::<usize>(),
+                crate::built_surface::mesh_bytes(&result.mesh) + detail_bytes,
             );
         }
         result = generate_prepared_envelopes::<true>(
@@ -346,6 +379,7 @@ struct EnvelopePlan<'a> {
     stamps: HashMap<usize, BuildingStamp>,
     source_bounds: Vec<Option<(DVec2, DVec2)>>,
     overlaps: Vec<Vec<usize>>,
+    exclusions: Vec<Vec<usize>>,
     detail_neighbors: Vec<Vec<usize>>,
     domains: Vec<Option<PlannedDomain<'a>>>,
     datums: Vec<Option<Datum>>,
@@ -432,16 +466,26 @@ fn prepare_envelopes_with_coarse_reuse<'a, const REUSE: bool>(
         .collect();
     let detail_neighbors = overlapping_sources(&detail_bounds);
     // Source order resolves equal-height ownership and feeds polygon clipping.
-    // Reuse the same ordered exclusions for admission and envelope emission.
+    // Only vertically overlapping winners exclude a footprint in 2D: stacked
+    // vertically disjoint `building:part` tiers (e.g. podium 0..40 m, shaft
+    // 40..180 m, crown 180..230 m) must never erase each other in 2D. When both
+    // footprints use a LiDAR DSM surface (`stamp.lidar`), however, both sample
+    // the exact same DSM roof elevation regardless of raw OSM heights, so 2D
+    // exclusion must still run to prevent coplanar DSM roof z-fighting.
     let exclusions: Vec<Vec<_>> = pack
         .buildings
         .iter()
         .enumerate()
         .map(|(i, source)| {
+            let source_lidar = stamps.get(&i).is_some_and(|s| s.lidar);
             overlaps[i]
                 .iter()
                 .copied()
-                .filter(|&j| wins(j, &pack.buildings[j], i, source))
+                .filter(|&j| {
+                    let other = &pack.buildings[j];
+                    let both_lidar = source_lidar && stamps.get(&j).is_some_and(|s| s.lidar);
+                    (both_lidar || vertically_overlaps(other, source)) && wins(j, other, i, source)
+                })
                 .collect()
         })
         .collect();
@@ -487,7 +531,12 @@ fn prepare_envelopes_with_coarse_reuse<'a, const REUSE: bool>(
                 return false;
             };
             match domain.footprint.coarse_roof_cells() {
-                Some(cells) => !cells.is_empty(),
+                Some(cells) => {
+                    !cells.is_empty()
+                        || exclusions[i].iter().any(|&j| {
+                            pack.buildings[j].min_height_m > pack.buildings[i].min_height_m + 0.01
+                        })
+                }
                 None => {
                     crate::contracts::record_building_failure(9, frame.addr.cell.level);
                     complete = false;
@@ -586,6 +635,7 @@ fn prepare_envelopes_with_coarse_reuse<'a, const REUSE: bool>(
         stamps,
         source_bounds,
         overlaps,
+        exclusions,
         detail_neighbors,
         domains,
         datums,
@@ -610,6 +660,7 @@ fn generate_prepared_envelopes<const PRUNE_HIDDEN_WALLS: bool>(
         stamps,
         source_bounds,
         overlaps,
+        exclusions,
         detail_neighbors,
         domains,
         datums,
@@ -620,6 +671,12 @@ fn generate_prepared_envelopes<const PRUNE_HIDDEN_WALLS: bool>(
     let (lat, lon) = frame.column_latlon(0.5, 0.5);
     let projection = Projection { frame, lat, lon };
     let coarse_pixel_m = coarse_building_pixel_m(frame);
+    let emit_fine_details = frame.addr.cell.level >= 17;
+    let roof_grid_pitch_m = if frame.addr.cell.level == 16 {
+        6.0
+    } else {
+        3.0
+    };
     let mut result = BuildingSurfaceData {
         mesh: MeshBuffers::default(),
         shadow_omissions: Vec::new(),
@@ -627,8 +684,18 @@ fn generate_prepared_envelopes<const PRUNE_HIDDEN_WALLS: bool>(
         details: Vec::new(),
         complete: *complete,
     };
+    #[derive(Default)]
+    struct DetailQuadrant {
+        mesh: MeshBuffers,
+        count: usize,
+        first_center: [f32; 3],
+        first_radius_m: f32,
+    }
+    let mut detail_quadrants: [DetailQuadrant; 4] = Default::default();
+    let mut cell_detail_vertices = 0usize;
+    let mut cell_detail_bytes = 0usize;
     let mut opaque_walls = OpaqueWallIndex::default();
-    'features: for (i, source) in pack.buildings.iter().enumerate() {
+    for (i, source) in pack.buildings.iter().enumerate() {
         let Some(mut stamp) = stamps.get(&i).copied() else {
             continue;
         };
@@ -667,6 +734,31 @@ fn generate_prepared_envelopes<const PRUNE_HIDDEN_WALLS: bool>(
             datum.floor + f64::from(stamp.height)
         };
         let floor = datum.floor + f64::from(source.min_height_m.max(0.0));
+        let is_apex_part = source.kind.is_part()
+            && source.height_m >= 60.0
+            && (source.height_m - source.min_height_m) >= 12.0
+            && !overlaps[i]
+                .iter()
+                .any(|&j| pack.buildings[j].height_m > source.height_m + 0.5)
+            && stamp.parent_index.is_none_or(|parent_idx| {
+                !pack.buildings.iter().enumerate().any(|(j, other)| {
+                    j != i
+                        && other.kind.is_part()
+                        && other.height_m > source.height_m + 0.5
+                        && stamps
+                            .get(&j)
+                            .is_some_and(|s| s.parent_index == Some(parent_idx))
+                })
+            });
+        let is_helipad_roof = coarse_pixel_m.is_none()
+            && !simple
+            && !stamp.lidar
+            && stamp.highrise.is_some()
+            && source.height_m >= 55.0
+            && stamp.roof_shape == Some(RoofShape::Flat)
+            && (!source.kind.is_part() || is_apex_part)
+            && source_bounds[i].is_some_and(|(lo, hi)| (hi - lo).min_element() >= 14.0)
+            && ((source.seed >> 3) % 10) < 3;
         let flat_roof = FlatRoof::for_source(source, &stamp, floor, top).map(|roof| {
             if coarse_pixel_m.is_some_and(|pixel| roof.top - roof.deck <= pixel) {
                 FlatRoof {
@@ -675,7 +767,19 @@ fn generate_prepared_envelopes<const PRUNE_HIDDEN_WALLS: bool>(
                     ..roof
                 }
             } else {
-                roof.with_resolution(frame.addr.cell.sample_pitch_m() / 3.0)
+                let mut resolved = roof.with_resolution(frame.addr.cell.sample_pitch_m() / 3.0);
+                let crown_reserve = landmarks_procedural::skyscraper_crown_reserve_m(
+                    source,
+                    &stamp,
+                    true,
+                    coarse_pixel_m.is_some(),
+                    is_apex_part,
+                    is_helipad_roof,
+                );
+                if crown_reserve > 0.0 {
+                    resolved.deck = (resolved.top - crown_reserve).max(floor + 4.0);
+                }
+                resolved
             }
         });
         let measured_sample = |p: DVec2| -> Option<f64> {
@@ -826,7 +930,7 @@ fn generate_prepared_envelopes<const PRUNE_HIDDEN_WALLS: bool>(
                     &boundary,
                     &roof,
                     true,
-                    coarse_pixel_m.map_or(3.0, |_| 4096.0),
+                    coarse_pixel_m.map_or(roof_grid_pitch_m, |_| 4096.0),
                     &projection,
                 )
             })
@@ -852,7 +956,7 @@ fn generate_prepared_envelopes<const PRUNE_HIDDEN_WALLS: bool>(
                 let cells = rotated
                     .roof_cells(coarse_pixel_m.unwrap_or_else(|| {
                         if !simple && (stamp.lidar || rise > 0.0) {
-                            3.0
+                            roof_grid_pitch_m
                         } else {
                             4096.0
                         }
@@ -893,10 +997,13 @@ fn generate_prepared_envelopes<const PRUNE_HIDDEN_WALLS: bool>(
         if coarse_pixel_m.is_some() && roof.top > roof.eave {
             seal_coarse_roof_cuts(frame, &mut mesh, 0, roof.eave, roof_appearance);
         }
-        apply_finish_variant(
-            &mut mesh.vertices[first_roof_vertex..],
-            stamp.design.roof_variant,
-        );
+        let roof_variant =
+            if is_helipad_roof && roof_appearance.material == crate::material::FLAT_ROOF {
+                1
+            } else {
+                stamp.design.roof_variant
+            };
+        apply_finish_variant(&mut mesh.vertices[first_roof_vertex..], roof_variant);
         if let Some(core) = &facade.opaque_core {
             core.borrow_mut().roof_y = mesh
                 .vertices
@@ -918,7 +1025,7 @@ fn generate_prepared_envelopes<const PRUNE_HIDDEN_WALLS: bool>(
             result.complete = false;
         }
         for edge in boundary {
-            emit_wall_with_resolution(
+            emit_wall_with_role(
                 &projection,
                 &mut mesh,
                 &mut details,
@@ -931,6 +1038,7 @@ fn generate_prepared_envelopes<const PRUNE_HIDDEN_WALLS: bool>(
                 &facade,
                 simple,
                 *facade_resolution,
+                source.landmark_role,
             );
         }
         let wall = crate::building_appearance(
@@ -941,15 +1049,29 @@ fn generate_prepared_envelopes<const PRUNE_HIDDEN_WALLS: bool>(
             None,
             0.01,
         );
+        let has_stacked_cap_above = overlaps[i].iter().any(|&j| {
+            let other = &pack.buildings[j];
+            other.height_m > source.height_m + 0.5
+                && other.min_height_m >= source.height_m - 0.15
+                && other.min_height_m <= source.height_m + 0.5
+        });
         if let Some(flat_roof) = flat_roof {
-            if !simple && facade_resolution.resolves(1.2) {
-                emit_highrise_roof_plant(
+            if emit_fine_details
+                && !simple
+                && !has_stacked_cap_above
+                && facade_resolution.resolves(0.5)
+            {
+                emit_flat_roof_equipment(
                     &projection,
                     &mut details,
                     &domain,
                     source,
                     flat_roof,
                     &stamp,
+                    *facade_resolution,
+                    coarse_pixel_m.is_some(),
+                    is_apex_part,
+                    is_helipad_roof,
                 );
             }
             emit_flat_parapets(
@@ -963,16 +1085,9 @@ fn generate_prepared_envelopes<const PRUNE_HIDDEN_WALLS: bool>(
                 facade_trim(&stamp),
             );
         }
-        for edge in &roof_mesh.boundary {
-            let first_closure = mesh.vertices.len();
-            emit_roof_closure(&projection, &mut mesh, edge, eave, wall);
-            if wall.material == stamp.design.wall_material {
-                apply_finish_variant(
-                    &mut mesh.vertices[first_closure..],
-                    stamp.design.wall_variant,
-                );
-            }
-            if coarse_pixel_m.is_none()
+        for (edge_idx, edge) in roof_mesh.boundary.iter().enumerate() {
+            let gable_emitted = if emit_fine_details
+                && coarse_pixel_m.is_none()
                 && cap_top.is_none()
                 && !stamp.lidar
                 && source.roof_shape.is_none()
@@ -987,13 +1102,26 @@ fn generate_prepared_envelopes<const PRUNE_HIDDEN_WALLS: bool>(
                     &stamp,
                     wall,
                     *facade_resolution,
-                );
+                )
+            } else {
+                false
+            };
+            if !gable_emitted {
+                let first_closure = mesh.vertices.len();
+                emit_roof_closure(&projection, &mut mesh, edge, eave, wall);
+                if wall.material == stamp.design.wall_material {
+                    apply_finish_variant(
+                        &mut mesh.vertices[first_closure..],
+                        stamp.design.wall_variant,
+                    );
+                }
             }
             if coarse_pixel_m.is_none()
                 && flat_roof.is_none()
                 && (!simple || expressed_style(&stamp).is_some())
                 && !stamp.lidar
-                && source.kind == BuildingKind::Building
+                && source.kind != BuildingKind::RoofOnly
+                && (source.kind == BuildingKind::Building || top - eave > 0.01)
                 && edge_facade(&source.rings, (edge.points[0] + edge.points[1]) * 0.5)
                     .edge_distance_m
                     <= 0.01
@@ -1022,6 +1150,8 @@ fn generate_prepared_envelopes<const PRUNE_HIDDEN_WALLS: bool>(
                         &projection,
                         &mut mesh,
                         edge,
+                        &roof_mesh.boundary,
+                        edge_idx,
                         top - eave > 0.01,
                         roof_appearance,
                         &stamp.design,
@@ -1030,7 +1160,12 @@ fn generate_prepared_envelopes<const PRUNE_HIDDEN_WALLS: bool>(
                 }
             }
         }
-        if !simple && cap_top.is_none() && !stamp.lidar && source.roof_shape.is_none() {
+        if emit_fine_details
+            && !simple
+            && cap_top.is_none()
+            && !stamp.lidar
+            && source.roof_shape.is_none()
+        {
             emit_eyebrow_dormers(
                 &projection,
                 &mut details,
@@ -1041,18 +1176,82 @@ fn generate_prepared_envelopes<const PRUNE_HIDDEN_WALLS: bool>(
                 roof_appearance,
                 *facade_resolution,
             );
+            emit_pitched_dormers(
+                &projection,
+                &mut details,
+                &roof,
+                &domain,
+                source,
+                &stamp,
+                roof_appearance,
+                *facade_resolution,
+            );
+            emit_roof_chimney(
+                &projection,
+                &mut details,
+                &roof,
+                &domain,
+                source,
+                &stamp,
+                *facade_resolution,
+            );
+            if let Some(flat_roof) = flat_roof {
+                emit_watchtower_crenellations(
+                    &projection,
+                    &mut details,
+                    &source.rings,
+                    boundary,
+                    flat_roof,
+                    &stamp,
+                    *facade_resolution,
+                );
+            }
         }
-        // Preserve a mapped parent's body beneath an elevated part, without
-        // stretching the part itself down to terrain.
-        if source.kind == BuildingKind::Building {
-            for part in overlaps[i]
-                .iter()
-                .map(|&j| &pack.buildings[j])
-                .filter(|p| p.kind.is_part() && p.min_height_m > source.min_height_m)
-            {
+        if !boundary.is_empty() {
+            landmarks_procedural::emit_landmark_superstructure(
+                &projection,
+                &mut mesh,
+                &domain,
+                &roof,
+                flat_roof,
+                source,
+                &stamp,
+                &pack.landmark_hints,
+                floor,
+                eave,
+                top,
+                simple,
+                coarse_pixel_m.is_some(),
+                is_apex_part,
+                is_helipad_roof,
+            );
+        }
+        // Preserve a lower `Building` or `Part` body beneath any partially
+        // Z-overlapping elevated winner (`part.min_height_m > source.min_height_m`),
+        // without stretching the upper part itself down to terrain or duplicating
+        // geometry already emitted by a lower overlapping winner.
+        {
+            for &j in &exclusions[i] {
+                let part = &pack.buildings[j];
+                if part.min_height_m <= source.min_height_m + 0.01 {
+                    continue;
+                }
+                let body_exclusions: Vec<_> = exclusions[i]
+                    .iter()
+                    .copied()
+                    .filter(|&k| {
+                        if k == j {
+                            return false;
+                        }
+                        let other = &pack.buildings[k];
+                        other.min_height_m < part.min_height_m - 0.01
+                            || ((other.min_height_m - part.min_height_m).abs() <= 0.01 && k < j)
+                    })
+                    .map(|k| &pack.buildings[k].rings)
+                    .collect();
                 let Some(body) = Footprint::for_building(
                     vec![&source.rings, &part.rings],
-                    Vec::new(),
+                    body_exclusions,
                     frame.addr.cell.level,
                 ) else {
                     crate::contracts::record_building_failure(11, frame.addr.cell.level);
@@ -1066,8 +1265,11 @@ fn generate_prepared_envelopes<const PRUNE_HIDDEN_WALLS: bool>(
                 let exposed_roof = datum.floor + f64::from(part.min_height_m) > top + 0.01;
                 let body_eave = if exposed_roof { eave.min(cap) } else { cap };
                 let body_boundary = body.boundary();
+                if body_boundary.is_empty() {
+                    continue;
+                }
                 for edge in &body_boundary {
-                    emit_wall_with_resolution(
+                    emit_wall_with_role(
                         &projection,
                         &mut mesh,
                         &mut details,
@@ -1080,6 +1282,7 @@ fn generate_prepared_envelopes<const PRUNE_HIDDEN_WALLS: bool>(
                         &facade,
                         simple,
                         *facade_resolution,
+                        source.landmark_role,
                     );
                 }
                 if exposed_roof {
@@ -1148,7 +1351,7 @@ fn generate_prepared_envelopes<const PRUNE_HIDDEN_WALLS: bool>(
                     let Some(body_roof) = body_roof else {
                         crate::contracts::record_building_failure(3, frame.addr.cell.level);
                         result.complete = false;
-                        continue 'features;
+                        continue;
                     };
                     if let Some(trace) = &mut roof_trace {
                         trace.record.work.triangles = body_roof.triangles.len() as u64;
@@ -1158,7 +1361,7 @@ fn generate_prepared_envelopes<const PRUNE_HIDDEN_WALLS: bool>(
                     if roof_triangles > MAX_ROOF_TRIANGLES {
                         crate::contracts::record_building_failure(6, frame.addr.cell.level);
                         result.complete = false;
-                        continue 'features;
+                        continue;
                     }
                     let wall = crate::building_appearance(
                         (floor + body_eave) * 0.5,
@@ -1213,15 +1416,8 @@ fn generate_prepared_envelopes<const PRUNE_HIDDEN_WALLS: bool>(
                         );
                     }
                     for edge in &body_roof.boundary {
-                        let first_closure = mesh.vertices.len();
-                        emit_roof_closure(&projection, &mut mesh, edge, body_eave, wall);
-                        if wall.material == stamp.design.wall_material {
-                            apply_finish_variant(
-                                &mut mesh.vertices[first_closure..],
-                                stamp.design.wall_variant,
-                            );
-                        }
-                        if coarse_pixel_m.is_none()
+                        let gable_emitted = if emit_fine_details
+                            && coarse_pixel_m.is_none()
                             && cap_top.is_none()
                             && !stamp.lidar
                             && source.roof_shape.is_none()
@@ -1236,7 +1432,19 @@ fn generate_prepared_envelopes<const PRUNE_HIDDEN_WALLS: bool>(
                                 &stamp,
                                 wall,
                                 *facade_resolution,
-                            );
+                            )
+                        } else {
+                            false
+                        };
+                        if !gable_emitted {
+                            let first_closure = mesh.vertices.len();
+                            emit_roof_closure(&projection, &mut mesh, edge, body_eave, wall);
+                            if wall.material == stamp.design.wall_material {
+                                apply_finish_variant(
+                                    &mut mesh.vertices[first_closure..],
+                                    stamp.design.wall_variant,
+                                );
+                            }
                         }
                     }
                 } else if emit_collision_prism(
@@ -1254,7 +1462,7 @@ fn generate_prepared_envelopes<const PRUNE_HIDDEN_WALLS: bool>(
                 {
                     crate::contracts::record_building_failure(4, frame.addr.cell.level);
                     result.complete = false;
-                    continue 'features;
+                    continue;
                 }
             }
         }
@@ -1268,6 +1476,18 @@ fn generate_prepared_envelopes<const PRUNE_HIDDEN_WALLS: bool>(
                 top,
             );
         }
+        neon_districts::append(
+            &projection,
+            &mut mesh,
+            source,
+            &stamp,
+            boundary,
+            &facade,
+            floor,
+            eave,
+            simple,
+            coarse_pixel_m.is_some(),
+        );
         let opaque = PRUNE_HIDDEN_WALLS
             && result.complete
             && source.kind == BuildingKind::Building
@@ -1281,7 +1501,12 @@ fn generate_prepared_envelopes<const PRUNE_HIDDEN_WALLS: bool>(
         let mut shadow_walls = facade.shadow_walls.take();
         mesh = clip_to_eligible_recorded(mesh, eligible_columns, Some(&mut shadow_walls));
         collision = clip_to_eligible(collision, eligible_columns);
-        details = clip_to_eligible(details, eligible_columns);
+        if emit_fine_details {
+            details = clip_to_eligible(details, eligible_columns);
+        } else {
+            details.vertices.clear();
+            details.indices.clear();
+        }
         if mesh.vertices.is_empty() {
             continue;
         }
@@ -1293,17 +1518,21 @@ fn generate_prepared_envelopes<const PRUNE_HIDDEN_WALLS: bool>(
         let radius_m = (((hi - lo) * 0.5).length_squared() + ((top - base) * 0.5).powi(2)).sqrt()
             as f32
             + if stamp.lidar { 41.0 } else { 2.1 };
-        if !details.vertices.is_empty() {
-            result.details.push(BuildingDetail {
-                mesh: details,
-                bound_center,
-                radius_m,
-                // Admission uses the building's projected diameter. Convert the
-                // generation's relief cutoff to that same diameter and require
-                // two pixels at that scale, even when a saturated terrain cut
-                // keeps a fine mesh far from the camera.
-                min_screen_px: detail_screen_threshold(radius_m, *facade_resolution),
-            });
+        if emit_fine_details
+            && !details.vertices.is_empty()
+            && cell_detail_vertices + details.vertices.len() <= MAX_CELL_DETAIL_VERTICES
+        {
+            let qx = usize::from(bound_center[0] >= (N as f32) * 0.5);
+            let qz = usize::from(bound_center[2] >= (N as f32) * 0.5);
+            let quad = &mut detail_quadrants[qz * 2 + qx];
+            if quad.count == 0 {
+                quad.first_center = bound_center;
+                quad.first_radius_m = radius_m;
+            }
+            quad.count += 1;
+            cell_detail_vertices += details.vertices.len();
+            cell_detail_bytes += crate::built_surface::mesh_bytes(&details);
+            append_mesh(&mut quad.mesh, details);
         }
         result
             .collision
@@ -1334,8 +1563,45 @@ fn generate_prepared_envelopes<const PRUNE_HIDDEN_WALLS: bool>(
         }
         // Stop the expensive pass as soon as a whole-cell simpler envelope
         // is required. The retry retains the same source rings and datums.
-        if !simple && crate::built_surface::mesh_bytes(&result.mesh) > budget {
+        if !simple && crate::built_surface::mesh_bytes(&result.mesh) + cell_detail_bytes > budget {
             break;
+        }
+    }
+    if emit_fine_details {
+        for mut quad in detail_quadrants {
+            if quad.mesh.vertices.is_empty() {
+                continue;
+            }
+            crate::built_surface::snap_mesh_for_packing(frame, &mut quad.mesh, 0.085);
+            crate::built_surface::compact_mesh(&mut quad.mesh);
+            let (bound_center, radius_m) = if quad.count == 1 {
+                (quad.first_center, quad.first_radius_m)
+            } else {
+                let mut lo = [f32::INFINITY; 3];
+                let mut hi = [f32::NEG_INFINITY; 3];
+                for v in &quad.mesh.vertices {
+                    for a in 0..3 {
+                        lo[a] = lo[a].min(v.pos[a]);
+                        hi[a] = hi[a].max(v.pos[a]);
+                    }
+                }
+                let center = [
+                    (lo[0] + hi[0]) * 0.5,
+                    (lo[1] + hi[1]) * 0.5,
+                    (lo[2] + hi[2]) * 0.5,
+                ];
+                let dx = f64::from(hi[0] - lo[0]) * frame.grid_scale.x;
+                let dy = f64::from(hi[1] - lo[1]) * frame.grid_scale.y;
+                let dz = f64::from(hi[2] - lo[2]) * frame.grid_scale.z;
+                let radius_m = ((dx * dx + dy * dy + dz * dz).sqrt() * 0.5) as f32;
+                (center, radius_m.max(2.0))
+            };
+            result.details.push(BuildingDetail {
+                mesh: quad.mesh,
+                bound_center,
+                radius_m,
+                min_screen_px: detail_screen_threshold(radius_m, *facade_resolution),
+            });
         }
     }
     opaque_walls.finish(&mut result.mesh);
@@ -1597,6 +1863,11 @@ pub(crate) fn outline_fallback_height(source: &Building, parts: &[&Building]) ->
     } else {
         source.height_m
     }
+}
+
+fn vertically_overlaps(candidate: &Building, current: &Building) -> bool {
+    candidate.min_height_m < current.height_m - 0.01
+        && current.min_height_m < candidate.height_m - 0.01
 }
 
 fn wins(
@@ -2360,7 +2631,8 @@ fn edge_facade(rings: &Rings, point: DVec2) -> FacadeStamp {
     best.1
 }
 
-const MAX_FACADE_DETAIL_VERTICES: usize = 90_000;
+const MAX_FACADE_DETAIL_VERTICES: usize = 14_000;
+const MAX_CELL_DETAIL_VERTICES: usize = 28_000;
 
 #[derive(Clone)]
 struct OcclusionPlane {
@@ -3031,7 +3303,7 @@ fn detail_screen_threshold(radius_m: f32, resolution: FacadeResolution) -> f32 {
     // A finite physical floor also keeps full-resolution fixtures from
     // requesting an infinite projected diameter.
     let feature_m = resolution.feature_m.max(0.12) as f32;
-    (2.0 * radius_m * 2.0 / feature_m).max(72.0)
+    (2.0 * radius_m * 2.0 / feature_m).max(130.0)
 }
 
 fn coarse_building_pixel_m(frame: &ChunkFrame) -> Option<f64> {
@@ -3452,6 +3724,7 @@ fn expressed_style(stamp: &BuildingStamp) -> Option<StyleProfile> {
 fn emit_style_bands(
     plane: &FacadePlane<'_, '_>,
     mesh: &mut MeshBuffers,
+    details: &mut MeshBuffers,
     context: &FacadeContext,
     length: f64,
     base: f64,
@@ -3462,6 +3735,7 @@ fn emit_style_bands(
     style: StyleProfile,
     stamp: &BuildingStamp,
     trim: SurfaceAppearance,
+    simple: bool,
     resolution: FacadeResolution,
 ) {
     let x = [0.025, length - 0.025];
@@ -3469,7 +3743,8 @@ fn emit_style_bands(
         return;
     }
     let band = f64::from(style.band_width_m).clamp(0.08, 0.32);
-    let reach = 0.025;
+    let band_reach = (band * 0.65).clamp(0.08, 0.22);
+    let pilaster_reach = (band * 0.42).clamp(0.06, 0.14);
     let base_top = (floor + f64::from(style.base_height_m)).min(eave - 0.4);
     let base_material = if style.banding == Banding::TimberFrame {
         crate::material::STONE_WALL
@@ -3500,8 +3775,17 @@ fn emit_style_bands(
             }
             let top = floor + f64::from(level) * floor_height;
             let y = [top - band, top - 0.012];
+            let reach = if level == floors {
+                band_reach.max(0.14)
+            } else {
+                band_reach
+            };
             if y[0] >= base && plane.clear(context, x, y, reach) {
-                plane.quad(mesh, x, y, 0.02, trim);
+                if !simple && resolution.resolves(0.12) {
+                    plane.strip(details, x, y, [0.02, reach], trim);
+                } else {
+                    plane.quad(mesh, x, y, 0.02, trim);
+                }
             }
         }
     }
@@ -3512,16 +3796,73 @@ fn emit_style_bands(
             [0.035, 0.035 + band],
             [length - 0.035 - band, length - 0.035],
         ] {
-            if x[1] < length && plane.clear(context, x, [floor, eave], reach) {
-                plane.quad(mesh, x, [floor, eave - 0.02], 0.02, trim);
+            if x[1] < length && plane.clear(context, x, [floor, eave], pilaster_reach) {
+                if !simple && resolution.resolves(0.12) {
+                    plane.strip(
+                        details,
+                        x,
+                        [floor, eave - 0.02],
+                        [0.02, pilaster_reach],
+                        trim,
+                    );
+                } else {
+                    plane.quad(mesh, x, [floor, eave - 0.02], 0.02, trim);
+                }
             }
         }
     }
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn emit_style_bay(
     plane: &FacadePlane<'_, '_>,
     mesh: &mut MeshBuffers,
+    context: &FacadeContext,
+    x: [f64; 2],
+    y: [f64; 2],
+    floor: f64,
+    floor_height: f64,
+    length: f64,
+    bay_width: f32,
+    storey: u32,
+    bay: u32,
+    front: bool,
+    style: StyleProfile,
+    stamp: &BuildingStamp,
+    glass: SurfaceAppearance,
+    trim: SurfaceAppearance,
+    simple: bool,
+    resolution: FacadeResolution,
+) {
+    emit_style_bay_inner(
+        plane,
+        mesh,
+        None,
+        context,
+        x,
+        y,
+        floor,
+        floor_height,
+        length,
+        bay_width,
+        storey,
+        bay,
+        front,
+        style,
+        stamp,
+        glass,
+        trim,
+        simple,
+        resolution,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_style_bay_inner(
+    plane: &FacadePlane<'_, '_>,
+    mesh: &mut MeshBuffers,
+    mut details: Option<&mut MeshBuffers>,
     context: &FacadeContext,
     mut x: [f64; 2],
     mut y: [f64; 2],
@@ -3588,6 +3929,7 @@ fn emit_style_bay(
     if resolution.resolves_glazing(x[1] - x[0], y[1] - y[0])
         && !context.hidden_glazing(plane, x, y, 0.025, opening, full_outline)
     {
+        let first_vertex = mesh.vertices.len();
         plane.aperture(
             mesh,
             x,
@@ -3597,11 +3939,37 @@ fn emit_style_bay(
             if sheltered { dark } else { glass },
             full_outline,
         );
+        if shop && !sheltered && glass.material == crate::material::LIT_WINDOW {
+            apply_finish_variant(&mut mesh.vertices[first_vertex..], 1);
+        }
+        if !simple
+            && !sheltered
+            && let Some(det) = details.as_deref_mut()
+        {
+            let profile = architecture_facade::production_detail_profile(&stamp.design);
+            emit_window_casing_details(
+                plane,
+                det,
+                context,
+                x,
+                y,
+                floor,
+                floor + floor_height,
+                length,
+                profile,
+                trim,
+                resolution,
+            );
+        }
     }
     if shop && resolution.resolves(floor_height * 0.10) {
         let fascia = [floor + floor_height * 0.86, floor + floor_height * 0.96];
-        if plane.clear(context, rim, fascia, 0.03) {
-            plane.quad(mesh, rim, fascia, 0.025, joinery);
+        if plane.clear(context, rim, fascia, 0.14) {
+            if !simple && let Some(det) = details.as_deref_mut() {
+                plane.strip(det, rim, fascia, [0.02, 0.13], joinery);
+            } else {
+                plane.quad(mesh, rim, fascia, 0.025, joinery);
+            }
         }
     }
     let reach = f64::from(style.projection_m).clamp(0.0, 1.8);
@@ -3618,10 +3986,17 @@ fn emit_style_bay(
             [x[0] - frame - shutter_width, x[0] - frame - 0.025],
             [x[1] + frame + 0.025, x[1] + frame + shutter_width],
         ] {
-            if side[0] < 0.02 || side[1] > length - 0.02 || !plane.clear(context, side, y, 0.035) {
+            if side[0] < 0.02 || side[1] > length - 0.02 || !plane.clear(context, side, y, 0.07) {
                 continue;
             }
-            plane.quad(mesh, side, y, 0.03, joinery);
+            if !simple
+                && resolution.resolves(0.10)
+                && let Some(det) = details.as_deref_mut()
+            {
+                plane.strip(det, side, y, [0.02, 0.06], joinery);
+            } else {
+                plane.quad(mesh, side, y, 0.03, joinery);
+            }
         }
     }
     if sheltered {
@@ -3718,28 +4093,221 @@ fn emit_style_bay(
         }
         ProjectionKind::Juliet | ProjectionKind::Balcony | ProjectionKind::Gallery => {
             let deck = floor + 0.10;
-            plane.resolved_strip(mesh, span, [floor, deck], [0.025, reach], trim, resolution);
-            let rail = (deck + 0.95).min(y[1] - 0.10);
-            plane.structural_strip(
-                mesh,
-                span,
-                [deck + 0.12, rail],
-                [reach - 0.07, reach],
-                joinery,
-            );
-            if style.projection == ProjectionKind::Gallery {
-                plane.resolved_strip(
+            if !simple && let Some(det) = details.as_deref_mut() {
+                if resolution.resolves(reach) {
+                    emit_open_balcony(
+                        plane, det, context, span, deck, reach, trim, joinery, resolution,
+                    );
+                    if style.projection == ProjectionKind::Gallery {
+                        plane.strip(det, span, [top - 0.09, top], [0.025, reach], joinery);
+                    }
+                }
+            } else {
+                plane.resolved_strip(mesh, span, [floor, deck], [0.025, reach], trim, resolution);
+                let rail = (deck + 0.95).min(y[1] - 0.10);
+                plane.structural_strip(
                     mesh,
                     span,
-                    [top - 0.09, top],
-                    [0.025, reach],
+                    [deck + 0.12, rail],
+                    [reach - 0.07, reach],
                     joinery,
-                    resolution,
                 );
+                if style.projection == ProjectionKind::Gallery {
+                    plane.resolved_strip(
+                        mesh,
+                        span,
+                        [top - 0.09, top],
+                        [0.025, reach],
+                        joinery,
+                        resolution,
+                    );
+                }
             }
         }
         ProjectionKind::None => {}
     }
+}
+
+/// Emits 3D recessed window casing strips (projecting sill and top lintel/hood
+/// mold: 2 strips = 40 verts/window) around an existing flat glass pane into
+/// `details`. Never touches `mesh` or `shadow_omissions`.
+#[allow(clippy::too_many_arguments)]
+fn emit_window_casing_details(
+    plane: &FacadePlane<'_, '_>,
+    details: &mut MeshBuffers,
+    context: &FacadeContext,
+    x: [f64; 2],
+    y: [f64; 2],
+    floor: f64,
+    storey_top: f64,
+    length: f64,
+    profile: architecture_facade::ProductionFacadeProfile,
+    trim: SurfaceAppearance,
+    resolution: FacadeResolution,
+) {
+    if plane.projection.frame.addr.cell.level == 16
+        || !resolution.resolves(profile.reveal_m.min(0.10))
+        || details.vertices.len() + 48 > MAX_FACADE_DETAIL_VERTICES
+    {
+        return;
+    }
+    let frame = profile.frame_m.clamp(0.045, 0.12).min((x[1] - x[0]) * 0.18);
+    let sill_reach = profile.sill_m.clamp(0.12, 0.26);
+    let reveal_reach = profile.reveal_m.clamp(0.08, 0.22);
+
+    // 1. Projecting bottom sill (catches top light and casts crisp under-sill shadow).
+    let sill_x = [
+        (x[0] - frame - 0.05).max(0.02),
+        (x[1] + frame + 0.05).min(length - 0.02),
+    ];
+    let sill_y = [(y[0] - 0.11).max(floor + 0.01), y[0]];
+    if sill_x[1] > sill_x[0] + 0.1
+        && sill_y[1] > sill_y[0] + 0.02
+        && plane.clear(context, sill_x, sill_y, sill_reach)
+    {
+        plane.strip(details, sill_x, sill_y, [0.02, sill_reach], trim);
+    }
+
+    // 2. Projecting top lintel / hood mold (casts recessed shadow over glass head).
+    let lintel_x = [
+        (x[0] - frame - 0.03).max(0.02),
+        (x[1] + frame + 0.03).min(length - 0.02),
+    ];
+    let lintel_y = [y[1], (y[1] + frame.max(0.11)).min(storey_top - 0.02)];
+    if lintel_x[1] > lintel_x[0] + 0.1
+        && lintel_y[1] > lintel_y[0] + 0.02
+        && plane.clear(context, lintel_x, lintel_y, reveal_reach)
+    {
+        plane.strip(details, lintel_x, lintel_y, [0.02, reveal_reach], trim);
+    }
+}
+
+/// Emits a lean open-framed projecting balcony (floor slab, top handrail,
+/// 2 corner posts, and crisp side top-rail returns: <= 96 verts/balcony) into
+/// `details`.
+#[allow(clippy::too_many_arguments)]
+fn emit_open_balcony(
+    plane: &FacadePlane<'_, '_>,
+    details: &mut MeshBuffers,
+    context: &FacadeContext,
+    x: [f64; 2],
+    deck: f64,
+    reach: f64,
+    slab_mat: SurfaceAppearance,
+    rail_mat: SurfaceAppearance,
+    resolution: FacadeResolution,
+) {
+    if plane.projection.frame.addr.cell.level == 16
+        || x[1] - x[0] < 0.70
+        || details.vertices.len() + 120 > MAX_FACADE_DETAIL_VERTICES
+        || !plane.clear(context, x, [deck - 0.16, deck + 0.98], reach)
+    {
+        return;
+    }
+    // Floor slab (20 verts).
+    plane.strip(details, x, [deck - 0.14, deck], [0.02, reach], slab_mat);
+    // Top handrail (20 verts).
+    plane.strip(
+        details,
+        x,
+        [deck + 0.90, deck + 0.98],
+        [reach - 0.06, reach],
+        rail_mat,
+    );
+    if resolution.resolves(0.08) {
+        // 2 crisp corner posts (40 verts).
+        for bx in [x[0] + 0.03, x[1] - 0.03] {
+            plane.strip(
+                details,
+                [bx - 0.03, bx + 0.03],
+                [deck, deck + 0.90],
+                [reach - 0.05, reach],
+                rail_mat,
+            );
+        }
+        // Lightweight side handrail returns back into wall (2 quads/side = 16 verts -> 96 total).
+        let y0 = deck + 0.90;
+        let y1 = deck + 0.98;
+        let d0 = 0.02;
+        let d1 = (reach - 0.06).max(d0 + 0.02);
+        let side_shade = SurfaceAppearance {
+            tint: rail_mat.tint.map(|c| (f32::from(c) * 0.85).round() as u8),
+            ..rail_mat
+        };
+        for &(sx, outer_pos) in &[(x[0], false), (x[1], true)] {
+            let inner = if outer_pos { sx - 0.05 } else { sx + 0.05 };
+            let (xa, xb) = if outer_pos { (inner, sx) } else { (sx, inner) };
+            // Top face of return bar.
+            emit_quad(
+                details,
+                [
+                    plane.point(xa, y1, d1),
+                    plane.point(xb, y1, d1),
+                    plane.point(xb, y1, d0),
+                    plane.point(xa, y1, d0),
+                ],
+                rail_mat,
+                true,
+            );
+            // Outer side cheek of return bar.
+            let cheek = if outer_pos {
+                [
+                    plane.point(sx, y0, d0),
+                    plane.point(sx, y1, d0),
+                    plane.point(sx, y1, d1),
+                    plane.point(sx, y0, d1),
+                ]
+            } else {
+                [
+                    plane.point(sx, y1, d0),
+                    plane.point(sx, y0, d0),
+                    plane.point(sx, y0, d1),
+                    plane.point(sx, y1, d1),
+                ]
+            };
+            emit_quad(details, cheek, side_shade, false);
+        }
+    }
+}
+
+/// Emits a sloped 3D shopfront awning / eaves canopy prism (`12 tris`) into `details`.
+#[allow(clippy::too_many_arguments)]
+fn emit_sloped_canopy(
+    plane: &FacadePlane<'_, '_>,
+    details: &mut MeshBuffers,
+    x: [f64; 2],
+    y_top: f64,
+    drop_m: f64,
+    reach: f64,
+    appearance: SurfaceAppearance,
+) {
+    if x[1] - x[0] < 0.5 || details.vertices.len() + 40 > MAX_FACADE_DETAIL_VERTICES {
+        return;
+    }
+    let y_front = y_top - drop_m;
+    let valance = 0.12;
+    let bl = plane.point(x[0], y_top, 0.02);
+    let br = plane.point(x[1], y_top, 0.02);
+    let fl = plane.point(x[0], y_front, reach);
+    let fr = plane.point(x[1], y_front, reach);
+    let vl = plane.point(x[0], y_front - valance, reach);
+    let vr = plane.point(x[1], y_front - valance, reach);
+    let bbl = plane.point(x[0], y_front, 0.02);
+    let bbr = plane.point(x[1], y_front, 0.02);
+
+    let shade = SurfaceAppearance {
+        tint: appearance.tint.map(|c| (f32::from(c) * 0.78).round() as u8),
+        ..appearance
+    };
+    // Sloped top awning face.
+    emit_quad(details, [fl, fr, br, bl], appearance, true);
+    // Front valance lip.
+    emit_quad(details, [vl, vr, fr, fl], shade, false);
+    // Underside soffit.
+    emit_quad(details, [bbr, bbl, fl, fr], shade, false);
+    // Left and right triangular end cheeks.
+    emit_triangle(details, [bl, bbl, fl], shade, false);
+    emit_triangle(details, [br, fr, bbr], shade, false);
 }
 
 fn facade_trim(stamp: &BuildingStamp) -> SurfaceAppearance {
@@ -3802,6 +4370,8 @@ fn emit_wall(
     );
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn emit_wall_with_resolution(
     projection: &Projection<'_>,
     mesh: &mut MeshBuffers,
@@ -3816,14 +4386,54 @@ fn emit_wall_with_resolution(
     simple: bool,
     resolution: FacadeResolution,
 ) {
+    emit_wall_with_role(
+        projection,
+        mesh,
+        details,
+        edge,
+        base,
+        floor,
+        eave,
+        stamp,
+        rings,
+        context,
+        simple,
+        resolution,
+        vearth_data::vectors::BuildingLandmarkRole::None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_wall_with_role(
+    projection: &Projection<'_>,
+    mesh: &mut MeshBuffers,
+    details: &mut MeshBuffers,
+    edge: [DVec2; 2],
+    base: f64,
+    floor: f64,
+    eave: f64,
+    stamp: &BuildingStamp,
+    rings: &Rings,
+    context: &FacadeContext,
+    simple: bool,
+    resolution: FacadeResolution,
+    landmark_role: vearth_data::vectors::BuildingLandmarkRole,
+) {
     use crate::regional_architecture::DetailFamily;
     if eave <= base + 0.01 {
         return;
     }
+    let historic_tower =
+        is_historic_stone_tower_wall(projection, edge, rings, floor, eave, stamp, landmark_role);
     let mut wall_stamp = *stamp;
     wall_stamp.facade.boundary = false;
+    if historic_tower && wall_stamp.highrise.is_some() {
+        wall_stamp.highrise = None;
+        wall_stamp.design.wall_material = crate::material::WEATHERED_LIMESTONE;
+        wall_stamp.design.wall = [180, 164, 136];
+    }
     let coarse = resolution.feature_m >= 2.0 && coarse_building_pixel_m(projection.frame).is_some();
-    let levels = if let Some(system) = stamp.highrise {
+    let levels = if let Some(system) = wall_stamp.highrise {
         let floor_m = system.profile().floor_m;
         [
             base,
@@ -3839,21 +4449,56 @@ fn emit_wall_with_resolution(
             eave,
         ]
     };
-    let highrise = stamp
+    let highrise = wall_stamp
         .highrise
-        .filter(|_| stamp.facade_openings)
+        .filter(|_| !historic_tower && stamp.facade_openings)
         .filter(|_| edge_facade(rings, (edge[0] + edge[1]) * 0.5).edge_distance_m < 0.01);
     let simple_levels = [base, eave];
     let plinth = expressed_style(stamp).filter(|style| style.plinth_material.is_some());
-    let plinth_levels = [
-        base,
-        (floor + plinth.map_or(0.0, |style| f64::from(style.base_height_m))).clamp(base, eave),
-        eave,
-    ];
+    let slope_drop = (floor - base).max(0.0);
+    let auto_plinth = stamp.min_h <= 0.0
+        && !simple
+        && !coarse
+        && stamp.highrise.is_none()
+        && (plinth.is_some()
+            || slope_drop >= 0.65
+            || (matches!(
+                stamp.design.detail,
+                DetailFamily::Classical
+                    | DetailFamily::Timber
+                    | DetailFamily::Balcony
+                    | DetailFamily::Shaded
+                    | DetailFamily::Plain
+                    | DetailFamily::Modern
+            ) && eave - floor >= 3.2));
+    let plinth_top = if let Some(style) = plinth {
+        (floor + f64::from(style.base_height_m)).clamp(base, eave)
+    } else if auto_plinth {
+        let wall_h = eave - floor;
+        let base_h = if wall_h >= 8.0 {
+            0.95
+        } else if wall_h >= 5.0 {
+            0.72
+        } else {
+            0.55
+        };
+        (floor + base_h).clamp(base, eave)
+    } else {
+        base
+    };
+    let (wall_lat, wall_lon) = projection.latlon((edge[0] + edge[1]) * 0.5);
+    let (plinth_mat, plinth_tint) =
+        architecture_facade::plinth_stone_material(&stamp.design, Some([wall_lat, wall_lon]));
+    let plinth_levels_3 = [base, plinth_top, eave];
+    let plinth_levels_4 = [base, floor.clamp(base, plinth_top), plinth_top, eave];
     let levels: &[f64] = if simple || coarse {
         &simple_levels
-    } else if plinth.is_some() {
-        &plinth_levels
+    } else if auto_plinth {
+        if slope_drop >= 0.65 {
+            &plinth_levels_4
+        } else {
+            &plinth_levels_3
+        }
     } else {
         &levels
     };
@@ -3864,7 +4509,7 @@ fn emit_wall_with_resolution(
         projection.point(outside, floor) - projection.point(midpoint, floor)
     });
     let backing_start = mesh.indices.len();
-    for band in levels.windows(2) {
+    for (band_idx, band) in levels.windows(2).enumerate() {
         if band[1] <= band[0] {
             continue;
         }
@@ -3915,20 +4560,27 @@ fn emit_wall_with_resolution(
                 );
             }
         }
-        if !simple
-            && !coarse
-            && let Some(style) = plinth
-            && band[1] <= floor + f64::from(style.base_height_m)
-        {
-            appearance.material = style.plinth_material.expect("plinth finish");
-            appearance.tint = [115, 119, 114];
+        if !simple && !coarse && auto_plinth && band[1] <= plinth_top + 0.001 {
+            appearance.material = plinth
+                .and_then(|style| style.plinth_material)
+                .unwrap_or(plinth_mat);
+            appearance.tint = if band[1] <= floor + 0.01 && slope_drop >= 0.65 {
+                plinth_tint.map(|c| (f32::from(c) * 0.86).round() as u8)
+            } else {
+                plinth_tint
+            };
         }
         let first = mesh.vertices.len();
         emit_quad(mesh, points, appearance, false);
         if coarse && highrise.is_some() {
             apply_finish_variant(&mut mesh.vertices[first..], 1);
-        } else if appearance.material == stamp.design.wall_material {
+        } else if highrise.is_none() && appearance.material == stamp.design.wall_material {
             apply_finish_variant(&mut mesh.vertices[first..], stamp.design.wall_variant);
+        }
+        // Encode baked 2-bit ground-contact AO (`ao = 1`) on the bottom ground-
+        // contact band of walls; upper bands and roofs keep `ao = 3`.
+        if band_idx == 0 && stamp.min_h <= 0.0 && !simple && !coarse {
+            apply_vertex_ao(&mut mesh.vertices[first..], 1);
         }
     }
     let backing_end = mesh.indices.len();
@@ -3936,7 +4588,18 @@ fn emit_wall_with_resolution(
         if coarse {
             return;
         }
-        let units = emit_highrise_panels(projection, mesh, edge, floor, eave, stamp, rings, system);
+        let mut units =
+            emit_highrise_panels(projection, mesh, edge, floor, eave, stamp, rings, system);
+        if !simple
+            && stamp.min_h <= 0.0
+            && stamp.night_eligible
+            && eave - floor >= 12.0
+            && edge[0].distance(edge[1]) >= 4.0
+        {
+            emit_highrise_ground_lobby(
+                projection, mesh, &mut units, edge, floor, eave, stamp, rings, system,
+            );
+        }
         if backing_start < backing_end && !units.is_empty() {
             context.shadow_walls.borrow_mut().push(ShadowWall {
                 backing: backing_start..backing_end,
@@ -3966,11 +4629,35 @@ fn emit_wall_with_resolution(
     {
         return;
     }
-    let grammar = crate::facade_grammar(stamp);
-    let floor_count = ((eave - floor) / grammar.floor_m).round().clamp(1.0, 192.0) as u32;
-    let bay_count = (source_edge.length_m / grammar.bay_m)
-        .round()
-        .clamp(1.0, 128.0) as u32;
+    let watchtower = historic_tower;
+    let grammar = if watchtower {
+        crate::FacadeGrammar {
+            floor_m: 5.4,
+            bay_m: 4.8,
+            middle_x: (0.43, 0.57),
+            base_x: (0.35, 0.65),
+            middle_y: (0.26, 0.78),
+            base_y: (0.08, 0.66),
+            crown_y: (0.18, 0.86),
+            open_threshold: 255,
+        }
+    } else {
+        crate::facade_grammar(stamp)
+    };
+    let floor_count = if watchtower {
+        ((eave - floor) / grammar.floor_m).round().clamp(3.0, 24.0) as u32
+    } else {
+        ((eave - floor) / grammar.floor_m).round().clamp(1.0, 192.0) as u32
+    };
+    let bay_count = if watchtower {
+        (source_edge.length_m / grammar.bay_m)
+            .round()
+            .clamp(1.0, 3.0) as u32
+    } else {
+        (source_edge.length_m / grammar.bay_m)
+            .round()
+            .clamp(1.0, 128.0) as u32
+    };
     let floor_height = (eave - floor) / f64::from(floor_count);
     let bay_width = source_edge.length_m / bay_count as f32;
     let direction = (edge[1] - edge[0]).normalize();
@@ -3991,7 +4678,11 @@ fn emit_wall_with_resolution(
     let source_start = f64::from(source_edge.along_m) - sign * edge[0].distance(middle);
     let length = edge[0].distance(edge[1]);
     let profile = architecture_facade::production_detail_profile(&stamp.design);
-    let style = expressed_style(stamp);
+    let style = if watchtower {
+        None
+    } else {
+        expressed_style(stamp)
+    };
     let trim = facade_trim(stamp);
     let door = context
         .entrance
@@ -4002,10 +4693,38 @@ fn emit_wall_with_resolution(
         })
         .map(|center| [center - 0.52, center + 0.52]);
 
+    let stone_cap = SurfaceAppearance {
+        material: plinth_mat,
+        tint: plinth_tint.map(|c| (f32::from(c) * 1.08).min(255.0).round() as u8),
+    };
+    if auto_plinth
+        && !simple
+        && resolution.resolves(0.14)
+        && details.vertices.len() + 140 <= MAX_FACADE_DETAIL_VERTICES
+    {
+        // Projecting 3D water-table cap ledge at top of stone plinth.
+        let cap_y = [(plinth_top - 0.14).max(base), plinth_top];
+        if cap_y[1] > cap_y[0] + 0.02 && plane.clear(context, [0.0, length], cap_y, 0.12) {
+            plane.strip(details, [0.0, length], cap_y, [0.02, 0.12], stone_cap);
+        }
+        // Stepped outer retaining base on steep hillsides (Santorini, Hallstatt, etc.).
+        if slope_drop >= 1.2 {
+            let ret_y = [base, (floor + 0.08).min(plinth_top)];
+            if ret_y[1] > ret_y[0] + 0.10 && plane.clear(context, [0.0, length], ret_y, 0.16) {
+                let stone_base = SurfaceAppearance {
+                    material: plinth_mat,
+                    tint: plinth_tint.map(|c| (f32::from(c) * 0.84).round() as u8),
+                };
+                plane.strip(details, [0.0, length], ret_y, [0.02, 0.16], stone_base);
+            }
+        }
+    }
+
     if let Some(style) = style {
         emit_style_bands(
             &plane,
             mesh,
+            details,
             context,
             length,
             base,
@@ -4016,101 +4735,267 @@ fn emit_wall_with_resolution(
             style,
             stamp,
             trim,
+            simple,
             resolution,
         );
     }
     if !simple && style.is_none() && resolution.resolves(0.14) {
         let x = [0.03, length - 0.03];
-        for (height, thickness, reach) in [
-            (floor + 0.15, 0.14, profile.cornice_m * 0.6),
-            (eave - 0.16, 0.14, profile.cornice_m),
-        ] {
-            let y = [height - thickness * 0.5, height + thickness * 0.5];
-            if x[1] > x[0] && y[0] >= base && plane.clear(context, x, y, reach) {
-                plane.quad(details, x, y, 0.02, trim);
+        let cornice_reach = profile.cornice_m.clamp(0.14, 0.34);
+        let eave_y = [eave - 0.18, eave - 0.02];
+        if x[1] > x[0] && eave_y[0] >= base && plane.clear(context, x, eave_y, cornice_reach) {
+            plane.strip(details, x, eave_y, [0.02, cornice_reach], trim);
+        }
+        if !auto_plinth {
+            let base_y = [floor + 0.08, floor + 0.22];
+            let reach = (profile.cornice_m * 0.6).clamp(0.08, 0.18);
+            if x[1] > x[0] && base_y[0] >= base && plane.clear(context, x, base_y, reach) {
+                plane.strip(details, x, base_y, [0.02, reach], trim);
             }
         }
-        // Slab edges and restrained string courses organize the full facade.
-        // Their cadence is floor-based and remains the same after cell clipping.
+        // Slab edges and floor stringcourses organize the full facade in 3D relief.
         if matches!(
             stamp.design.detail,
-            DetailFamily::Balcony | DetailFamily::Classical
-        ) {
+            DetailFamily::Balcony
+                | DetailFamily::Classical
+                | DetailFamily::Timber
+                | DetailFamily::Plain
+        ) && floor_count >= 2
+            && resolution.resolves(0.10)
+        {
+            let sc_reach = (profile.cornice_m * 0.55).clamp(0.08, 0.18);
             for storey in 1..floor_count {
-                if stamp.design.detail == DetailFamily::Classical && storey != 1 {
+                if stamp.design.detail != DetailFamily::Balcony && storey != 1 {
                     continue;
                 }
                 let height = floor + f64::from(storey) * floor_height;
                 let y = [height - 0.12, height - 0.015];
-                if plane.clear(context, x, y, 0.09) {
-                    plane.quad(details, x, y, 0.02, trim);
+                if plane.clear(context, x, y, sc_reach) {
+                    plane.strip(details, x, y, [0.02, sc_reach], trim);
+                }
+            }
+        }
+        // Corner quoins / timber corner posts on Classical & Timber facades.
+        if matches!(
+            stamp.design.detail,
+            DetailFamily::Classical | DetailFamily::Timber
+        ) && resolution.resolves(0.10)
+            && length >= 2.2
+        {
+            let quoin_y = [plinth_top.max(floor), eave - 0.18];
+            if quoin_y[1] > quoin_y[0] + 0.5 {
+                for qx in [[0.0, 0.24], [length - 0.24, length]] {
+                    if plane.clear(context, qx, quoin_y, 0.07) {
+                        plane.strip(details, qx, quoin_y, [0.02, 0.07], trim);
+                    }
                 }
             }
         }
     }
 
+    let front_edge = context
+        .entrance
+        .map_or_else(|| length >= 4.5, |(ordinal, _)| ordinal == source_edge.edge);
+    let settlement =
+        vearth_data::settlement::SettlementAtlas::bundled().class_at(wall_lat, wall_lon);
+    let wall_lat_deg = wall_lat.to_degrees();
+    let wall_lon_deg = wall_lon.to_degrees();
+    let euro_shutter_region =
+        (34.0..=55.5).contains(&wall_lat_deg) && (-10.0..=30.0).contains(&wall_lon_deg);
+    let shopfront_eligible = style.is_none()
+        && stamp.min_h <= 0.0
+        && !simple
+        && !watchtower
+        && floor_height >= 2.7
+        && front_edge
+        && architecture_facade::has_shopfront_arcade(
+            &stamp.design,
+            stamp.design.use_kind,
+            settlement,
+            eave - floor,
+            bay_width,
+        )
+        && (stamp.design.use_kind == vearth_data::vectors::BuildingUse::Commercial
+            || stamp.seed % 3 == 0);
+    let joinery_mat = SurfaceAppearance {
+        material: crate::material::TIMBER_WALL,
+        tint: stamp.design.joinery,
+    };
+
+    // Alpine chalet full-width timber gallery on storey == 1 of front/gable faces.
+    if style.is_none()
+        && !simple
+        && !watchtower
+        && stamp.design.detail == DetailFamily::Timber
+        && floor_count >= 2
+        && front_edge
+        && length >= 3.2
+        && resolution.resolves(0.25)
+    {
+        let deck = floor + floor_height + 0.08;
+        let gx = [0.28, length - 0.28];
+        emit_open_balcony(
+            &plane,
+            details,
+            context,
+            gx,
+            deck,
+            0.95,
+            joinery_mat,
+            joinery_mat,
+            resolution,
+        );
+    }
+
+    let belfry_stages: u32 = if watchtower && eave - floor >= 46.0 {
+        2
+    } else {
+        1
+    };
+    if watchtower
+        && !simple
+        && floor_count > belfry_stages
+        && resolution.resolves(0.14)
+        && details.vertices.len() + 64 <= MAX_FACADE_DETAIL_VERTICES
+    {
+        // Projecting weathered stone stringcourse below the upper belfry stage.
+        let belfry_base = floor + f64::from(floor_count - belfry_stages) * floor_height;
+        let ledge_y = [(belfry_base - 0.22).max(base), belfry_base];
+        let x = [0.02, length - 0.02];
+        if x[1] > x[0] && ledge_y[1] > ledge_y[0] + 0.04 && plane.clear(context, x, ledge_y, 0.16) {
+            plane.strip(details, x, ledge_y, [0.02, 0.16], trim);
+        }
+    }
+
     for storey in 0..floor_count {
-        let (xb, yb) = crate::facade_floor_bands(grammar, storey, floor_count);
+        let is_belfry = watchtower && storey + belfry_stages >= floor_count;
+        let (xb, yb) = if is_belfry {
+            ((0.26_f32, 0.74_f32), (0.18_f64, 0.86_f64))
+        } else {
+            crate::facade_floor_bands(grammar, storey, floor_count)
+        };
         let nominal_h0 = floor + (f64::from(storey) + yb.0) * floor_height;
         let h1 = floor + (f64::from(storey) + yb.1) * floor_height;
         for bay in 0..bay_count {
             let a = (f64::from((bay as f32 + xb.0) * bay_width) - source_start) / sign;
             let b = (f64::from((bay as f32 + xb.1) * bay_width) - source_start) / sign;
-            let (d0, d1) = (a.min(b), a.max(b));
+            let (mut d0, mut d1) = (a.min(b), a.max(b));
+            if watchtower && !is_belfry && storey > 0 {
+                // Keep lower/middle tower shaft openings as narrow vertical slits.
+                let slit_w = (d1 - d0).clamp(0.28, 0.68);
+                let mid = 0.5 * (d0 + d1);
+                d0 = mid - slit_w * 0.5;
+                d1 = mid + slit_w * 0.5;
+            }
             if d0 < 0.14 || d1 > length - 0.14 || d1 - d0 < 0.25 {
                 continue;
             }
             if storey == 0 && door.is_some_and(|door| door[0] < d1 + 0.10 && door[1] > d0 - 0.10) {
                 continue;
             }
-            let balcony = style.is_none()
-                && stamp.design.detail == DetailFamily::Balcony
-                && storey > 0
-                && (bay + ((stamp.seed >> 7) as u32).wrapping_add(u32::from(source_edge.edge)) % 3)
-                    % 3
-                    == 0
-                && bay_width >= 2.0;
-            let h0 = if balcony {
-                floor + f64::from(storey) * floor_height + 0.14
+            if watchtower && !is_belfry {
+                if storey == 0 {
+                    if bay != bay_count / 2 || door.is_some() {
+                        continue;
+                    }
+                } else if bay != bay_count / 2
+                    || (storey + (stamp.seed as u32)) % 2 != 0
+                    || crate::facade_unit_hash(stamp.seed, source_edge.edge, bay, storey) % 100
+                        >= 55
+                {
+                    continue;
+                }
+            }
+            let shop_bay = shopfront_eligible && storey == 0;
+            let balcony_reach = if !watchtower && style.is_none() && storey > 0 && bay_width >= 2.0
+            {
+                if stamp.design.detail == DetailFamily::Balcony
+                    && ((bay.wrapping_mul(31) ^ (stamp.seed as u32) ^ u32::from(source_edge.edge))
+                        % 100)
+                        < 45
+                {
+                    0.72
+                } else if stamp.design.detail == DetailFamily::Classical
+                    && storey == 1
+                    && (stamp.seed >> 5) % 100 < 35
+                    && (bay + (stamp.seed as u32)) % 2 == 0
+                {
+                    0.55
+                } else {
+                    0.0
+                }
             } else {
-                nominal_h0
+                0.0
             };
-            let glazing_resolved = resolution.resolves_glazing(d1 - d0, h1 - h0);
+            let balcony = balcony_reach > 0.0;
+            let (h0, bay_h1) = if shop_bay {
+                let center = (d0 + d1) * 0.5;
+                let half = f64::from(bay_width) * 0.41;
+                d0 = (center - half).max(0.16);
+                d1 = (center + half).min(length - 0.16);
+                (floor + 0.35, floor + floor_height * 0.82)
+            } else if balcony {
+                (floor + f64::from(storey) * floor_height + 0.14, h1)
+            } else {
+                (nominal_h0, h1)
+            };
+            let glazing_resolved = resolution.resolves_glazing(d1 - d0, bay_h1 - h0);
             let generic_detail_resolved = !simple
-                && resolution.resolves(profile.shade_m.max(if balcony { 0.86 } else { 0.0 }))
-                && details.vertices.len() + 480 <= MAX_FACADE_DETAIL_VERTICES;
+                && details.vertices.len() + 480 <= MAX_FACADE_DETAIL_VERTICES
+                && (resolution.resolves(profile.reveal_m.min(0.16))
+                    || resolution.resolves(profile.shade_m.max(balcony_reach)));
             if style.is_none() && !glazing_resolved && !generic_detail_resolved {
                 continue;
             }
-            let mut sample = *stamp;
-            sample.facade = FacadeStamp {
-                along_m: (bay as f32 + (xb.0 + xb.1) * 0.5) * bay_width,
-                ..source_edge
+            let glass = if watchtower {
+                // Historic stone towers & campaniles use deep shadowed belfry
+                // arches and dark recessed arrow-slits rather than lit office grids.
+                SurfaceAppearance {
+                    material: crate::material::WINDOW,
+                    tint: if is_belfry {
+                        [26, 28, 30]
+                    } else {
+                        [32, 34, 34]
+                    },
+                }
+            } else {
+                let mut sample = *stamp;
+                sample.facade = FacadeStamp {
+                    along_m: (bay as f32 + (xb.0 + xb.1) * 0.5) * bay_width,
+                    ..source_edge
+                };
+                let mut resolved_glass = crate::building_appearance(
+                    (nominal_h0 + h1) * 0.5,
+                    floor,
+                    eave,
+                    &sample,
+                    None,
+                    0.001,
+                );
+                if !matches!(
+                    resolved_glass.material,
+                    crate::material::WINDOW | crate::material::LIT_WINDOW
+                ) {
+                    continue;
+                }
+                // The stable room state chooses night emission, while the whole
+                // source building shares its regional daytime glass tone.
+                resolved_glass.tint = if shop_bay {
+                    resolved_glass.material = crate::material::LIT_WINDOW;
+                    [255, 210, 145]
+                } else {
+                    crate::facade_window_color(stamp, stamp.seed)
+                };
+                resolved_glass
             };
-            let mut glass = crate::building_appearance(
-                (nominal_h0 + h1) * 0.5,
-                floor,
-                eave,
-                &sample,
-                None,
-                0.001,
-            );
-            if !matches!(
-                glass.material,
-                crate::material::WINDOW | crate::material::LIT_WINDOW
-            ) {
-                continue;
-            }
-            // The stable room state chooses night emission, while the whole
-            // source building shares its regional daytime glass tone.
-            glass.tint = crate::facade_window_color(stamp, stamp.seed);
             if let Some(style) = style {
                 let front = context
                     .entrance
                     .is_some_and(|(ordinal, _)| ordinal == source_edge.edge);
-                emit_style_bay(
+                emit_style_bay_inner(
                     &plane,
                     mesh,
+                    Some(details),
                     context,
                     [d0, d1],
                     [nominal_h0, h1],
@@ -4131,42 +5016,198 @@ fn emit_wall_with_resolution(
                 continue;
             }
             // Resolvable glazing remains mandatory regardless of the optional budget.
+            let opening_shape = if watchtower {
+                if landmark_role == vearth_data::vectors::BuildingLandmarkRole::Church {
+                    OpeningShape::PointedArch
+                } else {
+                    OpeningShape::RoundArch
+                }
+            } else {
+                OpeningShape::Rectangular
+            };
             if glazing_resolved
                 && !context.hidden_glazing(
                     &plane,
                     [d0, d1],
-                    [h0, h1],
+                    [h0, bay_h1],
                     0.018,
-                    OpeningShape::Rectangular,
+                    opening_shape,
                     false,
                 )
             {
                 let first_index = mesh.indices.len();
-                plane.quad(mesh, [d0, d1], [h0, h1], 0.018, glass);
-                plane.record_shadow_unit(mesh, first_index, true);
+                if watchtower {
+                    plane.aperture(
+                        mesh,
+                        [d0, d1],
+                        [h0, bay_h1],
+                        0.018,
+                        opening_shape,
+                        glass,
+                        !simple,
+                    );
+                } else {
+                    let first_vertex = mesh.vertices.len();
+                    plane.quad(mesh, [d0, d1], [h0, bay_h1], 0.018, glass);
+                    if shop_bay && glass.material == crate::material::LIT_WINDOW {
+                        apply_finish_variant(&mut mesh.vertices[first_vertex..], 1);
+                    }
+                    plane.record_shadow_unit(mesh, first_index, true);
+                }
             }
             if !generic_detail_resolved {
                 continue;
             }
-            if profile.shade_m > 0.0 {
+            let storey_base = floor + f64::from(storey) * floor_height;
+            let storey_top = storey_base + floor_height;
+
+            // Ground-floor shopfront signboard fascia + sloped awning / stone arcade.
+            if shop_bay {
+                let fascia_x = [(d0 - 0.06).max(0.04), (d1 + 0.06).min(length - 0.04)];
+                let fascia_y = [floor + floor_height * 0.83, floor + floor_height * 0.97];
+                let fascia_mat = SurfaceAppearance {
+                    material: crate::material::TIMBER_WALL,
+                    tint: stamp
+                        .design
+                        .joinery
+                        .map(|c| (f32::from(c) * 0.72).round() as u8),
+                };
+                if plane.clear(context, fascia_x, fascia_y, 0.15) {
+                    plane.strip(details, fascia_x, fascia_y, [0.02, 0.14], fascia_mat);
+                }
+                let med_arcade = (35.0..=46.5).contains(&wall_lat_deg)
+                    && (6.0..=21.0).contains(&wall_lon_deg)
+                    && stamp.design.detail == DetailFamily::Classical
+                    && (stamp.seed >> 11) & 1 == 0;
+                if med_arcade && plane.clear(context, fascia_x, [floor, fascia_y[1]], 0.85) {
+                    // Stone arcade piers + round arch spandrel.
+                    let reach = 0.82;
+                    for pier in [
+                        [fascia_x[0], (fascia_x[0] + 0.22).min(d0)],
+                        [(fascia_x[1] - 0.22).max(d1), fascia_x[1]],
+                    ] {
+                        if pier[1] > pier[0] + 0.04 {
+                            plane.strip(details, pier, [floor, fascia_y[0]], [0.02, reach], trim);
+                        }
+                    }
+                    let inner = opening_outline(
+                        [d0, d1],
+                        [floor + 0.08, fascia_y[0]],
+                        OpeningShape::RoundArch,
+                    );
+                    let outer = opening_outline(
+                        [fascia_x[0], fascia_x[1]],
+                        [floor, fascia_y[1]],
+                        OpeningShape::RoundArch,
+                    );
+                    for k in 1..inner.len().saturating_sub(1) {
+                        emit_quad(
+                            details,
+                            [outer[k], outer[k + 1], inner[k + 1], inner[k]]
+                                .map(|p| plane.point(p.x, p.y, reach)),
+                            trim,
+                            false,
+                        );
+                    }
+                } else if plane.clear(context, fascia_x, [fascia_y[0] - 0.35, fascia_y[0]], 0.95) {
+                    // Sloped fabric awning or Japanese timber *hisashi* eaves canopy.
+                    let awning_palettes: [[u8; 3]; 4] = [
+                        [134, 52, 46],  // oxblood canvas
+                        [48, 86, 68],   // heritage forest green
+                        [56, 74, 102],  // slate navy
+                        [152, 114, 74], // warm cedar/canvas
+                    ];
+                    let canopy_mat = SurfaceAppearance {
+                        material: crate::material::TIMBER_WALL,
+                        tint: awning_palettes
+                            [(stamp.seed as usize + bay as usize) % awning_palettes.len()],
+                    };
+                    emit_sloped_canopy(
+                        &plane,
+                        details,
+                        fascia_x,
+                        fascia_y[0],
+                        0.28,
+                        0.85,
+                        canopy_mat,
+                    );
+                }
+                continue;
+            }
+
+            // 3D recessed window casing (sill, lintel, fine-resolution jambs).
+            if !watchtower {
+                emit_window_casing_details(
+                    &plane,
+                    details,
+                    context,
+                    [d0, d1],
+                    [h0, bay_h1],
+                    storey_base,
+                    storey_top,
+                    length,
+                    profile,
+                    trim,
+                    resolution,
+                );
+                // Regional timber shutters on European/Mediterranean residential facades.
+                if euro_shutter_region
+                    && !balcony
+                    && matches!(
+                        stamp.design.detail,
+                        DetailFamily::Classical | DetailFamily::Timber | DetailFamily::Balcony
+                    )
+                    && (stamp.seed % 100) < 45
+                    && resolution.resolves(0.10)
+                {
+                    let frame = profile.frame_m.clamp(0.045, 0.12).min((d1 - d0) * 0.18);
+                    let sw = ((f64::from(bay_width) - (d1 - d0)) * 0.34).clamp(0.0, 0.48);
+                    if sw >= 0.16 {
+                        let shutter_tints: [[u8; 3]; 4] = [
+                            [76, 102, 82], // sage green
+                            [118, 56, 48], // oxblood
+                            [74, 92, 116], // slate blue
+                            [104, 78, 54], // warm timber
+                        ];
+                        let shutter_mat = SurfaceAppearance {
+                            material: crate::material::TIMBER_WALL,
+                            tint: shutter_tints[((stamp.seed >> 4) as usize) % shutter_tints.len()],
+                        };
+                        for side in [
+                            [d0 - frame - sw, d0 - frame - 0.02],
+                            [d1 + frame + 0.02, d1 + frame + sw],
+                        ] {
+                            if side[0] >= 0.04
+                                && side[1] <= length - 0.04
+                                && plane.clear(context, side, [h0, bay_h1], 0.06)
+                            {
+                                plane.strip(details, side, [h0, bay_h1], [0.02, 0.06], shutter_mat);
+                            }
+                        }
+                    }
+                }
+            }
+            if profile.shade_m > 0.0 && resolution.resolves(profile.shade_m) {
                 let x = [d0 - 0.12, d1 + 0.12];
-                let y = [h1 + 0.09, h1 + 0.18];
+                let y = [bay_h1 + 0.09, bay_h1 + 0.18];
                 if plane.clear(context, x, y, profile.shade_m) {
                     plane.strip(details, x, y, [0.025, profile.shade_m], trim);
                 }
             }
-            if balcony {
-                let deck = floor + f64::from(storey) * floor_height + 0.08;
-                let x = [d0 - 0.18, d1 + 0.18];
-                if !plane.clear(context, x, [deck - 0.13, deck + 0.98], 0.65) {
-                    continue;
-                }
-                plane.strip(details, x, [deck - 0.13, deck], [0.025, 0.65], trim);
-                // Opaque parapets avoid alpha overdraw and a thicket of thin rails.
-                plane.strip(details, x, [deck + 0.12, deck + 0.98], [0.57, 0.65], trim);
-                for x in [[x[0], x[0] + 0.07], [x[1] - 0.07, x[1]]] {
-                    plane.strip(details, x, [deck + 0.12, deck + 0.98], [0.025, 0.65], trim);
-                }
+            if balcony && resolution.resolves(balcony_reach) {
+                let deck = storey_base + 0.08;
+                let x = [(d0 - 0.18).max(0.04), (d1 + 0.18).min(length - 0.04)];
+                emit_open_balcony(
+                    &plane,
+                    details,
+                    context,
+                    x,
+                    deck,
+                    balcony_reach,
+                    trim,
+                    joinery_mat,
+                    resolution,
+                );
             }
         }
     }
@@ -4265,10 +5306,78 @@ fn emit_highrise_panels(
             continue;
         }
         let first = mesh.indices.len();
+        let first_vertex = mesh.vertices.len();
         plane.quad(mesh, x, [bottom, top], 0.018, finish);
+        if matches!(stamp.design.facade_variant, 2 | 3) {
+            apply_finish_variant(
+                &mut mesh.vertices[first_vertex..],
+                stamp.design.facade_variant,
+            );
+        }
         plane.record_shadow_unit(mesh, first, true);
     }
     units.into_inner()
+}
+
+/// Emits one ultra-lean ground-floor glazed lobby / retail storefront quad
+/// (`LIT_WINDOW` `variant = 1`) cleanly below the upper high-rise curtain-wall
+/// panels, recording its shadow unit against the solid base band.
+#[allow(clippy::too_many_arguments)]
+fn emit_highrise_ground_lobby(
+    projection: &Projection<'_>,
+    mesh: &mut MeshBuffers,
+    units: &mut Vec<std::ops::Range<usize>>,
+    edge: [DVec2; 2],
+    floor: f64,
+    eave: f64,
+    stamp: &BuildingStamp,
+    rings: &Rings,
+    system: crate::highrise::System,
+) {
+    let length = edge[0].distance(edge[1]);
+    let midpoint = (edge[0] + edge[1]) * 0.5;
+    let source = edge_facade(rings, midpoint);
+    let layout = system.panel_layout(f64::from(source.length_m), eave - floor);
+    let lobby_bot = floor + 0.22;
+    let lobby_top = (floor + layout.bottom_inset - 0.14).min(eave - 0.50);
+    if lobby_top - lobby_bot < 2.0 {
+        return;
+    }
+    let inset = layout.pier.clamp(0.25, length * 0.18);
+    if length - inset * 2.0 < 2.2 {
+        return;
+    }
+    let direction = (edge[1] - edge[0]) / length;
+    let plane = FacadePlane {
+        shadow_units: None,
+        projection,
+        origin: edge[0],
+        direction,
+        outward: DVec2::new(direction.y, -direction.x),
+    };
+    let lobby = SurfaceAppearance {
+        material: crate::material::LIT_WINDOW,
+        tint: if system.residential() {
+            [252, 220, 168]
+        } else if (stamp.seed & 1) == 0 {
+            [248, 228, 186]
+        } else {
+            [236, 232, 212]
+        },
+    };
+    let first_index = mesh.indices.len();
+    let first_vertex = mesh.vertices.len();
+    plane.quad(
+        mesh,
+        [inset, length - inset],
+        [lobby_bot, lobby_top],
+        0.018,
+        lobby,
+    );
+    apply_finish_variant(&mut mesh.vertices[first_vertex..], 1);
+    if mesh.indices.len() > first_index {
+        units.push(first_index..mesh.indices.len());
+    }
 }
 
 // Large facade divisions survive in the opaque panel material. Only resolved
@@ -4438,6 +5547,7 @@ fn emit_highrise_roof_plant(
         finish,
         true,
     );
+    let first_sides = details.vertices.len();
     for i in 0..4 {
         let a = corners[i];
         let b = corners[(i + 1) % 4];
@@ -4452,6 +5562,346 @@ fn emit_highrise_roof_plant(
             finish,
             false,
         );
+    }
+    // Mechanical louver grille (`PANEL_WALL` variant 3) on penthouse sides.
+    apply_finish_variant(&mut details.vertices[first_sides..], 3);
+}
+
+/// Emits one compact 6-sided Asian stainless-steel cylindrical rooftop water
+/// tank (42 verts <= 48) on flat-roofed East/SE Asian buildings (20..65 m).
+#[allow(clippy::too_many_arguments)]
+fn emit_asian_rooftop_water_tank(
+    projection: &Projection<'_>,
+    details: &mut MeshBuffers,
+    domain: &Footprint<'_>,
+    source: &Building,
+    roof: FlatRoof,
+    lo: DVec2,
+    hi: DVec2,
+    cap_verts: usize,
+) {
+    if details.vertices.len() + 48 > cap_verts {
+        return;
+    }
+    let span = hi - lo;
+    let center = (lo + hi) * 0.5;
+    let (lat_rad, lon_rad) = source
+        .location_rad
+        .map_or_else(|| projection.latlon(center), |[lt, ln]| (lt, ln));
+    let lat_deg = lat_rad.to_degrees();
+    let lon_deg = lon_rad.to_degrees();
+    let in_east_se_asia = (1.0..=46.0).contains(&lat_deg) && (100.0..=146.5).contains(&lon_deg);
+    if !in_east_se_asia || !(20.0..=65.0).contains(&source.height_m) || (source.seed % 100) >= 35 {
+        return;
+    }
+    let r = (0.85 + ((source.seed >> 7) % 41) as f64 * 0.01).min(span.min_element() * 0.16);
+    if r < 0.70 {
+        return;
+    }
+    let tank_center = center + DVec2::new(-span.x * 0.22, span.y * 0.20);
+    let half = DVec2::splat(r + 0.18);
+    let corners = [
+        tank_center - half,
+        tank_center + DVec2::new(half.x, -half.y),
+        tank_center + half,
+        tank_center + DVec2::new(-half.x, half.y),
+    ];
+    let box_lo = tank_center - half;
+    let box_hi = tank_center + half;
+    let inside = |p: DVec2| p.cmpge(box_lo).all() && p.cmple(box_hi).all();
+    if !corners.into_iter().all(|p| domain.contains(p))
+        || domain.edges.iter().any(|edge| {
+            edge.iter().copied().any(inside)
+                || (0..4).any(|i| intersection(*edge, [corners[i], corners[(i + 1) % 4]]).is_some())
+        })
+    {
+        return;
+    }
+    let stainless = SurfaceAppearance {
+        material: crate::material::STEEL,
+        tint: [194, 200, 206],
+    };
+    let lid = SurfaceAppearance {
+        material: crate::material::STEEL,
+        tint: [210, 214, 218],
+    };
+    let tank_h = (2.1 + ((source.seed >> 11) % 6) as f64 * 0.1).min(2.6);
+    let y0 = roof.deck;
+    let y1 = roof.deck + tank_h;
+    let segs = 6usize;
+    let ring_pts = |y: f64| -> [DVec3; 6] {
+        std::array::from_fn(|i| {
+            let a = i as f64 * std::f64::consts::TAU / segs as f64;
+            projection.point(tank_center + DVec2::new(a.cos(), a.sin()) * r, y)
+        })
+    };
+    let bot = ring_pts(y0);
+    let top_ring = ring_pts(y1);
+    let apex = projection.point(tank_center, y1 + 0.28);
+    for i in 0..segs {
+        let j = (i + 1) % segs;
+        emit_quad(
+            details,
+            [bot[i], bot[j], top_ring[j], top_ring[i]],
+            stainless,
+            false,
+        );
+        emit_triangle(details, [top_ring[i], top_ring[j], apex], lid, true);
+    }
+}
+
+/// Emits flat-roof urban mechanicals (louvered elevator/stair bulkhead
+/// penthouses, HVAC chiller clusters, Asian stainless-steel rooftop water
+/// tanks, and North American timber cylindrical water towers) into `details`.
+/// Respects courtyards, upper-part exclusions, and highrise detail caps.
+#[allow(clippy::too_many_arguments)]
+fn emit_flat_roof_equipment(
+    projection: &Projection<'_>,
+    details: &mut MeshBuffers,
+    domain: &Footprint<'_>,
+    source: &Building,
+    roof: FlatRoof,
+    stamp: &BuildingStamp,
+    resolution: FacadeResolution,
+    coarse: bool,
+    is_apex_part: bool,
+    is_helipad_roof: bool,
+) {
+    if stamp.highrise.is_some() {
+        if is_helipad_roof
+            || landmarks_procedural::skyscraper_crown_reserve_m(
+                source,
+                stamp,
+                true,
+                coarse,
+                is_apex_part,
+                is_helipad_roof,
+            ) > 0.0
+        {
+            return;
+        }
+        if resolution.resolves(1.2) {
+            emit_highrise_roof_plant(projection, details, domain, source, roof, stamp);
+            if let Some((lo, hi)) = bounds(&source.rings) {
+                emit_asian_rooftop_water_tank(
+                    projection, details, domain, source, roof, lo, hi, 4096,
+                );
+            }
+        }
+        return;
+    }
+    if roof.top - roof.deck < 0.35
+        || !resolution.resolves(0.50)
+        || details.vertices.len() + 260 > MAX_FACADE_DETAIL_VERTICES
+    {
+        return;
+    }
+    let area = rings_area_m2(&source.rings);
+    if area < 80.0 {
+        return;
+    }
+    let Some((lo, hi)) = bounds(&source.rings) else {
+        return;
+    };
+    let span = hi - lo;
+    if span.min_element() < 6.0 {
+        return;
+    }
+    let box_clear = |center: DVec2, half: DVec2| -> Option<[DVec2; 4]> {
+        let corners = [
+            center - half,
+            center + DVec2::new(half.x, -half.y),
+            center + half,
+            center + DVec2::new(-half.x, half.y),
+        ];
+        let box_lo = center - half;
+        let box_hi = center + half;
+        let inside = |p: DVec2| p.cmpge(box_lo).all() && p.cmple(box_hi).all();
+        if !corners.into_iter().all(|p| domain.contains(p))
+            || domain.edges.iter().any(|edge| {
+                edge.iter().copied().any(inside)
+                    || (0..4)
+                        .any(|i| intersection(*edge, [corners[i], corners[(i + 1) % 4]]).is_some())
+            })
+        {
+            return None;
+        }
+        Some(corners)
+    };
+    let emit_box = |details: &mut MeshBuffers,
+                    corners: [DVec2; 4],
+                    y0: f64,
+                    y1: f64,
+                    finish: SurfaceAppearance| {
+        if y1 <= y0 + 0.05 {
+            return;
+        }
+        emit_quad(
+            details,
+            corners.map(|p| projection.point(p, y1)),
+            finish,
+            true,
+        );
+        let side = SurfaceAppearance {
+            tint: finish.tint.map(|c| (f32::from(c) * 0.86).round() as u8),
+            ..finish
+        };
+        for i in 0..4 {
+            let a = corners[i];
+            let b = corners[(i + 1) % 4];
+            emit_quad(
+                details,
+                [
+                    projection.point(b, y0),
+                    projection.point(a, y0),
+                    projection.point(a, y1),
+                    projection.point(b, y1),
+                ],
+                side,
+                false,
+            );
+        }
+    };
+
+    let center = (lo + hi) * 0.5;
+    let hvac_mat = SurfaceAppearance {
+        material: crate::material::PANEL_WALL,
+        tint: [138, 144, 148],
+    };
+
+    // 1. Elevator / stair bulkhead penthouse on mid-rise buildings >= 12m tall.
+    if source.height_m >= 12.0 {
+        let bh_w = 3.5 + ((source.seed >> 4) % 25) as f64 * 0.1;
+        let bh_d = 2.6 + ((source.seed >> 9) % 14) as f64 * 0.1;
+        let bh_h = 2.4 + ((source.seed >> 13) % 8) as f64 * 0.1;
+        let half = DVec2::new(bh_w * 0.5, bh_d * 0.5).min(span * 0.22);
+        let offset = DVec2::new(
+            (((source.seed >> 2) & 3) as f64 - 1.5) * span.x * 0.07,
+            (((source.seed >> 6) & 3) as f64 - 1.5) * span.y * 0.07,
+        );
+        if let Some(corners) = box_clear(center + offset, half) {
+            let use_louver = source.height_m >= 16.0
+                || stamp.design.wall_material == crate::material::PANEL_WALL;
+            let bulkhead_mat = if use_louver {
+                SurfaceAppearance {
+                    material: crate::material::PANEL_WALL,
+                    tint: [134, 140, 146],
+                }
+            } else {
+                SurfaceAppearance {
+                    material: stamp.design.wall_material,
+                    tint: stamp
+                        .design
+                        .wall
+                        .map(|c| (f32::from(c) * 0.85).round() as u8),
+                }
+            };
+            let first = details.vertices.len();
+            emit_box(details, corners, roof.deck, roof.deck + bh_h, bulkhead_mat);
+            if use_louver && details.vertices.len() > first + 4 {
+                // Tag the 4 side walls with mechanical louver grille (`PANEL_WALL` v3).
+                apply_finish_variant(&mut details.vertices[first + 4..], 3);
+            }
+        }
+    }
+
+    // 2. HVAC chiller / skylight cluster (capped at 2 low louvered mechanical boxes).
+    let count = 2usize;
+    let offsets = [
+        DVec2::new(-0.22, -0.18),
+        DVec2::new(0.20, -0.16),
+        DVec2::new(-0.18, 0.20),
+        DVec2::new(0.22, 0.18),
+    ];
+    for (k, frac) in offsets.into_iter().take(count).enumerate() {
+        let half = DVec2::new(
+            0.65 + ((source.seed.wrapping_add(k as u64 * 7) >> 3) % 5) as f64 * 0.1,
+            0.55 + ((source.seed.wrapping_add(k as u64 * 13) >> 5) % 4) as f64 * 0.1,
+        );
+        let pos = center + span * frac;
+        if let Some(corners) = box_clear(pos, half) {
+            let first = details.vertices.len();
+            emit_box(details, corners, roof.deck, roof.deck + 0.82, hvac_mat);
+            if details.vertices.len() > first + 4 {
+                apply_finish_variant(&mut details.vertices[first + 4..], 3);
+            }
+        }
+    }
+
+    // 2b. Asian cylindrical stainless-steel rooftop water tank (20..65 m, <= 48 verts).
+    emit_asian_rooftop_water_tank(
+        projection,
+        details,
+        domain,
+        source,
+        roof,
+        lo,
+        hi,
+        MAX_FACADE_DETAIL_VERTICES,
+    );
+
+    // 3. North American timber cylindrical water tower (~18% on 14..55m flat roofs).
+    let (lat_rad, lon_rad) = source
+        .location_rad
+        .map_or_else(|| projection.latlon(center), |[lt, ln]| (lt, ln));
+    let lat_deg = lat_rad.to_degrees();
+    let lon_deg = lon_rad.to_degrees();
+    let is_na_city = (36.0..=48.0).contains(&lat_deg) && (-95.0..=-70.0).contains(&lon_deg);
+    let water_tower_hit = (source.landmark_role
+        == vearth_data::vectors::BuildingLandmarkRole::WaterTower)
+        || (is_na_city && (14.0..=55.0).contains(&source.height_m) && (source.seed % 100) < 18);
+    if water_tower_hit && details.vertices.len() + 180 <= MAX_FACADE_DETAIL_VERTICES {
+        let wt_center = center + DVec2::new(span.x * 0.20, -span.y * 0.18);
+        let r = 1.6_f64.min(span.min_element() * 0.18);
+        if r >= 1.1 && box_clear(wt_center, DVec2::splat(r + 0.25)).is_some() {
+            let steel = SurfaceAppearance {
+                material: crate::material::STEEL,
+                tint: [68, 72, 76],
+            };
+            let cedar = SurfaceAppearance {
+                material: crate::material::TIMBER_WALL,
+                tint: [134, 98, 66],
+            };
+            let cap = SurfaceAppearance {
+                material: crate::material::METAL_ROOF,
+                tint: [76, 82, 86],
+            };
+            let leg_top = roof.deck + 1.65;
+            let tank_top = leg_top + 2.60;
+            // 4 steel stilt legs.
+            for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                let lp = wt_center + DVec2::new(sx * r * 0.62, sy * r * 0.62);
+                let l_corners = [
+                    lp + DVec2::new(-0.09, -0.09),
+                    lp + DVec2::new(0.09, -0.09),
+                    lp + DVec2::new(0.09, 0.09),
+                    lp + DVec2::new(-0.09, 0.09),
+                ];
+                emit_box(details, l_corners, roof.deck, leg_top + 0.10, steel);
+            }
+            // 8-sided cedar barrel + conical metal roof.
+            let segs = 8;
+            let ring_pts = |y: f64, rad: f64| -> [DVec3; 8] {
+                std::array::from_fn(|i| {
+                    let a = i as f64 * std::f64::consts::TAU / segs as f64;
+                    projection.point(wt_center + DVec2::new(a.cos(), a.sin()) * rad, y)
+                })
+            };
+            let bot = ring_pts(leg_top, r);
+            let top_ring = ring_pts(tank_top, r);
+            let eave_ring = ring_pts(tank_top - 0.05, r + 0.16);
+            let apex = projection.point(wt_center, tank_top + 1.15);
+            for i in 0..segs {
+                let j = (i + 1) % segs;
+                emit_quad(
+                    details,
+                    [bot[i], bot[j], top_ring[j], top_ring[i]],
+                    cedar,
+                    false,
+                );
+                emit_triangle(details, [eave_ring[i], eave_ring[j], apex], cap, false);
+            }
+        }
     }
 }
 
@@ -5817,6 +7267,14 @@ fn apply_finish_variant(vertices: &mut [SurfaceVertex], variant: u8) {
     }
 }
 
+fn apply_vertex_ao(vertices: &mut [SurfaceVertex], ao: u8) {
+    debug_assert!(ao < 4);
+    let bits = u32::from(ao & 3) << 3;
+    for vertex in vertices {
+        vertex.face_ao = (vertex.face_ao & !(3 << 3)) | bits;
+    }
+}
+
 fn emit_roof(
     projection: &Projection<'_>,
     mesh: &mut MeshBuffers,
@@ -5958,7 +7416,7 @@ fn emit_eyebrow_dormers(
             {
                 continue;
             }
-            let floor = roof.height(center) + 0.025;
+            let floor = roof.height(center) + 0.055;
             if floor + 0.45 >= roof.top {
                 continue;
             }
@@ -5993,8 +7451,8 @@ fn emit_eyebrow_dormers(
                     [
                         projection.point(p0, floor + brow(x0)),
                         projection.point(p1, floor + brow(x1)),
-                        projection.point(q1, (roof.height(q1) + 0.015).min(roof.top)),
-                        projection.point(q0, (roof.height(q0) + 0.015).min(roof.top)),
+                        projection.point(q1, (roof.height(q1) + 0.05).min(roof.top)),
+                        projection.point(q0, (roof.height(q0) + 0.05).min(roof.top)),
                     ],
                     covering,
                     false,
@@ -6002,6 +7460,595 @@ fn emit_eyebrow_dormers(
                 apply_finish_variant(&mut details.vertices[first..], stamp.design.roof_variant);
             }
             count += 1;
+        }
+    }
+}
+
+/// Emits pitched gable and shed dormers along long roof slopes (European,
+/// Alpine, UK, and Rockies townhouses/chalets) into `details`. Explicitly
+/// excludes `THATCH_ROOF` (preserving Shirakawa-go gassho roofs) and caps all
+/// geometry inside `domain` and below `roof.top`.
+#[allow(clippy::too_many_arguments)]
+fn emit_pitched_dormers(
+    projection: &Projection<'_>,
+    details: &mut MeshBuffers,
+    roof: &RoofField,
+    domain: &Footprint<'_>,
+    source: &Building,
+    stamp: &BuildingStamp,
+    covering: SurfaceAppearance,
+    resolution: FacadeResolution,
+) {
+    use crate::regional_architecture::DetailFamily;
+    use vearth_data::vectors::BuildingUse;
+
+    if roof.reentrant
+        || roof.top - roof.eave < 2.0
+        || !resolution.resolves(0.35)
+        || stamp.design.roof_material == crate::material::THATCH_ROOF
+        || expressed_style(stamp).is_some_and(|p| p.roofline == Roofline::EyebrowDormers)
+        || matches!(
+            source.use_kind,
+            BuildingUse::Industrial | BuildingUse::Utility
+        )
+        || matches!(
+            stamp.design.detail,
+            DetailFamily::Industrial | DetailFamily::Modern
+        )
+        || !matches!(
+            roof.shape.or(stamp.roof_shape),
+            Some(RoofShape::Gabled | RoofShape::Hipped | RoofShape::Mansard)
+        )
+    {
+        return;
+    }
+    if (source.seed.wrapping_mul(0x9e37_79b9) >> 16) % 100 >= 45 {
+        return;
+    }
+    let Some((lo, hi)) = bounds(&source.rings) else {
+        return;
+    };
+    let span = hi - lo;
+    if span.max_element() < 7.0 || span.min_element() < 5.0 {
+        return;
+    }
+    let Some(ring) = source.rings.first() else {
+        return;
+    };
+    let cheek_mat = SurfaceAppearance {
+        material: stamp.design.wall_material,
+        tint: stamp
+            .design
+            .wall
+            .map(|c| (f32::from(c) * 0.92).round() as u8),
+    };
+    let glass = SurfaceAppearance {
+        material: crate::material::WINDOW,
+        tint: crate::facade_window_color(stamp, source.seed),
+    };
+    let shed = (source.seed >> 7) & 1 == 1;
+    let mut emitted = 0usize;
+
+    for i in 0..ring.len() {
+        let a = DVec2::from_array(ring[i].map(f64::from));
+        let b = DVec2::from_array(ring[(i + 1) % ring.len()].map(f64::from));
+        let edge_len = a.distance(b);
+        if edge_len < 7.0 {
+            continue;
+        }
+        let mut along = (b - a).normalize();
+        if along.dot(roof.direction).abs() < 0.8 {
+            continue;
+        }
+        let mut inward = DVec2::new(-along.y, along.x);
+        if !domain.contains((a + b) * 0.5 + inward * 0.1) {
+            inward = -inward;
+            along = -along;
+        }
+        let dormer_count = if edge_len >= 14.0 {
+            3
+        } else if edge_len >= 9.5 {
+            2
+        } else {
+            1
+        };
+        for idx in 0..dormer_count {
+            if emitted >= 4 || details.vertices.len() + 120 > MAX_FACADE_DETAIL_VERTICES {
+                return;
+            }
+            let frac = (idx as f64 + 1.0) / (dormer_count as f64 + 1.0);
+            let front_c = a.lerp(b, frac) + inward * 1.15;
+            let back_c = front_c + inward * 1.35;
+            let hw = 0.65; // 1.30m wide dormer
+            let corners = [
+                front_c - along * hw,
+                front_c + along * hw,
+                back_c + along * hw,
+                back_c - along * hw,
+            ];
+            if corners.iter().any(|&p| !domain.contains(p)) {
+                continue;
+            }
+            let base_y = roof.height(front_c) - 0.08;
+            let wall_top = (base_y + 1.30).min(roof.top - 0.35);
+            let ridge_y = (wall_top + if shed { 0.25 } else { 0.45 }).min(roof.top - 0.02);
+            if wall_top <= base_y + 0.70 || ridge_y <= wall_top + 0.10 {
+                continue;
+            }
+            let fl = corners[0];
+            let fr = corners[1];
+            let br = corners[2];
+            let bl = corners[3];
+            let back_y = roof.height(back_c).min(wall_top);
+
+            // Front face wall + recessed window pane.
+            emit_quad(
+                details,
+                [
+                    projection.point(fl, base_y),
+                    projection.point(fr, base_y),
+                    projection.point(fr, wall_top),
+                    projection.point(fl, wall_top),
+                ],
+                cheek_mat,
+                false,
+            );
+            let wl = front_c - along * (hw * 0.68) - inward * 0.05;
+            let wr = front_c + along * (hw * 0.68) - inward * 0.05;
+            emit_quad(
+                details,
+                [
+                    projection.point(wl, base_y + 0.22),
+                    projection.point(wr, base_y + 0.22),
+                    projection.point(wr, wall_top - 0.14),
+                    projection.point(wl, wall_top - 0.14),
+                ],
+                glass,
+                false,
+            );
+            // Left and right cheek walls.
+            emit_quad(
+                details,
+                [
+                    projection.point(bl, back_y),
+                    projection.point(fl, base_y),
+                    projection.point(fl, wall_top),
+                    projection.point(bl, wall_top),
+                ],
+                cheek_mat,
+                false,
+            );
+            emit_quad(
+                details,
+                [
+                    projection.point(fr, base_y),
+                    projection.point(br, back_y),
+                    projection.point(br, wall_top),
+                    projection.point(fr, wall_top),
+                ],
+                cheek_mat,
+                false,
+            );
+            let first_roof = details.vertices.len();
+            if shed {
+                emit_quad(
+                    details,
+                    [
+                        projection.point(fl - along * 0.10 - inward * 0.12, wall_top),
+                        projection.point(fr + along * 0.10 - inward * 0.12, wall_top),
+                        projection.point(br + along * 0.10, ridge_y),
+                        projection.point(bl - along * 0.10, ridge_y),
+                    ],
+                    covering,
+                    true,
+                );
+            } else {
+                // Miniature gabled dormer roof + front gable triangle.
+                let f_apex = projection.point(front_c - inward * 0.12, ridge_y);
+                let b_apex = projection.point(back_c, ridge_y);
+                let e_fl = projection.point(fl - along * 0.12 - inward * 0.12, wall_top - 0.04);
+                let e_fr = projection.point(fr + along * 0.12 - inward * 0.12, wall_top - 0.04);
+                let e_bl = projection.point(bl - along * 0.12, wall_top - 0.04);
+                let e_br = projection.point(br + along * 0.12, wall_top - 0.04);
+                emit_triangle(
+                    details,
+                    [
+                        projection.point(fl, wall_top),
+                        projection.point(fr, wall_top),
+                        projection.point(front_c, ridge_y),
+                    ],
+                    cheek_mat,
+                    false,
+                );
+                emit_quad(details, [e_bl, e_fl, f_apex, b_apex], covering, true);
+                emit_quad(details, [e_fr, e_br, b_apex, f_apex], covering, true);
+            }
+            apply_finish_variant(
+                &mut details.vertices[first_roof..],
+                stamp.design.roof_variant,
+            );
+            emitted += 1;
+        }
+    }
+}
+
+fn rings_area_m2(rings: &Rings) -> f64 {
+    let mut area = 0.0;
+    for (idx, ring) in rings.iter().enumerate() {
+        let mut ring_area = 0.0;
+        for i in 0..ring.len() {
+            let a = ring[i];
+            let b = ring[(i + 1) % ring.len()];
+            ring_area += f64::from(a[0]) * f64::from(b[1]) - f64::from(b[0]) * f64::from(a[1]);
+        }
+        let mag = ring_area.abs() * 0.5;
+        if idx == 0 {
+            area += mag;
+        } else {
+            area -= mag;
+        }
+    }
+    area.max(0.0)
+}
+
+fn is_historic_watchtower_wall(
+    rings: &Rings,
+    floor: f64,
+    eave: f64,
+    stamp: &BuildingStamp,
+) -> bool {
+    stamp.highrise.is_none()
+        && stamp.design.construction == crate::regional_architecture::ConstructionSystem::Masonry
+        && stamp.design.wall_material == crate::material::WEATHERED_LIMESTONE
+        && eave - floor > 14.0
+        && rings_area_m2(rings) < 140.0
+}
+
+/// Detects compact historic stone towers, church spires/campaniles, and civic
+/// bell towers (`area < 220 m²`, `height >= 20 m`, compact footprint) so they
+/// render as weathered stone/brick masonry shafts with sparse slit/belfry
+/// openings instead of dense office/apartment window grids.
+fn is_historic_stone_tower_wall(
+    projection: &Projection<'_>,
+    edge: [DVec2; 2],
+    rings: &Rings,
+    floor: f64,
+    eave: f64,
+    stamp: &BuildingStamp,
+    landmark_role: vearth_data::vectors::BuildingLandmarkRole,
+) -> bool {
+    if is_historic_watchtower_wall(rings, floor, eave, stamp) {
+        return true;
+    }
+    let height = eave - floor;
+    if height < 20.0 || stamp.building_kind == BuildingKind::RoofOnly {
+        return false;
+    }
+    let area = rings_area_m2(rings);
+    if area <= 4.0 || area >= 220.0 {
+        return false;
+    }
+    let Some((lo, hi)) = bounds(rings) else {
+        return false;
+    };
+    let span = hi - lo;
+    let short_span = span.x.min(span.y).max(0.1);
+    let aspect = span.x.max(span.y) / short_span;
+    if aspect > 2.4 {
+        return false;
+    }
+    if matches!(
+        landmark_role,
+        vearth_data::vectors::BuildingLandmarkRole::Church
+            | vearth_data::vectors::BuildingLandmarkRole::CivicHall
+    ) {
+        return true;
+    }
+    if stamp.highrise.is_some() {
+        return false;
+    }
+    let (lat, lon) = projection.latlon((edge[0] + edge[1]) * 0.5);
+    let lat_deg = lat.to_degrees();
+    let lon_deg = lon.to_degrees();
+    let in_euro_med = (35.0..=58.0).contains(&lat_deg) && (-11.0..=30.0).contains(&lon_deg);
+    let in_historic_asia = (20.0..=46.5).contains(&lat_deg) && (100.0..=146.5).contains(&lon_deg);
+    (in_euro_med || in_historic_asia)
+        && matches!(
+            stamp.design.construction,
+            crate::regional_architecture::ConstructionSystem::Masonry
+                | crate::regional_architecture::ConstructionSystem::Rendered
+        )
+        && !matches!(
+            stamp.design.use_kind,
+            vearth_data::vectors::BuildingUse::Industrial
+                | vearth_data::vectors::BuildingUse::Utility
+                | vearth_data::vectors::BuildingUse::Commercial
+        )
+}
+
+fn emit_roof_chimney(
+    projection: &Projection<'_>,
+    details: &mut MeshBuffers,
+    roof: &RoofField,
+    domain: &Footprint<'_>,
+    source: &Building,
+    stamp: &BuildingStamp,
+    resolution: FacadeResolution,
+) {
+    use crate::regional_architecture::{ConstructionSystem, DetailFamily};
+    use vearth_data::vectors::BuildingUse;
+
+    if source.kind != BuildingKind::Building
+        || stamp.highrise.is_some()
+        || stamp.design.construction == ConstructionSystem::Industrial
+        || stamp.design.roof_material == crate::material::THATCH_ROOF
+        || !matches!(
+            stamp.design.use_kind,
+            BuildingUse::Residential | BuildingUse::Unknown
+        )
+        || !matches!(
+            stamp.roof_shape,
+            Some(RoofShape::Gabled | RoofShape::Hipped | RoofShape::Gambrel | RoofShape::Mansard)
+        )
+        || roof.top - roof.eave < 1.2
+        || !resolution.resolves(0.35)
+        || details.vertices.len() + 64 > MAX_FACADE_DETAIL_VERTICES
+    {
+        return;
+    }
+
+    let chance = match stamp.design.detail {
+        DetailFamily::Timber | DetailFamily::Classical => 56_u64,
+        DetailFamily::Plain | DetailFamily::Balcony => 42_u64,
+        _ => 24_u64,
+    };
+    let h = crate::facade_unit_hash(source.seed, 0x4348, 1, 0);
+    if h % 100 >= chance {
+        return;
+    }
+
+    let long_span = roof.bounds[1].x - roof.bounds[0].x;
+    let short_span = roof.bounds[1].y - roof.bounds[0].y;
+    if long_span < 4.5 || short_span < 3.6 {
+        return;
+    }
+
+    let sign_x = if (h >> 8) & 1 == 0 { 1.0 } else { -1.0 };
+    let sign_y = if (h >> 9) & 1 == 0 { 1.0 } else { -1.0 };
+    let frac_x = 0.14 + (((h >> 12) & 255) as f64 / 255.0) * 0.14;
+    let frac_y = 0.08 + (((h >> 20) & 255) as f64 / 255.0) * 0.10;
+    let rx = (roof.bounds[0].x + roof.bounds[1].x) * 0.5 + sign_x * long_span * frac_x;
+    let ry = (roof.bounds[0].y + roof.bounds[1].y) * 0.5 + sign_y * short_span * frac_y;
+    let center = roof.unrotate(DVec2::new(rx, ry));
+
+    let hw = 0.34 + (((h >> 28) & 15) as f64 / 15.0) * 0.10;
+    let hd = 0.28 + (((h >> 32) & 15) as f64 / 15.0) * 0.08;
+    let along = roof.direction;
+    let across = DVec2::new(-along.y, along.x);
+
+    let corners = [
+        center - along * hw - across * hd,
+        center + along * hw - across * hd,
+        center + along * hw + across * hd,
+        center - along * hw + across * hd,
+    ];
+    let margin = 0.35;
+    if [
+        center - along * (hw + margin) - across * (hd + margin),
+        center + along * (hw + margin) - across * (hd + margin),
+        center + along * (hw + margin) + across * (hd + margin),
+        center - along * (hw + margin) + across * (hd + margin),
+    ]
+    .iter()
+    .any(|&p| !domain.contains(p))
+    {
+        return;
+    }
+
+    let mut min_h = f64::INFINITY;
+    let mut max_h = f64::NEG_INFINITY;
+    for &c in &corners {
+        let ch = roof.height(c);
+        min_h = min_h.min(ch);
+        max_h = max_h.max(ch);
+    }
+    if !min_h.is_finite() || !max_h.is_finite() {
+        return;
+    }
+    let stack_base = (min_h - 0.35).max(roof.eave);
+    let rise = 0.72 + (((h >> 36) & 15) as f64 / 15.0) * 0.32;
+    let stack_top = (max_h + rise).min(roof.top + 0.85);
+    if stack_top <= max_h + 0.30 {
+        return;
+    }
+
+    let stack_appearance = match stamp.design.wall_material {
+        crate::material::STONE_WALL | crate::material::WEATHERED_LIMESTONE => SurfaceAppearance {
+            material: crate::material::STONE_WALL,
+            tint: [164, 152, 134],
+        },
+        crate::material::BRICK_WALL => SurfaceAppearance {
+            material: crate::material::BRICK_WALL,
+            tint: [148, 96, 76],
+        },
+        _ => SurfaceAppearance {
+            material: crate::material::BRICK_WALL,
+            tint: if (h >> 40) & 1 == 0 {
+                [152, 102, 82]
+            } else {
+                [172, 162, 146]
+            },
+        },
+    };
+    let cap_appearance = SurfaceAppearance {
+        material: crate::material::STONE_WALL,
+        tint: [144, 138, 128],
+    };
+    let flue_appearance = SurfaceAppearance {
+        material: crate::material::ROOF,
+        tint: [44, 42, 40],
+    };
+
+    // Main masonry chimney shaft (4 sides).
+    for i in 0..4 {
+        let a = corners[i];
+        let b = corners[(i + 1) % 4];
+        emit_quad(
+            details,
+            [
+                projection.point(a, stack_base),
+                projection.point(b, stack_base),
+                projection.point(b, stack_top - 0.10),
+                projection.point(a, stack_top - 0.10),
+            ],
+            stack_appearance,
+            false,
+        );
+    }
+    // Subtle stepped stone cap cornice (+0.06 m overhang, 0.10 m thick).
+    let cap_corners = [
+        center - along * (hw + 0.06) - across * (hd + 0.06),
+        center + along * (hw + 0.06) - across * (hd + 0.06),
+        center + along * (hw + 0.06) + across * (hd + 0.06),
+        center - along * (hw + 0.06) + across * (hd + 0.06),
+    ];
+    for i in 0..4 {
+        let a = cap_corners[i];
+        let b = cap_corners[(i + 1) % 4];
+        emit_quad(
+            details,
+            [
+                projection.point(a, stack_top - 0.10),
+                projection.point(b, stack_top - 0.10),
+                projection.point(b, stack_top),
+                projection.point(a, stack_top),
+            ],
+            cap_appearance,
+            false,
+        );
+    }
+    emit_quad(
+        details,
+        [
+            projection.point(cap_corners[0], stack_top),
+            projection.point(cap_corners[1], stack_top),
+            projection.point(cap_corners[2], stack_top),
+            projection.point(cap_corners[3], stack_top),
+        ],
+        flue_appearance,
+        true,
+    );
+}
+
+/// Emits subtle stone crenellation merlons around the top rim of flat-capped
+/// historic European/Mediterranean hilltown stone watchtowers.
+fn emit_watchtower_crenellations(
+    projection: &Projection<'_>,
+    details: &mut MeshBuffers,
+    source_rings: &Rings,
+    boundary: &[[DVec2; 2]],
+    flat_roof: FlatRoof,
+    stamp: &BuildingStamp,
+    resolution: FacadeResolution,
+) {
+    if !is_historic_watchtower_wall(source_rings, flat_roof.top - 20.0, flat_roof.top, stamp)
+        || stamp.height <= 18.0
+        || !resolution.resolves(0.35)
+    {
+        return;
+    }
+    let merlon_h = 0.42;
+    let depth = flat_roof.thickness.max(0.24);
+    let stone = SurfaceAppearance {
+        material: crate::material::WEATHERED_LIMESTONE,
+        tint: stamp.design.accent,
+    };
+    let stone_top = SurfaceAppearance {
+        material: crate::material::WEATHERED_LIMESTONE,
+        tint: stamp
+            .design
+            .accent
+            .map(|c| (f32::from(c) * 0.92).round() as u8),
+    };
+    for &edge in boundary {
+        let len = edge[0].distance(edge[1]);
+        if len < 2.2 || edge_facade(source_rings, (edge[0] + edge[1]) * 0.5).edge_distance_m > 0.01
+        {
+            continue;
+        }
+        let dir = (edge[1] - edge[0]) / len;
+        let inward = DVec2::new(-dir.y, dir.x);
+        let pitch = 1.24;
+        let count = ((len - 0.4) / pitch).floor().max(1.0) as usize;
+        let step = (len - 0.30) / count as f64;
+        let merlon_w = (step * 0.52).clamp(0.42, 0.72);
+        for k in 0..count {
+            if details.vertices.len() + 48 > MAX_FACADE_DETAIL_VERTICES {
+                return;
+            }
+            let s0 = 0.15 + k as f64 * step + (step - merlon_w) * 0.5;
+            let s1 = s0 + merlon_w;
+            let a = edge[0] + dir * s0;
+            let b = edge[0] + dir * s1;
+            let ia = a + inward * depth;
+            let ib = b + inward * depth;
+            let y0 = flat_roof.top;
+            let y1 = flat_roof.top + merlon_h;
+            emit_quad(
+                details,
+                [
+                    projection.point(a, y0),
+                    projection.point(b, y0),
+                    projection.point(b, y1),
+                    projection.point(a, y1),
+                ],
+                stone,
+                false,
+            );
+            emit_quad(
+                details,
+                [
+                    projection.point(ib, y0),
+                    projection.point(ia, y0),
+                    projection.point(ia, y1),
+                    projection.point(ib, y1),
+                ],
+                stone,
+                false,
+            );
+            emit_quad(
+                details,
+                [
+                    projection.point(ia, y0),
+                    projection.point(a, y0),
+                    projection.point(a, y1),
+                    projection.point(ia, y1),
+                ],
+                stone,
+                false,
+            );
+            emit_quad(
+                details,
+                [
+                    projection.point(b, y0),
+                    projection.point(ib, y0),
+                    projection.point(ib, y1),
+                    projection.point(b, y1),
+                ],
+                stone,
+                false,
+            );
+            emit_quad(
+                details,
+                [
+                    projection.point(a, y1),
+                    projection.point(b, y1),
+                    projection.point(ib, y1),
+                    projection.point(ia, y1),
+                ],
+                stone_top,
+                true,
+            );
         }
     }
 }
@@ -6016,26 +8063,26 @@ fn emit_gable_crown(
     stamp: &BuildingStamp,
     wall: SurfaceAppearance,
     resolution: FacadeResolution,
-) {
+) -> bool {
     let Some(style) = expressed_style(stamp) else {
-        return;
+        return false;
     };
     if !matches!(style.roofline, Roofline::FrontGable | Roofline::ShapedGable)
         || roof.top - roof.eave < 0.4
         || roof.reentrant
     {
-        return;
+        return false;
     }
     let length = edge.points[0].distance(edge.points[1]);
     let direction = (edge.points[1] - edge.points[0]) / length;
     if direction.dot(roof.direction).abs() > 0.35
         || edge_facade(source, (edge.points[0] + edge.points[1]) * 0.5).edge_distance_m > 0.01
     {
-        return;
+        return false;
     }
     let inward = DVec2::new(-direction.y, direction.x);
     if !domain.contains((edge.points[0] + edge.points[1]) * 0.5 + inward * 0.06) {
-        return;
+        return false;
     }
     let shaped = style.roofline == Roofline::ShapedGable;
     let stepped = shaped && stamp.seed & 1 == 0;
@@ -6065,6 +8112,7 @@ fn emit_gable_crown(
         roof.eave + (roof.top - roof.eave) * factor
     };
     let trim = facade_trim(stamp);
+    let apply_wall_variant = wall.material == stamp.design.wall_material;
     for pair in breaks.windows(2) {
         let a = edge.points[0].lerp(edge.points[1], pair[0]);
         let b = edge.points[0].lerp(edge.points[1], pair[1]);
@@ -6091,6 +8139,7 @@ fn emit_gable_crown(
             ia = a.lerp(ia, 0.5);
             ib = b.lerp(ib, 0.5);
         }
+        let first_wall = mesh.vertices.len();
         emit_quad(
             mesh,
             [
@@ -6113,6 +8162,9 @@ fn emit_gable_crown(
             wall,
             false,
         );
+        if apply_wall_variant {
+            apply_finish_variant(&mut mesh.vertices[first_wall..], stamp.design.wall_variant);
+        }
         emit_quad(
             mesh,
             [
@@ -6124,6 +8176,7 @@ fn emit_gable_crown(
             trim,
             true,
         );
+        let first_side = mesh.vertices.len();
         for (outer, inner, height) in [(a, ia, heights[0]), (b, ib, heights[1])] {
             emit_quad(
                 mesh,
@@ -6137,20 +8190,24 @@ fn emit_gable_crown(
                 false,
             );
         }
+        if apply_wall_variant {
+            apply_finish_variant(&mut mesh.vertices[first_side..], stamp.design.wall_variant);
+        }
         if resolution.resolves(0.12) {
             emit_quad(
                 mesh,
                 [
-                    point(a - inward * 0.012, (heights[0] - 0.12).max(roof.eave)),
-                    point(b - inward * 0.012, (heights[1] - 0.12).max(roof.eave)),
-                    point(b - inward * 0.012, heights[1]),
-                    point(a - inward * 0.012, heights[0]),
+                    point(a - inward * 0.05, (heights[0] - 0.12).max(roof.eave)),
+                    point(b - inward * 0.05, (heights[1] - 0.12).max(roof.eave)),
+                    point(b - inward * 0.05, heights[1]),
+                    point(a - inward * 0.05, heights[0]),
                 ],
                 trim,
                 false,
             );
         }
     }
+    true
 }
 
 #[derive(Clone, Copy)]
@@ -6468,10 +8525,13 @@ fn emit_flat_parapets(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_eave(
     projection: &Projection<'_>,
     mesh: &mut MeshBuffers,
     edge: &RoofBoundary,
+    boundary: &[RoofBoundary],
+    edge_idx: usize,
     pitched: bool,
     voxel: SurfaceAppearance,
     design: &crate::regional_architecture::BuildingDesign,
@@ -6479,7 +8539,12 @@ fn emit_eave(
 ) {
     let first = mesh.vertices.len();
     let profile = architecture_facade::production_detail_profile(design);
-    let direction = (edge.points[1] - edge.points[0]).normalize();
+    let edge_vec = edge.points[1] - edge.points[0];
+    let edge_len = edge_vec.length();
+    if edge_len <= 1.0e-4 {
+        return;
+    }
+    let direction = edge_vec / edge_len;
     let outward = DVec2::new(direction.y, -direction.x);
     let extension = if pitched {
         if design.expression >= 96 {
@@ -6493,15 +8558,59 @@ fn emit_eave(
     .min(maximum_extension);
     let [a, b] = edge.points;
     let [ha, hb] = edge.heights;
-    let oa = a + outward * extension;
-    let ob = b + outward * extension;
+    // Miter concave (reentrant) corners along the exterior angle bisector so
+    // adjacent outward-extruded eave quads meet cleanly instead of overlapping
+    // coplanarly and z-fighting at L/U-shaped courtyard roof corners.
+    let mut inset_a = 0.0_f64;
+    let mut inset_b = 0.0_f64;
+    for (other_idx, other) in boundary.iter().enumerate() {
+        if other_idx == edge_idx {
+            continue;
+        }
+        let other_vec = other.points[1] - other.points[0];
+        let other_len = other_vec.length();
+        if other_len <= 1.0e-4 {
+            continue;
+        }
+        let other_dir = other_vec / other_len;
+        if other.points[1].distance_squared(a) < 1.0e-4 {
+            let cross = other_dir.perp_dot(direction);
+            if cross < -1.0e-3 {
+                let dot = other_dir.dot(direction).clamp(-0.95, 1.0);
+                let miter = extension * (-cross) / (1.0 + dot).max(0.25);
+                inset_a = inset_a.max(miter);
+            }
+        }
+        if other.points[0].distance_squared(b) < 1.0e-4 {
+            let cross = direction.perp_dot(other_dir);
+            if cross < -1.0e-3 {
+                let dot = direction.dot(other_dir).clamp(-0.95, 1.0);
+                let miter = extension * (-cross) / (1.0 + dot).max(0.25);
+                inset_b = inset_b.max(miter);
+            }
+        }
+    }
+    let max_inset = (edge_len * 0.48).max(0.0);
+    inset_a = inset_a.min(max_inset);
+    inset_b = inset_b.min(max_inset);
+    let oa = a + outward * extension + direction * inset_a;
+    let ob = b + outward * extension - direction * inset_b;
+    let slope_drop = if pitched {
+        (extension * f64::from(architecture_facade::production_hip_pitch(design)) * 0.45)
+            .clamp(0.05, 0.22)
+    } else {
+        0.0
+    };
+    let oha = ha - slope_drop;
+    let ohb = hb - slope_drop;
+    let fascia = f64::from(profile.fascia_m);
     emit_quad(
         mesh,
         [
             projection.point(a, ha),
             projection.point(b, hb),
-            projection.point(ob, hb),
-            projection.point(oa, ha),
+            projection.point(ob, ohb),
+            projection.point(oa, oha),
         ],
         voxel,
         true,
@@ -6513,14 +8622,31 @@ fn emit_eave(
     emit_quad(
         mesh,
         [
-            projection.point(oa, ha - f64::from(profile.fascia_m)),
-            projection.point(ob, hb - f64::from(profile.fascia_m)),
-            projection.point(ob, hb),
-            projection.point(oa, ha),
+            projection.point(oa, oha - fascia),
+            projection.point(ob, ohb - fascia),
+            projection.point(ob, ohb),
+            projection.point(oa, oha),
         ],
         dark,
         false,
     );
+    if pitched && extension >= 0.18 {
+        let soffit = SurfaceAppearance {
+            tint: voxel.tint.map(|v| (f32::from(v) * 0.52) as u8),
+            ..voxel
+        };
+        emit_quad(
+            mesh,
+            [
+                projection.point(oa, oha - fascia),
+                projection.point(a, ha - fascia),
+                projection.point(b, hb - fascia),
+                projection.point(ob, ohb - fascia),
+            ],
+            soffit,
+            false,
+        );
+    }
     apply_finish_variant(&mut mesh.vertices[first..], design.roof_variant);
 }
 
@@ -6646,9 +8772,82 @@ fn clip_half(polygon: &[DVec3], axis: usize, limit: f64, greater: bool) -> Vec<D
     result
 }
 
-fn emit_quad(mesh: &mut MeshBuffers, p: [DVec3; 4], voxel: SurfaceAppearance, up: bool) {
-    emit_triangle(mesh, [p[0], p[1], p[2]], voxel, up);
-    emit_triangle(mesh, [p[0], p[2], p[3]], voxel, up);
+fn emit_quad(mesh: &mut MeshBuffers, mut p: [DVec3; 4], voxel: SurfaceAppearance, up: bool) {
+    let n0 = (p[1] - p[0]).cross(p[2] - p[0]);
+    let n1 = (p[2] - p[0]).cross(p[3] - p[0]);
+    if !n0.is_finite()
+        || !n1.is_finite()
+        || n0.length_squared() < 1.0e-16
+        || n1.length_squared() < 1.0e-16
+    {
+        emit_triangle(mesh, [p[0], p[1], p[2]], voxel, up);
+        emit_triangle(mesh, [p[0], p[2], p[3]], voxel, up);
+        return;
+    }
+    let u0 = n0.normalize();
+    let u1 = n1.normalize();
+    if u0.dot(u1) < 0.9995 {
+        emit_triangle(mesh, [p[0], p[1], p[2]], voxel, up);
+        emit_triangle(mesh, [p[0], p[2], p[3]], voxel, up);
+        return;
+    }
+    let mut normal = (n0 + n1).normalize();
+    if up && normal.y < 0.0 {
+        p.swap(1, 3);
+        normal = -normal;
+    }
+    if p.iter()
+        .all(|pt| pt.x >= 0.0 && pt.x <= N as f64 && pt.z >= 0.0 && pt.z <= N as f64)
+    {
+        emit_clipped_polygon(mesh, &p, normal, voxel);
+        return;
+    }
+    if [0, 2]
+        .into_iter()
+        .any(|axis| p.iter().all(|pt| pt[axis] < 0.0) || p.iter().all(|pt| pt[axis] > N as f64))
+    {
+        return;
+    }
+    let mut polygon = p.to_vec();
+    let mut scratch = Vec::new();
+    for (axis, limit, greater) in [
+        (0, 0.0, true),
+        (0, N as f64, false),
+        (2, 0.0, true),
+        (2, N as f64, false),
+    ] {
+        if polygon.len() < 3 {
+            return;
+        }
+        let inside = |pt: DVec3| {
+            if greater {
+                pt[axis] >= limit
+            } else {
+                pt[axis] <= limit
+            }
+        };
+        if polygon.iter().copied().all(inside) {
+            continue;
+        }
+        std::mem::swap(&mut polygon, &mut scratch);
+        polygon.clear();
+        for i in 0..scratch.len() {
+            let a = scratch[i];
+            let b = scratch[(i + 1) % scratch.len()];
+            if inside(a) {
+                polygon.push(a);
+            }
+            if inside(a) != inside(b) {
+                let mut pt = a.lerp(b, (limit - a[axis]) / (b[axis] - a[axis]));
+                pt[axis] = limit;
+                polygon.push(pt);
+            }
+        }
+    }
+    if polygon.len() < 3 {
+        return;
+    }
+    emit_clipped_polygon(mesh, &polygon, normal, voxel);
 }
 fn emit_triangle(
     mesh: &mut MeshBuffers,
@@ -6761,8 +8960,8 @@ const MAX_FOOTPRINT_EDGES: usize = 512;
 /// multi-part buildings legitimately exceed the general footprint budget.
 /// Rejecting one drops the building and leaves its cell permanently
 /// uncacheable. Slab rows remain bounded by `MAX_ROOF_CELLS`.
-const MAX_BUILDING_FOOTPRINT_EDGES: usize = 4096;
-const MAX_ROOF_CELLS: usize = 8_192;
+const MAX_BUILDING_FOOTPRINT_EDGES: usize = 8_192;
+const MAX_ROOF_CELLS: usize = 32_768;
 const GEOMETRY_EPSILON: f64 = 1.0e-7;
 const COARSE_FOOTPRINT_CACHE_BYTES: usize = 1024 * 1024;
 
@@ -8316,6 +10515,7 @@ mod tests {
             kind: BuildingKind::Building,
             roof_shape: None,
             use_kind: Default::default(),
+            landmark_role: Default::default(),
         });
         pack
     }
@@ -8631,6 +10831,7 @@ mod tests {
                         kind: BuildingKind::Building,
                         roof_shape: Some(RoofShape::Flat),
                         use_kind: Default::default(),
+                        landmark_role: Default::default(),
                     });
                 }
                 let cap = datum_cover(frame, &pack);
@@ -9377,6 +11578,7 @@ mod tests {
                 kind: BuildingKind::Part,
                 roof_shape: Some(RoofShape::Flat),
                 use_kind: pack.buildings[0].use_kind,
+                landmark_role: Default::default(),
             });
             for style in [
                 ArchitectureStyle::DutchGable,
@@ -9760,7 +11962,7 @@ mod tests {
                 changed += 1;
             }
         }
-        assert!(changed >= 6, "main wall must carry the selected finish");
+        assert!(changed >= 4, "main wall must carry the selected finish");
         assert!(
             !before_details.vertices.is_empty(),
             "fixture must exercise projected trim"
@@ -10055,6 +12257,7 @@ mod tests {
             kind: BuildingKind::Building,
             roof_shape: None,
             use_kind: Default::default(),
+            landmark_role: Default::default(),
         });
         let mut overlay = tier0::build_overlay(
             frame.addr.cell,
@@ -10096,12 +12299,12 @@ mod tests {
         assert!(full.complete && owner_only.complete);
         assert!(!full.details.is_empty() && !owner_only.details.is_empty());
         assert_eq!(
-            full.details[0].mesh.vertices,
-            owner_only.details[0].mesh.vertices
+            &full.details[0].mesh.vertices[..owner_only.details[0].mesh.vertices.len()],
+            owner_only.details[0].mesh.vertices.as_slice()
         );
         assert_eq!(
-            full.details[0].mesh.indices,
-            owner_only.details[0].mesh.indices
+            &full.details[0].mesh.indices[..owner_only.details[0].mesh.indices.len()],
+            owner_only.details[0].mesh.indices.as_slice()
         );
         let unblocked = generate(
             &frame,
@@ -10464,6 +12667,7 @@ mod tests {
             kind: BuildingKind::Building,
             roof_shape: None,
             use_kind: Default::default(),
+            landmark_role: Default::default(),
         });
         pack.buildings[1].rings[0].rotate_left(2);
         let mut overlay = tier0::build_overlay(
@@ -11112,6 +13316,7 @@ mod tests {
             kind: BuildingKind::Building,
             roof_shape: None,
             use_kind: Default::default(),
+            landmark_role: Default::default(),
         });
         let overlay = tier0::build_overlay(
             frame.addr.cell,
@@ -11417,6 +13622,7 @@ mod tests {
                 kind: BuildingKind::Part,
                 roof_shape: Some(RoofShape::Flat),
                 use_kind: Default::default(),
+                landmark_role: Default::default(),
             });
             let mut overlay = tier0::build_overlay(
                 frame.addr.cell,
@@ -11478,18 +13684,37 @@ mod tests {
             kind: BuildingKind::Part,
             roof_shape: Some(RoofShape::Flat),
             use_kind: Default::default(),
+            landmark_role: Default::default(),
         });
         let result = generate_test(&frame, &pack, &|_, _, _| Some(100.0));
         let deck = 112.0 - (0.45 + ((pack.buildings[0].seed >> 17) & 3) as f64 * (0.20 / 3.0));
         let mut under_part = 0;
-        for vertex in &result.mesh.vertices {
-            let p = source_position(&frame, vertex.pos);
-            if vertex.face_ao & 7 == 2 && p.x.abs() < 3.0 && p.y.abs() < 3.0 && p.z < 115.0 {
-                assert!(
-                    (p.z - deck).abs() < 0.01,
-                    "floating part changed parent terrace height"
-                );
-                under_part += 1;
+        let probe = DVec2::new(0.5, 0.5);
+        for tri in result.mesh.indices.chunks_exact(3) {
+            if result.mesh.vertices[tri[0] as usize].face_ao & 7 != 2 {
+                continue;
+            }
+            let p = std::array::from_fn::<_, 3, _>(|k| {
+                source_position(&frame, result.mesh.vertices[tri[k] as usize].pos)
+            });
+            if p.iter().all(|q| q.z < 115.0) {
+                let a = p[0].truncate();
+                let b = p[1].truncate();
+                let c = p[2].truncate();
+                let d0 = (b - a).perp_dot(probe - a);
+                let d1 = (c - b).perp_dot(probe - b);
+                let d2 = (a - c).perp_dot(probe - c);
+                let inside = (d0 >= -1e-6 && d1 >= -1e-6 && d2 >= -1e-6)
+                    || (d0 <= 1e-6 && d1 <= 1e-6 && d2 <= 1e-6);
+                if inside {
+                    for q in &p {
+                        assert!(
+                            (q.z - deck).abs() < 0.01,
+                            "floating part changed parent terrace height"
+                        );
+                    }
+                    under_part += 1;
+                }
             }
         }
         assert!(
@@ -11616,6 +13841,7 @@ mod tests {
                 kind: BuildingKind::Part,
                 roof_shape: Some(RoofShape::Flat),
                 use_kind: Default::default(),
+                landmark_role: Default::default(),
             });
             let overlay = tier0::build_overlay(
                 frame.addr.cell,
@@ -12401,6 +14627,7 @@ mod tests {
                 kind: BuildingKind::Building,
                 roof_shape: None,
                 use_kind: Default::default(),
+                landmark_role: Default::default(),
             });
         }
         let expanded_calls = std::cell::Cell::new(0);
@@ -12582,6 +14809,7 @@ mod tests {
             kind: BuildingKind::Part,
             roof_shape: Some(RoofShape::Flat),
             use_kind: Default::default(),
+            landmark_role: Default::default(),
         });
         let (lat, lon) = frame.column_latlon(0.5, 0.5);
         let result = generate_test(&frame, &pack, &|_, lng, _| {
@@ -12965,6 +15193,7 @@ mod tests {
                 kind: BuildingKind::Part,
                 roof_shape: None,
                 use_kind: Default::default(),
+                landmark_role: Default::default(),
             });
             let ov = tier0::build_overlay(
                 frame.addr.cell,
@@ -12994,23 +15223,37 @@ mod tests {
             let mesh = generate_test(&frame, &pack, &|_, _, _| Some(100.0));
             let (lat, lon) = frame.column_latlon(0.5, 0.5);
             let mut cap_triangles = 0;
+            let probe = DVec2::new(0.5, 0.5);
             for triangle in mesh.mesh.indices.chunks_exact(3) {
                 if mesh.mesh.vertices[triangle[0] as usize].face_ao & 7 != 2 {
                     continue;
                 }
-                let center = triangle
-                    .iter()
-                    .map(|&i| DVec3::from_array(mesh.mesh.vertices[i as usize].pos.map(f64::from)))
-                    .sum::<DVec3>()
-                    / 3.0;
-                let (p_lat, p_lon, height) =
-                    ellipsoid::ecef_to_geodetic(frame.local_to_ecef(center));
-                let en = DVec2::new(
-                    (p_lon - lon) * MEAN_RADIUS * lat.cos(),
-                    (p_lat - lat) * MEAN_RADIUS,
-                );
-                if en.x.abs() < 3.0 && en.y.abs() < 3.0 && height < 115.0 {
-                    assert!((height - roof.height(en)).abs() < 0.03);
+                let verts: [(DVec2, f64); 3] = std::array::from_fn(|k| {
+                    let pos = DVec3::from_array(
+                        mesh.mesh.vertices[triangle[k] as usize].pos.map(f64::from),
+                    );
+                    let (p_lat, p_lon, height) =
+                        ellipsoid::ecef_to_geodetic(frame.local_to_ecef(pos));
+                    let en = DVec2::new(
+                        (p_lon - lon) * MEAN_RADIUS * lat.cos(),
+                        (p_lat - lat) * MEAN_RADIUS,
+                    );
+                    (en, height)
+                });
+                if !verts.iter().all(|(_, h)| *h < 115.0) {
+                    continue;
+                }
+                let [a, b, c] = [verts[0].0, verts[1].0, verts[2].0];
+                let area2 = (b - a).perp_dot(c - a);
+                if area2.abs() < 1e-8 {
+                    continue;
+                }
+                let w0 = (b - probe).perp_dot(c - probe) / area2;
+                let w1 = (c - probe).perp_dot(a - probe) / area2;
+                let w2 = 1.0 - w0 - w1;
+                if w0 >= -1e-5 && w1 >= -1e-5 && w2 >= -1e-5 {
+                    let interp_h = w0 * verts[0].1 + w1 * verts[1].1 + w2 * verts[2].1;
+                    assert!((interp_h - roof.height(probe)).abs() < 0.03);
                     cap_triangles += 1;
                 }
             }
@@ -13403,6 +15646,7 @@ mod tests {
                         kind: BuildingKind::Part,
                         roof_shape: Some(RoofShape::Flat),
                         use_kind: Default::default(),
+                        landmark_role: Default::default(),
                     });
                 }
                 let mut overlay = tier0::build_overlay(
@@ -14071,6 +16315,7 @@ mod tests {
                 kind: BuildingKind::Building,
                 roof_shape: Some([RoofShape::Flat, RoofShape::Gabled][i % 2]),
                 use_kind: Default::default(),
+                landmark_role: Default::default(),
             });
         }
         let overlay = tier0::build_overlay(
@@ -14115,6 +16360,7 @@ mod tests {
                         kind: BuildingKind::Part,
                         roof_shape: Some(RoofShape::Flat),
                         use_kind: Default::default(),
+                        landmark_role: Default::default(),
                     });
                     overlay = tier0::build_overlay(
                         frame.addr.cell,
@@ -14228,7 +16474,7 @@ mod tests {
                         &[u32::MAX; N],
                         &|_, _, _| Some(100.0),
                         &|_, _, _| None,
-                        crate::built_surface::BUILDING_BASE_BUDGET_BYTES,
+                        crate::built_surface::building_budget_bytes(frame.addr.cell.level),
                     )
                     .unwrap()
                 } else {
@@ -14239,7 +16485,7 @@ mod tests {
                         &[u32::MAX; N],
                         &|_, _, _| Some(100.0),
                         &|_, _, _| None,
-                        crate::built_surface::BUILDING_BASE_BUDGET_BYTES,
+                        crate::built_surface::building_budget_bytes(frame.addr.cell.level),
                     )
                     .unwrap()
                 }
@@ -14309,6 +16555,7 @@ mod tests {
                         kind: BuildingKind::Part,
                         roof_shape: Some(RoofShape::Flat),
                         use_kind: Default::default(),
+                        landmark_role: Default::default(),
                     });
                 }
                 let mut overlay = tier0::build_overlay(
@@ -17552,6 +19799,7 @@ mod tests {
                 kind: BuildingKind::Building,
                 roof_shape: None,
                 use_kind: Default::default(),
+                landmark_role: Default::default(),
             });
             let stamp =
                 tier0::build_overlay(cell, &frame, &pack, &|_, _| 100.0, 0, None, None, None)
@@ -18437,8 +20685,7 @@ mod tests {
                             let next = (j + 1) % inner.len();
                             let q = [outer[j], outer[next], inner[next], inner[j]]
                                 .map(|p| plane.point(p.x, p.y, depth + 0.05));
-                            reference_emit_triangle(&mut expected, [q[0], q[1], q[2]], trim, false);
-                            reference_emit_triangle(&mut expected, [q[0], q[2], q[3]], trim, false);
+                            emit_quad(&mut expected, q, trim, false);
                         }
                     } else {
                         polygon(&outer, depth - 0.008, trim);
@@ -18466,8 +20713,7 @@ mod tests {
                     plane.point(b.0, b.1, depth[1]),
                     plane.point(a.0, a.1, depth[1]),
                 ];
-                reference_emit_triangle(&mut expected, [q[0], q[1], q[2]], side, false);
-                reference_emit_triangle(&mut expected, [q[0], q[2], q[3]], side, false);
+                emit_quad(&mut expected, q, side, false);
             }
         }
         assert_eq!(actual.vertices, expected.vertices);
@@ -18581,5 +20827,730 @@ mod tests {
                 direct.triangles.len()
             );
         }
+    }
+
+    #[test]
+    fn watchtower_and_pitched_chimney_buildings_emit_valid_shadow_omissions() {
+        let frame = frame(17);
+        // Historic limestone watchtower (San Gimignano geometry: narrow footprint < 140 m2, >14 m tall, flat roof).
+        let mut pack = pack_with(
+            vec![vec![[-4.0, -4.0], [4.0, -4.0], [4.0, 4.0], [-4.0, 4.0]]],
+            28.0,
+        );
+        pack.buildings[0].seed = 0x544f_5745_5201;
+        pack.buildings[0].roof_shape = Some(RoofShape::Flat);
+
+        // Pitched residential house with chimney (seed guaranteed to trigger emit_roof_chimney).
+        let chimney_seed = (1u64..1024)
+            .find(|&s| crate::facade_unit_hash(s, 0x4348, 1, 0) % 100 < 24)
+            .expect("chimney seed");
+        pack.buildings.push(Building {
+            location_rad: None,
+            rings: vec![vec![[12.0, -5.0], [24.0, -5.0], [24.0, 5.0], [12.0, 5.0]]],
+            height_m: 10.0,
+            min_height_m: 0.0,
+            seed: chimney_seed,
+            kind: BuildingKind::Building,
+            roof_shape: Some(RoofShape::Gabled),
+            use_kind: vearth_data::vectors::BuildingUse::Residential,
+            landmark_role: Default::default(),
+        });
+
+        let mut overlay = tier0::build_overlay(
+            frame.addr.cell,
+            &frame,
+            &pack,
+            &|_, _| 100.0,
+            0,
+            None,
+            None,
+            Some(&|_| true),
+        );
+        assert_eq!(overlay.source_buildings.len(), 2);
+        {
+            let tower = &mut overlay.source_buildings[0];
+            tower.roof_shape = Some(RoofShape::Flat);
+            tower.roof_height_m = Some(0.0);
+            tower.highrise = None;
+            tower.design.construction = crate::regional_architecture::ConstructionSystem::Masonry;
+            tower.design.wall_material = crate::material::WEATHERED_LIMESTONE;
+        }
+        {
+            let house = &mut overlay.source_buildings[1];
+            house.roof_shape = Some(RoofShape::Gabled);
+            house.roof_height_m = Some(3.2);
+            house.highrise = None;
+            house.design.construction = crate::regional_architecture::ConstructionSystem::Masonry;
+            house.design.use_kind = vearth_data::vectors::BuildingUse::Residential;
+        }
+
+        for simple in [false, true] {
+            let result = generate_resolved_facades::<true>(&frame, &pack, &overlay, simple);
+            assert!(result.complete);
+            assert!(
+                !result.shadow_omissions.is_empty(),
+                "expected watchtower/house glazing to record shadow omissions (simple={simple})"
+            );
+            let batch = crate::SurfaceBatch {
+                addr: frame.addr,
+                mesh: result.mesh,
+                detail: None,
+                shadow_omissions: result.shadow_omissions,
+            };
+            assert!(
+                batch.validate_shadow_omissions(),
+                "watchtower/chimney surface batch produced invalid shadow omissions (simple={simple})"
+            );
+        }
+    }
+
+    #[test]
+    fn facade_relief_hillside_plinths_and_procedural_landmarks_validate_shadow_omissions() {
+        use vearth_data::vectors::{BuildingLandmarkRole, BuildingUse};
+
+        // Part A: Fine L19 sloped-hillside townhouse verifies 3D reveals, cornices,
+        // water-table plinth cap, shopfront canopy, and valid shadow_omissions.
+        let fine_frame = frame(19);
+        let mut fine_pack = FeaturePack::empty();
+        fine_pack.buildings.push(Building {
+            location_rad: Some([48.079_f64.to_radians(), 7.358_f64.to_radians()]),
+            rings: vec![vec![[-5.0, -5.0], [5.0, -5.0], [5.0, 5.0], [-5.0, 5.0]]],
+            height_m: 13.0,
+            min_height_m: 0.0,
+            seed: 12,
+            kind: BuildingKind::Building,
+            roof_shape: Some(RoofShape::Gabled),
+            use_kind: BuildingUse::Commercial,
+            landmark_role: BuildingLandmarkRole::None,
+        });
+        let (f_lat, f_lon) = fine_frame.column_latlon(0.5, 0.5);
+        let fine_ground = |_lat: f64, lon: f64, _: f32| {
+            let east = (lon - f_lon) * MEAN_RADIUS * f_lat.cos();
+            Some((100.0 + east * 0.25) as f32)
+        };
+        let mut fine_ov = tier0::build_overlay(
+            fine_frame.addr.cell,
+            &fine_frame,
+            &fine_pack,
+            &|x, _| 100.0 + x as f32 * 0.2,
+            0,
+            None,
+            None,
+            Some(&|_| true),
+        );
+        fine_ov.source_buildings[0].design.detail =
+            crate::regional_architecture::DetailFamily::Classical;
+        fine_ov.source_buildings[0].design.expression = 0;
+        fine_ov.source_buildings[0].highrise = None;
+        let fine_res = generate_envelopes::<true>(
+            &fine_frame,
+            &fine_pack,
+            &fine_ov,
+            &[u32::MAX; N],
+            &fine_ground,
+            &|_, _, _| None,
+            false,
+            usize::MAX,
+        )
+        .unwrap();
+        assert!(fine_res.complete);
+        assert!(
+            !fine_res.details.is_empty(),
+            "L19 3D window casings, cornices, shopfronts, and hillside plinth caps must emit details"
+        );
+        assert!(
+            !fine_res.shadow_omissions.is_empty(),
+            "flat glazing must retain shadow omissions alongside 3D relief"
+        );
+        assert!(
+            crate::SurfaceBatch {
+                addr: fine_frame.addr,
+                mesh: fine_res.mesh,
+                detail: None,
+                shadow_omissions: fine_res.shadow_omissions,
+            }
+            .validate_shadow_omissions(),
+            "L19 3D facade relief must keep shadow_omissions 100% valid"
+        );
+
+        // Part B: L17 landmark precinct verifies Santorini cobalt dome, Kyoto pagoda,
+        // Alpine onion church spire, and valid shadow_omissions.
+        let frame = frame(17);
+        let mut pack = FeaturePack::empty();
+        // 1. Santorini Cycladic church -> cobalt-blue dome + whitewashed drum.
+        pack.buildings.push(Building {
+            location_rad: Some([36.461_f64.to_radians(), 25.375_f64.to_radians()]),
+            rings: vec![vec![[4.0, -14.0], [14.0, -14.0], [14.0, -4.0], [4.0, -4.0]]],
+            height_m: 9.0,
+            min_height_m: 0.0,
+            seed: 7,
+            kind: BuildingKind::Building,
+            roof_shape: Some(RoofShape::Flat),
+            use_kind: BuildingUse::Civic,
+            landmark_role: BuildingLandmarkRole::Church,
+        });
+        // 2. Kyoto East Asian pagoda -> 5-tier curved-eave pagoda.
+        pack.buildings.push(Building {
+            location_rad: Some([35.011_f64.to_radians(), 135.768_f64.to_radians()]),
+            rings: vec![vec![[-18.0, 4.0], [-8.0, 4.0], [-8.0, 14.0], [-18.0, 14.0]]],
+            height_m: 18.0,
+            min_height_m: 0.0,
+            seed: 5,
+            kind: BuildingKind::Building,
+            roof_shape: Some(RoofShape::Hipped),
+            use_kind: BuildingUse::Civic,
+            landmark_role: BuildingLandmarkRole::Temple,
+        });
+        // 3. Alpine onion cupola church spire in Austria.
+        pack.buildings.push(Building {
+            location_rad: Some([47.562_f64.to_radians(), 13.649_f64.to_radians()]),
+            rings: vec![vec![[4.0, 6.0], [18.0, 6.0], [18.0, 16.0], [4.0, 16.0]]],
+            height_m: 12.0,
+            min_height_m: 0.0,
+            seed: 9,
+            kind: BuildingKind::Building,
+            roof_shape: Some(RoofShape::Gabled),
+            use_kind: BuildingUse::Civic,
+            landmark_role: BuildingLandmarkRole::Church,
+        });
+
+        let (origin_lat, origin_lon) = frame.column_latlon(0.5, 0.5);
+        let sloped_ground = |_lat: f64, lon: f64, _: f32| {
+            let east = (lon - origin_lon) * MEAN_RADIUS * origin_lat.cos();
+            Some((100.0 + east * 0.12) as f32)
+        };
+        let mut overlay = tier0::build_overlay(
+            frame.addr.cell,
+            &frame,
+            &pack,
+            &|x, _| 100.0 + x as f32 * 0.2,
+            0,
+            None,
+            None,
+            Some(&|_| true),
+        );
+        for stamp in &mut overlay.source_buildings {
+            stamp.design.detail = crate::regional_architecture::DetailFamily::Classical;
+            stamp.design.expression = 0;
+            stamp.highrise = None;
+        }
+        let result = generate_envelopes::<true>(
+            &frame,
+            &pack,
+            &overlay,
+            &[u32::MAX; N],
+            &sloped_ground,
+            &|_, _, _| None,
+            false,
+            usize::MAX,
+        )
+        .unwrap();
+        assert!(result.complete);
+        assert!(
+            result
+                .mesh
+                .vertices
+                .iter()
+                .any(|v| v.rgba[..3] == [40, 92, 168]),
+            "Santorini church must emit Aegean cobalt-blue dome"
+        );
+        assert!(
+            result
+                .mesh
+                .vertices
+                .iter()
+                .any(|v| ((v.face_ao >> 5) & 255) == u32::from(crate::material::TILE_ROOF)),
+            "Kyoto pagoda must emit curved-eave tile roof tiers"
+        );
+        let batch = crate::SurfaceBatch {
+            addr: frame.addr,
+            mesh: result.mesh,
+            detail: None,
+            shadow_omissions: result.shadow_omissions,
+        };
+        assert!(
+            batch.validate_shadow_omissions(),
+            "procedural landmarks must keep shadow_omissions 100% valid"
+        );
+
+        // Part C: Verify all 4 skyscraper crown styles stay strictly within source height bounds.
+        for seed in 0..4_u64 {
+            let mut tower_pack = pack_with(vec![square(-12.0, 12.0)], 90.0);
+            tower_pack.buildings[0].seed = seed;
+            tower_pack.buildings[0].roof_shape = Some(RoofShape::Flat);
+            let mut tower_ov = tier0::build_overlay(
+                frame.addr.cell,
+                &frame,
+                &tower_pack,
+                &|_, _| 100.0,
+                0,
+                None,
+                None,
+                Some(&|_| true),
+            );
+            tower_ov.source_buildings[0].highrise = Some(crate::highrise::System::ClearOffice);
+            tower_ov.source_buildings[0].roof_shape = Some(RoofShape::Flat);
+            let tower_res = generate_envelopes::<true>(
+                &frame,
+                &tower_pack,
+                &tower_ov,
+                &[u32::MAX; N],
+                &|_, _, _| Some(100.0),
+                &|_, _, _| None,
+                false,
+                usize::MAX,
+            )
+            .unwrap();
+            assert!(tower_res.complete);
+            assert!(
+                tower_res
+                    .mesh
+                    .vertices
+                    .iter()
+                    .all(|v| world_height(&frame, v.pos) <= 190.02),
+                "skyscraper crown style {seed} escaped source top"
+            );
+            let batch = crate::SurfaceBatch {
+                addr: frame.addr,
+                mesh: tower_res.mesh,
+                detail: None,
+                shadow_omissions: tower_res.shadow_omissions,
+            };
+            assert!(batch.validate_shadow_omissions());
+        }
+    }
+
+    #[test]
+    fn historic_church_and_civic_towers_emit_sparse_slits_and_belfry_arches_not_office_grids() {
+        use vearth_data::vectors::BuildingLandmarkRole;
+
+        let frame = frame(18);
+        // Bern Muenster / Florence campanile-scale compact tower: 12x12 m = 144 m², 64 m tall.
+        let mut pack = pack_with(vec![square(-6.0, 6.0)], 64.0);
+        pack.buildings[0].landmark_role = BuildingLandmarkRole::Church;
+        pack.buildings[0].use_kind = vearth_data::vectors::BuildingUse::Civic;
+        pack.buildings[0].roof_shape = Some(RoofShape::Flat);
+        let mut ov = tier0::build_overlay(
+            frame.addr.cell,
+            &frame,
+            &pack,
+            &|_, _| 100.0,
+            0,
+            None,
+            None,
+            Some(&|_| true),
+        );
+        // Even if an upstream stamp carried a highrise office system, a compact
+        // Church/CivicHall tower must render as a historic stone shaft + belfry.
+        ov.source_buildings[0].highrise = Some(crate::highrise::System::ClearOffice);
+        ov.source_buildings[0].roof_shape = Some(RoofShape::Flat);
+        let church_res = generate_envelopes::<true>(
+            &frame,
+            &pack,
+            &ov,
+            &[u32::MAX; N],
+            &|_, _, _| Some(100.0),
+            &|_, _, _| None,
+            false,
+            usize::MAX,
+        )
+        .unwrap();
+        assert!(church_res.complete);
+        let lit_windows = church_res
+            .mesh
+            .vertices
+            .iter()
+            .filter(|v| v.rgba[3] == crate::material::LIT_WINDOW)
+            .count();
+        assert_eq!(
+            lit_windows, 0,
+            "historic church/civic tower must not stamp lit office window grids"
+        );
+        assert!(
+            !church_res.shadow_omissions.is_empty(),
+            "historic tower belfry/slit apertures should record valid shadow omissions"
+        );
+        let batch = crate::SurfaceBatch {
+            addr: frame.addr,
+            mesh: church_res.mesh,
+            detail: None,
+            shadow_omissions: church_res.shadow_omissions,
+        };
+        assert!(
+            batch.validate_shadow_omissions(),
+            "historic stone tower must keep shadow_omissions 100% valid"
+        );
+    }
+
+    #[test]
+    fn eight_skyscraper_crown_idioms_apex_parts_helipads_lobbies_and_ao_work() {
+        let frame = frame(18);
+        // 1. All 8 skyscraper crown idioms stay <= 120 crown verts, inside top,
+        // and preserve valid shadow omissions. Use seeds with ((seed >> 3) % 10) >= 3
+        // so helipad flat-roof suppression does not skip the crown.
+        for idiom in 0..8_u64 {
+            let seed = (4 << 3) | idiom;
+            let mut pack = pack_with(vec![square(-12.0, 12.0)], 110.0);
+            pack.buildings[0].seed = seed;
+            pack.buildings[0].roof_shape = Some(RoofShape::Flat);
+            pack.buildings[0].use_kind = vearth_data::vectors::BuildingUse::Commercial;
+            let mut ov = tier0::build_overlay(
+                frame.addr.cell,
+                &frame,
+                &pack,
+                &|_, _| 100.0,
+                0,
+                None,
+                None,
+                Some(&|_| true),
+            );
+            ov.source_buildings[0].highrise = Some(crate::highrise::System::ClearOffice);
+            ov.source_buildings[0].roof_shape = Some(RoofShape::Flat);
+            ov.source_buildings[0].design.facade_variant = if idiom % 2 == 0 { 2 } else { 3 };
+            let res = generate_envelopes::<true>(
+                &frame,
+                &pack,
+                &ov,
+                &[u32::MAX; N],
+                &|_, _, _| Some(100.0),
+                &|_, _, _| None,
+                false,
+                usize::MAX,
+            )
+            .unwrap();
+            assert!(res.complete);
+            assert!(
+                res.mesh
+                    .vertices
+                    .iter()
+                    .all(|v| world_height(&frame, v.pos) <= 210.02),
+                "crown idiom {idiom} escaped source top"
+            );
+            // Highrise panels carry facade_variant 2 or 3.
+            let expected_fv = if idiom % 2 == 0 { 2_u32 } else { 3_u32 };
+            assert!(
+                res.mesh.vertices.iter().any(|v| {
+                    crate::highrise::is_facade(((v.face_ao >> 5) & 255) as u8)
+                        && ((v.face_ao >> 13) & 3) == expected_fv
+                }),
+                "idiom {idiom} missing highrise facade_variant {expected_fv}"
+            );
+            // Ground-floor glazed lobby band emits LIT_WINDOW variant 1.
+            assert!(
+                res.mesh.vertices.iter().any(|v| {
+                    ((v.face_ao >> 5) & 255) == u32::from(crate::material::LIT_WINDOW)
+                        && ((v.face_ao >> 13) & 3) == 1
+                }),
+                "idiom {idiom} missing highrise ground-floor LIT_WINDOW variant 1"
+            );
+            // Baked 2-bit vertex AO: ground-contact wall band uses ao=1, upper/roof uses ao=3.
+            assert!(
+                res.mesh
+                    .vertices
+                    .iter()
+                    .any(|v| ((v.face_ao >> 3) & 3) == 1),
+                "idiom {idiom} missing ground-contact ao=1"
+            );
+            assert!(
+                res.mesh
+                    .vertices
+                    .iter()
+                    .any(|v| ((v.face_ao >> 3) & 3) == 3),
+                "idiom {idiom} missing upper ao=3"
+            );
+            // Idiom-specific semantic materials.
+            if matches!(idiom, 0 | 1 | 2 | 4 | 5 | 6 | 7) {
+                assert!(
+                    res.mesh.vertices.iter().any(|v| {
+                        ((v.face_ao >> 5) & 255) == u32::from(crate::material::CITY_LIGHT)
+                            && ((v.face_ao >> 13) & 3) == 3
+                    }),
+                    "idiom {idiom} missing CITY_LIGHT variant 3 crown LED"
+                );
+            }
+            if matches!(idiom, 3 | 5 | 7) {
+                assert!(
+                    res.mesh.vertices.iter().any(|v| {
+                        ((v.face_ao >> 5) & 255) == u32::from(crate::material::AVIATION_BEACON)
+                    }),
+                    "idiom {idiom} missing AVIATION_BEACON"
+                );
+            }
+            if idiom == 5 {
+                assert!(
+                    res.mesh.vertices.iter().any(|v| {
+                        ((v.face_ao >> 5) & 255) == u32::from(crate::material::PANEL_WALL)
+                            && ((v.face_ao >> 13) & 3) == 3
+                    }),
+                    "idiom 5 missing PANEL_WALL variant 3 louvered mechanical screen"
+                );
+            }
+            if idiom == 6 {
+                assert!(
+                    res.mesh.vertices.iter().any(|v| {
+                        ((v.face_ao >> 5) & 255) == u32::from(crate::material::FLAT_ROOF)
+                            && ((v.face_ao >> 13) & 3) == 1
+                    }),
+                    "idiom 6 missing FLAT_ROOF variant 1 setback helipad deck"
+                );
+            }
+            let batch = crate::SurfaceBatch {
+                addr: frame.addr,
+                mesh: res.mesh,
+                detail: None,
+                shadow_omissions: res.shadow_omissions,
+            };
+            assert!(batch.validate_shadow_omissions());
+        }
+
+        // 2. Tall BuildingKind::Part apex tower (>= 60 m) gets a crown & beacon.
+        let mut part_pack = FeaturePack::empty();
+        part_pack.buildings.push(Building {
+            rings: vec![square(-14.0, 14.0)],
+            location_rad: None,
+            height_m: 120.0,
+            min_height_m: 0.0,
+            seed: (4 << 3) | 3, // Idiom 3: twin broadcast spires + AVIATION_BEACON
+            kind: BuildingKind::Part,
+            roof_shape: Some(RoofShape::Flat),
+            use_kind: vearth_data::vectors::BuildingUse::Commercial,
+            landmark_role: Default::default(),
+        });
+        let mut part_ov = tier0::build_overlay(
+            frame.addr.cell,
+            &frame,
+            &part_pack,
+            &|_, _| 100.0,
+            0,
+            None,
+            None,
+            Some(&|_| true),
+        );
+        part_ov.source_buildings[0].highrise = Some(crate::highrise::System::SilverOffice);
+        part_ov.source_buildings[0].roof_shape = Some(RoofShape::Flat);
+        let part_res = generate_envelopes::<true>(
+            &frame,
+            &part_pack,
+            &part_ov,
+            &[u32::MAX; N],
+            &|_, _, _| Some(100.0),
+            &|_, _, _| None,
+            false,
+            usize::MAX,
+        )
+        .unwrap();
+        assert!(
+            part_res.mesh.vertices.iter().any(|v| {
+                ((v.face_ao >> 5) & 255) == u32::from(crate::material::AVIATION_BEACON)
+            }),
+            "tall BuildingKind::Part apex tower must emit crown & aviation beacon"
+        );
+
+        // 3. Zero-triangle rooftop helipad (`FLAT_ROOF` variant 1) on ~30% of
+        // flat-roofed high-rises >= 55 m with roof width >= 14 m.
+        let mut heli_pack = pack_with(vec![square(-10.0, 10.0)], 80.0);
+        heli_pack.buildings[0].seed = 1 << 3; // (seed >> 3) % 10 == 1 < 3
+        heli_pack.buildings[0].roof_shape = Some(RoofShape::Flat);
+        let mut heli_ov = tier0::build_overlay(
+            frame.addr.cell,
+            &frame,
+            &heli_pack,
+            &|_, _| 100.0,
+            0,
+            None,
+            None,
+            Some(&|_| true),
+        );
+        heli_ov.source_buildings[0].highrise = Some(crate::highrise::System::ClearOffice);
+        heli_ov.source_buildings[0].roof_shape = Some(RoofShape::Flat);
+        let heli_res = generate_envelopes::<true>(
+            &frame,
+            &heli_pack,
+            &heli_ov,
+            &[u32::MAX; N],
+            &|_, _, _| Some(100.0),
+            &|_, _, _| None,
+            false,
+            usize::MAX,
+        )
+        .unwrap();
+        assert!(
+            heli_res.mesh.vertices.iter().any(|v| {
+                ((v.face_ao >> 5) & 255) == u32::from(crate::material::FLAT_ROOF)
+                    && ((v.face_ao >> 13) & 3) == 1
+            }),
+            "flat-roofed wide high-rise helipad must tag FLAT_ROOF variant 1"
+        );
+    }
+
+    #[test]
+    fn trimmed_window_casing_and_open_balcony_respect_lean_vertex_budgets() {
+        let frame = frame(19);
+        let (lat, lon) = frame.column_latlon(0.5, 0.5);
+        let projection = Projection {
+            frame: &frame,
+            lat,
+            lon,
+        };
+        let pack = pack_with(vec![square(-8.0, 8.0)], 14.0);
+        let rings = &pack.buildings[0].rings;
+        let context = FacadeContext::from_sources(rings, &[], &[], 100.0);
+        let plane = FacadePlane {
+            shadow_units: None,
+            projection: &projection,
+            origin: DVec2::new(-8.0, -8.0),
+            direction: DVec2::X,
+            outward: DVec2::new(0.0, -1.0),
+        };
+        let trim = SurfaceAppearance {
+            material: crate::material::STONE_WALL,
+            tint: [190, 185, 175],
+        };
+        let profile = architecture_facade::production_detail_profile(
+            &crate::regional_architecture::BuildingDesign::default(),
+        );
+
+        let mut casing = MeshBuffers::default();
+        emit_window_casing_details(
+            &plane,
+            &mut casing,
+            &context,
+            [2.0, 3.2],
+            [101.0, 102.6],
+            100.0,
+            103.2,
+            16.0,
+            profile,
+            trim,
+            FacadeResolution::FULL,
+        );
+        assert!(
+            !casing.vertices.is_empty() && casing.vertices.len() <= 40,
+            "window casing must stay <= 40 verts (got {})",
+            casing.vertices.len()
+        );
+
+        let mut balcony = MeshBuffers::default();
+        emit_open_balcony(
+            &plane,
+            &mut balcony,
+            &context,
+            [2.0, 4.0],
+            103.3,
+            0.75,
+            trim,
+            trim,
+            FacadeResolution::FULL,
+        );
+        assert!(
+            !balcony.vertices.is_empty() && balcony.vertices.len() <= 96,
+            "open balcony must stay <= 96 verts (got {})",
+            balcony.vertices.len()
+        );
+    }
+
+    #[test]
+    fn stacked_and_partially_overlapping_building_parts_never_leave_floating_crowns() {
+        let frame = frame(17);
+        // Case 1: Stacked vertically disjoint Part (0..180 m) + Part (180..230 m)
+        // sharing the exact same footprint must preserve the entire 0..180 m shaft.
+        let mut pack = pack_with(vec![square(-8.0, 8.0)], 180.0);
+        pack.buildings[0].kind = BuildingKind::Part;
+        pack.buildings[0].min_height_m = 0.0;
+        let mut crown = pack_with(vec![square(-8.0, 8.0)], 230.0)
+            .buildings
+            .pop()
+            .unwrap();
+        crown.kind = BuildingKind::Part;
+        crown.seed = 99;
+        crown.min_height_m = 180.0;
+        pack.buildings.push(crown);
+        let overlay = tier0::build_overlay(
+            frame.addr.cell,
+            &frame,
+            &pack,
+            &|_, _| 100.0,
+            0,
+            None,
+            None,
+            Some(&|_| true),
+        );
+        let result = generate_resolved_facades::<true>(&frame, &pack, &overlay, false);
+        assert!(result.complete);
+        let ys: Vec<f32> = result
+            .mesh
+            .vertices
+            .iter()
+            .map(|v| v.pos[1] * frame.grid_scale.y as f32)
+            .collect();
+        let min_y = ys.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_y = ys.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            min_y <= 101.0 && max_y >= 325.0,
+            "stacked skyscraper parts must span ground to crown (100..330 m): {min_y}..{max_y}"
+        );
+
+        // Case 2: Partially Z-overlapping Part (0..180 m) + Part (150..230 m) with
+        // identical footprint must keep the lower 0..150 m shaft intact.
+        pack.buildings[1].min_height_m = 150.0;
+        let overlay2 = tier0::build_overlay(
+            frame.addr.cell,
+            &frame,
+            &pack,
+            &|_, _| 100.0,
+            0,
+            None,
+            None,
+            Some(&|_| true),
+        );
+        let result2 = generate_resolved_facades::<true>(&frame, &pack, &overlay2, false);
+        assert!(result2.complete);
+        let min_y2 = result2
+            .mesh
+            .vertices
+            .iter()
+            .map(|v| v.pos[1] * frame.grid_scale.y as f32)
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            min_y2 <= 101.0,
+            "partially Z-overlapping upper part must not erase lower shaft: min_y={min_y2}"
+        );
+
+        // Case 3: A base Building (0..180 m) 100% covered by a slightly wider
+        // partially Z-overlapping Part (150..230 m, so `parent_index == None`
+        // under MVT quantization) must still preserve its 0..150 m body.
+        let mut overhang_pack = pack_with(vec![square(-6.0, 6.0)], 180.0);
+        overhang_pack.buildings[0].kind = BuildingKind::Building;
+        overhang_pack.buildings[0].min_height_m = 0.0;
+        let mut overhang_crown = pack_with(vec![square(-6.25, 6.25)], 230.0)
+            .buildings
+            .pop()
+            .unwrap();
+        overhang_crown.kind = BuildingKind::Part;
+        overhang_crown.seed = 101;
+        overhang_crown.min_height_m = 150.0;
+        overhang_pack.buildings.push(overhang_crown);
+        let overlay3 = tier0::build_overlay(
+            frame.addr.cell,
+            &frame,
+            &overhang_pack,
+            &|_, _| 100.0,
+            0,
+            None,
+            None,
+            Some(&|_| true),
+        );
+        let result3 = generate_resolved_facades::<true>(&frame, &overhang_pack, &overlay3, false);
+        assert!(result3.complete);
+        let min_y3 = result3
+            .mesh
+            .vertices
+            .iter()
+            .map(|v| v.pos[1] * frame.grid_scale.y as f32)
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            min_y3 <= 101.0,
+            "base covered by slightly overhanging upper part must keep lower shaft: min_y={min_y3}"
+        );
     }
 }

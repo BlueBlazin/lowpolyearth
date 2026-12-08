@@ -202,6 +202,7 @@ mod tests {
             kind,
             roof_shape: None,
             use_kind: BuildingUse::Unknown,
+            landmark_role: Default::default(),
         }
     }
 

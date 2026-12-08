@@ -101,7 +101,7 @@ mod tests {
 
     #[test]
     fn compatibility_versions_name_independent_boundaries() {
-        assert_eq!(vearth_gen::GEN_VERSION, 211);
+        assert_eq!(vearth_gen::GEN_VERSION, 263);
         assert_eq!(crate::chunk_cache::SURFACE_CODEC_VERSION, 4);
         assert_eq!(vearth_core::mesh::RENDER_SCHEMA_VERSION, 4);
     }

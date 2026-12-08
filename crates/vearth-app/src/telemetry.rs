@@ -166,12 +166,26 @@ pub struct FrameMeasurement {
     pub queue_upload_ms: f64,
     pub gpu_ms: Option<f64>,
     pub gpu_shadow_ms: Option<f64>,
+    pub gpu_sky_env_ms: Option<f64>,
+    pub gpu_planar_refl_ms: Option<f64>,
     pub gpu_world_ms: Option<f64>,
+    pub gpu_depth_resolve_ms: Option<f64>,
     pub gpu_flora_ms: Option<f64>,
     pub gpu_atmosphere_ms: Option<f64>,
+    pub gpu_gtao_ms: Option<f64>,
+    pub gpu_water_prep_ms: Option<f64>,
+    pub gpu_cloud_march_ms: Option<f64>,
+    pub gpu_cloud_composite_ms: Option<f64>,
     pub gpu_cloud_ms: Option<f64>,
+    pub gpu_water_ms: Option<f64>,
+    pub gpu_waterfall_ms: Option<f64>,
     pub gpu_precipitation_ms: Option<f64>,
+    pub gpu_volumetric_ms: Option<f64>,
+    pub gpu_taa_ms: Option<f64>,
+    pub gpu_bloom_ms: Option<f64>,
     pub gpu_tonemap_ms: Option<f64>,
+    pub submitted_tree_impostors: u64,
+    pub submitted_ground_cover_instances: u64,
     pub completion_backlog: usize,
     pub oldest_ready_ms: f64,
     pub wanted_presented_delta: usize,
@@ -217,12 +231,26 @@ pub struct SmoothnessReport {
     pub queue_upload_ms: Distribution,
     pub gpu_ms: Distribution,
     pub gpu_shadow_ms: Distribution,
+    pub gpu_sky_env_ms: Distribution,
+    pub gpu_planar_refl_ms: Distribution,
     pub gpu_world_ms: Distribution,
+    pub gpu_depth_resolve_ms: Distribution,
     pub gpu_flora_ms: Distribution,
     pub gpu_atmosphere_ms: Distribution,
+    pub gpu_gtao_ms: Distribution,
+    pub gpu_water_prep_ms: Distribution,
+    pub gpu_cloud_march_ms: Distribution,
+    pub gpu_cloud_composite_ms: Distribution,
     pub gpu_cloud_ms: Distribution,
+    pub gpu_water_ms: Distribution,
+    pub gpu_waterfall_ms: Distribution,
     pub gpu_precipitation_ms: Distribution,
+    pub gpu_volumetric_ms: Distribution,
+    pub gpu_taa_ms: Distribution,
+    pub gpu_bloom_ms: Distribution,
     pub gpu_tonemap_ms: Distribution,
+    pub submitted_tree_impostors: Distribution,
+    pub submitted_ground_cover_instances: Distribution,
     pub completion_backlog: Distribution,
     pub oldest_ready_ms: Distribution,
     pub wanted_presented_delta: Distribution,
@@ -264,12 +292,26 @@ pub struct SmoothnessTelemetry {
     queue_upload_ms: RollingHistogram,
     gpu_ms: RollingHistogram,
     gpu_shadow_ms: RollingHistogram,
+    gpu_sky_env_ms: RollingHistogram,
+    gpu_planar_refl_ms: RollingHistogram,
     gpu_world_ms: RollingHistogram,
+    gpu_depth_resolve_ms: RollingHistogram,
     gpu_flora_ms: RollingHistogram,
     gpu_atmosphere_ms: RollingHistogram,
+    gpu_gtao_ms: RollingHistogram,
+    gpu_water_prep_ms: RollingHistogram,
+    gpu_cloud_march_ms: RollingHistogram,
+    gpu_cloud_composite_ms: RollingHistogram,
     gpu_cloud_ms: RollingHistogram,
+    gpu_water_ms: RollingHistogram,
+    gpu_waterfall_ms: RollingHistogram,
     gpu_precipitation_ms: RollingHistogram,
+    gpu_volumetric_ms: RollingHistogram,
+    gpu_taa_ms: RollingHistogram,
+    gpu_bloom_ms: RollingHistogram,
     gpu_tonemap_ms: RollingHistogram,
+    submitted_tree_impostors: RollingHistogram,
+    submitted_ground_cover_instances: RollingHistogram,
     completion_backlog: RollingHistogram,
     oldest_ready_ms: RollingHistogram,
     wanted_presented_delta: RollingHistogram,
@@ -312,12 +354,26 @@ impl SmoothnessTelemetry {
             queue_upload_ms: histogram(),
             gpu_ms: histogram(),
             gpu_shadow_ms: histogram(),
+            gpu_sky_env_ms: histogram(),
+            gpu_planar_refl_ms: histogram(),
             gpu_world_ms: histogram(),
+            gpu_depth_resolve_ms: histogram(),
             gpu_flora_ms: histogram(),
             gpu_atmosphere_ms: histogram(),
+            gpu_gtao_ms: histogram(),
+            gpu_water_prep_ms: histogram(),
+            gpu_cloud_march_ms: histogram(),
+            gpu_cloud_composite_ms: histogram(),
             gpu_cloud_ms: histogram(),
+            gpu_water_ms: histogram(),
+            gpu_waterfall_ms: histogram(),
             gpu_precipitation_ms: histogram(),
+            gpu_volumetric_ms: histogram(),
+            gpu_taa_ms: histogram(),
+            gpu_bloom_ms: histogram(),
             gpu_tonemap_ms: histogram(),
+            submitted_tree_impostors: histogram(),
+            submitted_ground_cover_instances: histogram(),
             completion_backlog: histogram(),
             oldest_ready_ms: histogram(),
             wanted_presented_delta: histogram(),
@@ -371,8 +427,17 @@ impl SmoothnessTelemetry {
         if let Some(gpu_shadow_ms) = frame.gpu_shadow_ms {
             self.gpu_shadow_ms.record(gpu_shadow_ms);
         }
+        if let Some(gpu_sky_env_ms) = frame.gpu_sky_env_ms {
+            self.gpu_sky_env_ms.record(gpu_sky_env_ms);
+        }
+        if let Some(gpu_planar_refl_ms) = frame.gpu_planar_refl_ms {
+            self.gpu_planar_refl_ms.record(gpu_planar_refl_ms);
+        }
         if let Some(gpu_world_ms) = frame.gpu_world_ms {
             self.gpu_world_ms.record(gpu_world_ms);
+        }
+        if let Some(gpu_depth_resolve_ms) = frame.gpu_depth_resolve_ms {
+            self.gpu_depth_resolve_ms.record(gpu_depth_resolve_ms);
         }
         if let Some(gpu_flora_ms) = frame.gpu_flora_ms {
             self.gpu_flora_ms.record(gpu_flora_ms);
@@ -380,15 +445,46 @@ impl SmoothnessTelemetry {
         if let Some(gpu_atmosphere_ms) = frame.gpu_atmosphere_ms {
             self.gpu_atmosphere_ms.record(gpu_atmosphere_ms);
         }
+        if let Some(gpu_gtao_ms) = frame.gpu_gtao_ms {
+            self.gpu_gtao_ms.record(gpu_gtao_ms);
+        }
+        if let Some(gpu_water_prep_ms) = frame.gpu_water_prep_ms {
+            self.gpu_water_prep_ms.record(gpu_water_prep_ms);
+        }
+        if let Some(gpu_cloud_march_ms) = frame.gpu_cloud_march_ms {
+            self.gpu_cloud_march_ms.record(gpu_cloud_march_ms);
+        }
+        if let Some(gpu_cloud_composite_ms) = frame.gpu_cloud_composite_ms {
+            self.gpu_cloud_composite_ms.record(gpu_cloud_composite_ms);
+        }
         if let Some(gpu_cloud_ms) = frame.gpu_cloud_ms {
             self.gpu_cloud_ms.record(gpu_cloud_ms);
+        }
+        if let Some(gpu_water_ms) = frame.gpu_water_ms {
+            self.gpu_water_ms.record(gpu_water_ms);
+        }
+        if let Some(gpu_waterfall_ms) = frame.gpu_waterfall_ms {
+            self.gpu_waterfall_ms.record(gpu_waterfall_ms);
         }
         if let Some(gpu_precipitation_ms) = frame.gpu_precipitation_ms {
             self.gpu_precipitation_ms.record(gpu_precipitation_ms);
         }
+        if let Some(gpu_volumetric_ms) = frame.gpu_volumetric_ms {
+            self.gpu_volumetric_ms.record(gpu_volumetric_ms);
+        }
+        if let Some(gpu_taa_ms) = frame.gpu_taa_ms {
+            self.gpu_taa_ms.record(gpu_taa_ms);
+        }
+        if let Some(gpu_bloom_ms) = frame.gpu_bloom_ms {
+            self.gpu_bloom_ms.record(gpu_bloom_ms);
+        }
         if let Some(gpu_tonemap_ms) = frame.gpu_tonemap_ms {
             self.gpu_tonemap_ms.record(gpu_tonemap_ms);
         }
+        self.submitted_tree_impostors
+            .record(frame.submitted_tree_impostors as f64);
+        self.submitted_ground_cover_instances
+            .record(frame.submitted_ground_cover_instances as f64);
         self.completion_backlog
             .record(frame.completion_backlog as f64);
         self.oldest_ready_ms.record(frame.oldest_ready_ms);
@@ -440,12 +536,26 @@ impl SmoothnessTelemetry {
             queue_upload_ms: self.queue_upload_ms.summary(),
             gpu_ms: self.gpu_ms.summary(),
             gpu_shadow_ms: self.gpu_shadow_ms.summary(),
+            gpu_sky_env_ms: self.gpu_sky_env_ms.summary(),
+            gpu_planar_refl_ms: self.gpu_planar_refl_ms.summary(),
             gpu_world_ms: self.gpu_world_ms.summary(),
+            gpu_depth_resolve_ms: self.gpu_depth_resolve_ms.summary(),
             gpu_flora_ms: self.gpu_flora_ms.summary(),
             gpu_atmosphere_ms: self.gpu_atmosphere_ms.summary(),
+            gpu_gtao_ms: self.gpu_gtao_ms.summary(),
+            gpu_water_prep_ms: self.gpu_water_prep_ms.summary(),
+            gpu_cloud_march_ms: self.gpu_cloud_march_ms.summary(),
+            gpu_cloud_composite_ms: self.gpu_cloud_composite_ms.summary(),
             gpu_cloud_ms: self.gpu_cloud_ms.summary(),
+            gpu_water_ms: self.gpu_water_ms.summary(),
+            gpu_waterfall_ms: self.gpu_waterfall_ms.summary(),
             gpu_precipitation_ms: self.gpu_precipitation_ms.summary(),
+            gpu_volumetric_ms: self.gpu_volumetric_ms.summary(),
+            gpu_taa_ms: self.gpu_taa_ms.summary(),
+            gpu_bloom_ms: self.gpu_bloom_ms.summary(),
             gpu_tonemap_ms: self.gpu_tonemap_ms.summary(),
+            submitted_tree_impostors: self.submitted_tree_impostors.summary(),
+            submitted_ground_cover_instances: self.submitted_ground_cover_instances.summary(),
             completion_backlog: self.completion_backlog.summary(),
             oldest_ready_ms: self.oldest_ready_ms.summary(),
             wanted_presented_delta: self.wanted_presented_delta.summary(),

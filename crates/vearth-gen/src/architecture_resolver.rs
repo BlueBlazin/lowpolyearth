@@ -16,7 +16,7 @@ use crate::tall_buildings::TallBuildingShape;
 use vearth_data::admin_regions::{AdminRegionAtlas, AdminRegionContext};
 use vearth_data::climate::ClimateAtlas;
 use vearth_data::settlement::{SettlementAtlas, SettlementClass};
-use vearth_data::vectors::{Building, BuildingKind, BuildingUse, RoofShape};
+use vearth_data::vectors::{Building, BuildingKind, BuildingLandmarkRole, BuildingUse, RoofShape};
 
 /// Selected catalog identity, available to the same renderer's review gallery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +40,7 @@ pub enum DesignSource {
     Industrial,
     Glazed,
     NonDomestic,
+    HistoricTower,
     Highrise,
     Unmapped,
 }
@@ -74,6 +75,268 @@ fn hash(mut state: u64) -> u64 {
     state = (state ^ (state >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     state = (state ^ (state >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     state ^ (state >> 31)
+}
+
+/// Detects compact historic stone towers, medieval watchtowers, church
+/// campaniles, and civic bell towers (San Gimignano, Bern Münster, Florence,
+/// historic Asian temple towers) so they resolve as weathered masonry towers
+/// rather than modern glass office skyscrapers.
+fn is_historic_tower(
+    context: ArchitectureContext,
+    building: &Building,
+    shape: TallBuildingShape,
+) -> bool {
+    if building.kind == BuildingKind::RoofOnly
+        || matches!(
+            building.use_kind,
+            BuildingUse::Industrial | BuildingUse::Utility
+        )
+        || shape.area_m2 <= 4.0
+        || shape.area_m2 >= 220.0
+        || shape.aspect > 2.4
+    {
+        return false;
+    }
+    let span = building.height_m - building.min_height_m;
+    if span <= 14.0 {
+        return false;
+    }
+    if matches!(
+        building.landmark_role,
+        BuildingLandmarkRole::Church | BuildingLandmarkRole::CivicHall
+    ) && (20.0..=115.0).contains(&building.height_m)
+    {
+        return true;
+    }
+    let lat_deg = context.location.0.to_degrees();
+    let lon_deg = context.location.1.to_degrees();
+    let in_euro_med = (36.0..=52.0).contains(&lat_deg) && (-5.0..=22.0).contains(&lon_deg);
+    if in_euro_med
+        && context.settlement != SettlementClass::City
+        && shape.area_m2 < 180.0
+        && building.height_m > 18.0
+        && building.height_m <= 68.0
+    {
+        return true;
+    }
+    // Compact historic stone/brick towers inside European & Mediterranean city
+    // cores (e.g. Bern, Florence, Siena, Bologna): modern office cores require
+    // much larger floorplates (> 350 m²).
+    let in_historic_euro_city =
+        (36.0..=51.5).contains(&lat_deg) && (-8.0..=22.0).contains(&lon_deg);
+    if in_historic_euro_city
+        && building.use_kind != BuildingUse::Commercial
+        && shape.area_m2 < 160.0
+        && (20.0..=98.0).contains(&building.height_m)
+    {
+        return true;
+    }
+    let in_historic_asia = (24.0..=42.0).contains(&lat_deg) && (100.0..=142.0).contains(&lon_deg);
+    in_historic_asia
+        && matches!(
+            building.landmark_role,
+            BuildingLandmarkRole::Temple | BuildingLandmarkRole::CivicHall
+        )
+        && (20.0..=75.0).contains(&building.height_m)
+}
+
+/// Clamps overly saturated wall and roof colors into weathered mineral/earth
+/// architectural chroma while preserving intentional chalk whitewash and
+/// Cycladic cobalt domes.
+pub(crate) fn clamp_architectural_color(rgb: [u8; 3], mat: u8, preserve_cobalt: bool) -> [u8; 3] {
+    let is_wall = material::is_architecture_wall(mat);
+    let is_roof = material::is_architecture_roof(mat);
+    if (!is_wall && !is_roof) || (preserve_cobalt && is_roof) {
+        return rgb;
+    }
+    let r = f32::from(rgb[0]);
+    let g = f32::from(rgb[1]);
+    let b = f32::from(rgb[2]);
+    let max_c = r.max(g).max(b);
+    let min_c = r.min(g).min(b);
+    let chroma = max_c - min_c;
+    if chroma <= 1.0 || max_c <= 1.0 {
+        return rgb;
+    }
+    let cool_hue = b > r + 10.0 || g > r + 10.0;
+    let garish_red = r > 175.0 && (r - g) > 85.0;
+    let (max_chroma, max_sat) = if is_wall {
+        if cool_hue {
+            (26.0, 0.22)
+        } else if mat == material::BRICK_WALL {
+            (70.0, 0.48)
+        } else if garish_red {
+            (62.0, 0.42)
+        } else {
+            (68.0, 0.44)
+        }
+    } else if cool_hue {
+        (32.0, 0.26)
+    } else {
+        (78.0, 0.54)
+    };
+
+    let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let mid = 0.5 * (max_c + min_c);
+    // Blend toward a balanced neutral anchor so dark crimson reds land in
+    // weathered brick/oxide tones rather than collapsing toward black.
+    let grey = lum * 0.60 + mid * 0.40;
+    let sat = chroma / max_c;
+    if chroma <= max_chroma && sat <= max_sat {
+        return rgb;
+    }
+    let t_chroma = max_chroma / chroma;
+    let sat_denom = (chroma - max_sat * (max_c - grey)).max(1.0e-3);
+    let t_sat = (max_sat * grey) / sat_denom;
+    let t = t_chroma.min(t_sat).clamp(0.0, 1.0);
+    let mut out = [
+        (grey + (r - grey) * t).clamp(0.0, 245.0),
+        (grey + (g - grey) * t).clamp(0.0, 245.0),
+        (grey + (b - grey) * t).clamp(0.0, 245.0),
+    ];
+    // Keep aged red/European brick in realistic fired-clay range (never neon red).
+    if is_wall && mat == material::BRICK_WALL && out[0] > 164.0 && out[0] - out[1] > 28.0 {
+        let excess = out[0] - 164.0;
+        out[0] = 164.0;
+        out[1] = (out[1] + excess * 0.15).min(out[0] - 18.0);
+        out[2] = (out[2] + excess * 0.10).min(out[1] - 4.0);
+    }
+    [
+        out[0].round().clamp(0.0, 245.0) as u8,
+        out[1].round().clamp(0.0, 245.0) as u8,
+        out[2].round().clamp(0.0, 245.0) as u8,
+    ]
+}
+
+fn clamp_design_chroma(design: &mut BuildingDesign, preserve_cobalt: bool) {
+    design.wall = clamp_architectural_color(design.wall, design.wall_material, false);
+    design.roof = clamp_architectural_color(design.roof, design.roof_material, preserve_cobalt);
+    if !preserve_cobalt {
+        design.accent = clamp_architectural_color(design.accent, design.wall_material, false);
+    }
+}
+
+/// Cycladic / Aegean Islands (Santorini Oia, Mykonos, Paros, Naxos).
+fn is_cycladic_aegean(lat_deg: f64, lon_deg: f64) -> bool {
+    (35.0..=38.5).contains(&lat_deg) && (23.5..=27.5).contains(&lon_deg)
+}
+
+/// Identifies non-skyscraper residential/civic/resort buildings in European,
+/// Alpine, Japanese, Rockies, and rural village/town contexts that should
+/// prefer pitched (`Gabled` / `Hipped` / `Mansard`) silhouettes over flat slabs
+/// when no explicit OSM `roof:shape=flat` is present.
+fn prefers_pitched_roof(
+    context: ArchitectureContext,
+    building: &Building,
+    shape: TallBuildingShape,
+) -> bool {
+    if building.roof_shape.is_some()
+        || building.kind == BuildingKind::RoofOnly
+        || matches!(
+            building.use_kind,
+            BuildingUse::Industrial | BuildingUse::Utility
+        )
+    {
+        return false;
+    }
+    let lat_deg = context.location.0.to_degrees();
+    let lon_deg = context.location.1.to_degrees();
+    if (lat_deg.abs() < 0.01 && lon_deg.abs() < 0.01) || is_cycladic_aegean(lat_deg, lon_deg) {
+        return false;
+    }
+    let span = building.height_m - building.min_height_m;
+    if span < 2.6 || shape.area_m2 <= 12.0 {
+        return false;
+    }
+    let in_europe = (35.5..=71.0).contains(&lat_deg) && (-11.0..=32.0).contains(&lon_deg);
+    let in_japan = (30.0..=46.0).contains(&lat_deg) && (128.0..=146.5).contains(&lon_deg);
+    let in_mountain_na = (43.0..=62.0).contains(&lat_deg) && (-130.0..=-104.0).contains(&lon_deg);
+    let rural_or_town = matches!(
+        context.settlement,
+        SettlementClass::Rural
+            | SettlementClass::Village
+            | SettlementClass::Town
+            | SettlementClass::Suburban
+    );
+    // Alpine / Rockies / European historic towns, villages, and grand resort
+    // chateaux up to ~8 levels (`<= 34.0 m`, strictly below highrise threshold)
+    // across residential, commercial/hotel, civic, and multi-part wings.
+    if rural_or_town && (in_europe || in_mountain_na) {
+        return building.height_m <= 34.0 && shape.area_m2 <= 12_000.0 && shape.aspect <= 8.0;
+    }
+    if rural_or_town && in_japan {
+        return building.height_m <= 20.0 && shape.area_m2 <= 2_600.0 && shape.aspect <= 5.5;
+    }
+    // Historic European town centers classified as City: cover
+    // low-to-mid-rise perimeter blocks and commercial/civic wings (e.g. Colmar).
+    if in_europe
+        && building.height_m <= 24.0
+        && shape.area_m2 <= 4_500.0
+        && shape.aspect <= 6.5
+        && matches!(
+            building.use_kind,
+            BuildingUse::Residential
+                | BuildingUse::Civic
+                | BuildingUse::Commercial
+                | BuildingUse::Unknown
+        )
+    {
+        return true;
+    }
+    // In Japanese City cores, only low-rise domestic/traditional houses prefer
+    // pitched roofs; modern mid-rises (> 11.5 m) and commercial/unknown city
+    // blocks default to crisp flat parapet roofs.
+    if in_japan
+        && building.height_m <= 11.5
+        && shape.area_m2 <= 450.0
+        && shape.aspect <= 4.0
+        && matches!(
+            building.use_kind,
+            BuildingUse::Residential | BuildingUse::Civic
+        )
+    {
+        return true;
+    }
+    // Rural/village residential stock in other pitched-roof regions (e.g. NZ, Canada).
+    building.height_m <= 18.5
+        && shape.area_m2 <= 1_400.0
+        && shape.aspect <= 5.5
+        && matches!(
+            context.settlement,
+            SettlementClass::Rural | SettlementClass::Village
+        )
+        && matches!(
+            building.use_kind,
+            BuildingUse::Residential | BuildingUse::Civic | BuildingUse::Unknown
+        )
+        && context.administrative.is_some_and(|admin| {
+            matches!(
+                admin.country_name,
+                "Canada" | "New Zealand" | "United Kingdom" | "Ireland" | "Switzerland" | "Austria"
+            )
+        })
+}
+
+fn preferred_pitched_shape(shape: TallBuildingShape, height_m: f32, state: u64) -> RoofShape {
+    // Large resort chateaux, hotels, and perimeter town blocks favour steep
+    // mansard or hipped silhouettes; compact houses favour gabled/hipped roofs.
+    if shape.area_m2 >= 900.0 || height_m >= 18.0 {
+        if hash(state ^ 0x5049_5443_484d) % 100 < 68 {
+            RoofShape::Mansard
+        } else {
+            RoofShape::Hipped
+        }
+    } else if shape.aspect <= 1.25 && shape.area_m2 >= 180.0 {
+        if hash(state ^ 0x5049_5443_4848) % 100 < 72 {
+            RoofShape::Hipped
+        } else {
+            RoofShape::Gabled
+        }
+    } else if hash(state ^ 0x5049_5443_4847) % 100 < 64 {
+        RoofShape::Gabled
+    } else {
+        RoofShape::Hipped
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -186,6 +449,7 @@ enum CatalogChoice {
         source: DesignSource,
     },
     Generic(DesignSource),
+    HistoricTower,
     Highrise(crate::highrise::System),
 }
 
@@ -204,6 +468,9 @@ impl CatalogChoice {
     ) -> Self {
         if requirements.industrial {
             return Self::Generic(DesignSource::Industrial);
+        }
+        if is_historic_tower(context, building, shape) {
+            return Self::HistoricTower;
         }
         if requirements.domestic && !requirements.large {
             if let Some(recipe) = crate::regional_finishes::recipe_at(context.location, state) {
@@ -301,13 +568,14 @@ impl CatalogChoice {
             }
         }
         if let Some(height) = requirements.highrise_height {
-            return Self::Highrise(crate::highrise::fallback_system(
+            return Self::Highrise(crate::highrise::fallback_system_for_location(
                 building.use_kind,
                 height,
                 building.seed,
                 building.height_m >= 60.0
                     && context.settlement == SettlementClass::City
                     && state % 5 == 0,
+                context.location,
             ));
         }
         if requirements.glazed {
@@ -336,11 +604,18 @@ impl CatalogChoice {
             Self::Archetype { archetype, .. } => archetype.suggested_roof(state),
             Self::Generic(DesignSource::Industrial) => RoofShape::Gabled,
             Self::Generic(_) => RoofShape::Flat,
+            Self::HistoricTower => {
+                if hash(state ^ 0x544f_5745_5243) % 100 < 55 {
+                    RoofShape::Hipped
+                } else {
+                    RoofShape::Flat
+                }
+            }
             Self::Highrise(_) => RoofShape::Flat,
         }
     }
 
-    fn resolve(self, roof: RoofShape, state: u64) -> ResolvedBuildingDesign {
+    fn resolve(self, roof: RoofShape, state: u64, location: (f64, f64)) -> ResolvedBuildingDesign {
         let (design, source, archetype) = match self {
             Self::Local(recipe) => (
                 recipe.resolve(roof, state),
@@ -366,7 +641,7 @@ impl CatalogChoice {
                 (archetype.resolve(roof, state), source, archetype.name)
             }
             Self::Generic(source) => (
-                resolve_generic(source, roof, state),
+                resolve_generic(source, roof, state, location),
                 source,
                 match source {
                     DesignSource::Industrial => "industrial envelope",
@@ -374,6 +649,11 @@ impl CatalogChoice {
                     DesignSource::NonDomestic => "non-domestic mineral envelope",
                     _ => "unspecified envelope",
                 },
+            ),
+            Self::HistoricTower => (
+                resolve_historic_tower(roof, state),
+                DesignSource::HistoricTower,
+                "historic hilltown stone watchtower",
             ),
             Self::Highrise(system) => {
                 let profile = system.profile();
@@ -478,7 +758,53 @@ fn resolve_place(
     }
 }
 
-fn resolve_generic(source: DesignSource, roof: RoofShape, state: u64) -> BuildingDesign {
+fn resolve_historic_tower(roof: RoofShape, state: u64) -> BuildingDesign {
+    let slot = ((state >> 12) & 3) as usize;
+    let wall = [
+        [186, 168, 136],
+        [176, 155, 124],
+        [194, 177, 145],
+        [168, 149, 121],
+    ][slot];
+    let roof_color = if roof == RoofShape::Flat {
+        [154, 142, 122]
+    } else {
+        [[148, 88, 62], [158, 96, 68], [138, 82, 58], [152, 92, 66]][slot]
+    };
+    BuildingDesign {
+        style: ArchitectureStyle::Contemporary,
+        expression: 0,
+        facade: None,
+        construction: ConstructionSystem::Masonry,
+        detail: DetailFamily::Classical,
+        wall_material: material::WEATHERED_LIMESTONE,
+        wall,
+        accent: [198, 182, 152],
+        joinery: [76, 64, 52],
+        glass: [36, 38, 36],
+        inferred_roof: roof,
+        roof_material: if roof == RoofShape::Flat {
+            material::FLAT_ROOF
+        } else {
+            material::TILE_ROOF
+        },
+        roof: roof_color,
+        weathering: 52 + ((state >> 24) & 31) as u8,
+        ..Default::default()
+    }
+}
+
+fn resolve_generic(
+    source: DesignSource,
+    roof: RoofShape,
+    state: u64,
+    location: (f64, f64),
+) -> BuildingDesign {
+    let pitched_nondomestic = source == DesignSource::NonDomestic && roof != RoofShape::Flat;
+    let lat_deg = location.0.to_degrees();
+    let lon_deg = location.1.to_degrees();
+    let continental_europe = (41.0..=50.5).contains(&lat_deg) && (-4.0..=18.0).contains(&lon_deg);
+    let terracotta_europe = pitched_nondomestic && continental_europe && (state & 3) != 0;
     let (construction, detail, wall_material, wall, pitched_material) = match source {
         DesignSource::Industrial => (
             ConstructionSystem::Industrial,
@@ -486,6 +812,17 @@ fn resolve_generic(source: DesignSource, roof: RoofShape, state: u64) -> Buildin
             material::PANEL_WALL,
             [180, 184, 181],
             material::METAL_ROOF,
+        ),
+        DesignSource::NonDomestic if pitched_nondomestic => (
+            ConstructionSystem::Masonry,
+            DetailFamily::Classical,
+            material::STONE_WALL,
+            [196, 186, 166],
+            if terracotta_europe {
+                material::TILE_ROOF
+            } else {
+                material::SLATE_ROOF
+            },
         ),
         DesignSource::NonDomestic => (
             ConstructionSystem::Concrete,
@@ -516,10 +853,27 @@ fn resolve_generic(source: DesignSource, roof: RoofShape, state: u64) -> Buildin
             2 => crate::highrise::System::BronzeOffice,
             _ => crate::highrise::System::HorizontalOffice,
         }),
-        DesignSource::NonDomestic => Some(crate::highrise::System::StoneOffice),
+        DesignSource::NonDomestic if !pitched_nondomestic => {
+            Some(crate::highrise::System::StoneOffice)
+        }
         _ => None,
     };
     let palette = facade.map(crate::highrise::System::profile);
+    let roof_color = if terracotta_europe {
+        if state & 1 == 0 {
+            [152, 84, 58]
+        } else {
+            [138, 76, 54]
+        }
+    } else if pitched_nondomestic {
+        if state & 1 == 0 {
+            [68, 92, 84]
+        } else {
+            [82, 90, 94]
+        }
+    } else {
+        [139, 149, 152]
+    };
     BuildingDesign {
         construction,
         detail,
@@ -534,7 +888,7 @@ fn resolve_generic(source: DesignSource, roof: RoofShape, state: u64) -> Buildin
         } else {
             pitched_material
         },
-        roof: [139, 149, 152],
+        roof: roof_color,
         weathering: 8 + ((state >> 24) & 31) as u8,
         ..Default::default()
     }
@@ -564,44 +918,228 @@ pub fn resolve_building_design(
     let state = hash(building.seed ^ 0x454e_5630_3642_4c44);
     let requirements = Requirements::from_source(building, shape);
     let choice = CatalogChoice::select(context, requirements, building, shape, state);
-    let roof = requirements.roof(building, choice.suggested_roof(state));
-    let mut resolved = choice.resolve(roof, state);
+    let is_historic_tower = matches!(choice, CatalogChoice::HistoricTower);
+    let lat_deg = context.location.0.to_degrees();
+    let lon_deg = context.location.1.to_degrees();
+    let in_japan = (30.0..=46.0).contains(&lat_deg) && (128.0..=146.5).contains(&lon_deg);
+    let modern_japan_city = !is_historic_tower
+        && in_japan
+        && context.settlement == SettlementClass::City
+        && building.kind != BuildingKind::RoofOnly
+        && !requirements.industrial
+        && !matches!(
+            choice,
+            CatalogChoice::Local(_) | CatalogChoice::Place { .. } | CatalogChoice::Highrise(_)
+        )
+        && (building.height_m > 11.5
+            || matches!(
+                building.use_kind,
+                BuildingUse::Commercial | BuildingUse::Unknown
+            ));
+    let mut suggested_roof = choice.suggested_roof(state);
+    if modern_japan_city {
+        suggested_roof = RoofShape::Flat;
+    }
+    let pitched_preferred =
+        !is_historic_tower && !modern_japan_city && prefers_pitched_roof(context, building, shape);
+    if pitched_preferred && suggested_roof == RoofShape::Flat {
+        suggested_roof = preferred_pitched_shape(shape, building.height_m, state);
+    }
+    let roof = if is_historic_tower || pitched_preferred {
+        building.roof_shape.unwrap_or(suggested_roof)
+    } else {
+        requirements.roof(building, suggested_roof)
+    };
+    let mut resolved = choice.resolve(roof, state, context.location);
     let design = &mut resolved.design;
     design.use_kind = building.use_kind;
-    if requirements.large && design.construction == ConstructionSystem::Rendered {
-        design.construction = ConstructionSystem::Concrete;
-    }
-    let max_height = design.style.profile().expression_height_m;
-    let span = (building.height_m - building.min_height_m).max(0.0);
-    let t = ((building.height_m - max_height) / (max_height * 0.65).max(0.01)).clamp(0.0, 1.0);
-    let expression_scale = (1.0 - t * t * (3.0 - 2.0 * t)) * (span / 3.5).clamp(0.0, 1.0);
-    design.expression = (f32::from(design.expression) * expression_scale).round() as u8;
-    if building.kind == BuildingKind::RoofOnly {
-        design.expression = 0;
-    }
-    if !requirements.domestic && !requirements.industrial {
+    if modern_japan_city {
+        let slot = ((state >> 10) & 3) as usize;
+        let modern_jp_walls: [[u8; 3]; 4] = [
+            [202, 198, 190], // warm architectural ceramic tile
+            [182, 186, 190], // crisp anodized gray panel
+            [212, 206, 196], // light stone/ceramic tile
+            [164, 170, 176], // cool concrete/metal cladding
+        ];
+        design.wall_material = material::PANEL_WALL;
+        design.wall_variant = ((state >> 14) & 1) as u8;
+        design.wall = modern_jp_walls[slot];
+        design.accent = [214, 214, 212];
+        design.joinery = [64, 70, 76];
+        design.glass = [74, 98, 114];
         design.detail = DetailFamily::Modern;
-        if building.use_kind == BuildingUse::Civic {
-            design.expression = design.expression.min(76);
-        }
-    } else if requirements.large && !requirements.industrial && !requirements.glazed {
-        design.detail = if state % 5 < 3 {
-            DetailFamily::Balcony
+        design.construction = if building.use_kind == BuildingUse::Commercial
+            || (building.height_m >= 18.0 && (state & 1) == 0)
+        {
+            ConstructionSystem::Glazed
         } else {
-            DetailFamily::Modern
+            ConstructionSystem::Concrete
         };
+        if design.inferred_roof == RoofShape::Flat {
+            design.roof_material = material::FLAT_ROOF;
+            design.roof = [138, 144, 148];
+        }
     }
-    if requirements.highrise_height.is_none()
-        || (design.expression >= 96
-            && design.style.profile().expression != ExpressionClass::Contemporary)
+    // Lower the commercial/modern mid-rise glazing threshold in global City CBDs
+    // (22..36 m) so modern mid-rises resolve with crisp panel/stone/glazed facades
+    // rather than beige residential stucco, while preserving reviewed Local/Place
+    // neighborhood studies.
+    if !is_historic_tower
+        && !modern_japan_city
+        && context.settlement == SettlementClass::City
+        && building.kind != BuildingKind::RoofOnly
+        && !requirements.industrial
+        && (22.0..crate::highrise::MIN_HEIGHT_M).contains(&building.height_m)
+        && !matches!(
+            resolved.source,
+            DesignSource::Local { .. } | DesignSource::Place { .. } | DesignSource::Highrise
+        )
+        && (building.use_kind == BuildingUse::Commercial
+            || matches!(
+                resolved.source,
+                DesignSource::NonDomestic | DesignSource::Glazed | DesignSource::Unmapped
+            )
+            || (building.height_m >= 24.0 && design.wall_material == material::PLASTER_WALL))
     {
-        design.facade = None;
+        let slot = ((state >> 8) & 3) as usize;
+        let use_stone = (state >> 12) % 4 == 0;
+        design.construction = ConstructionSystem::Glazed;
+        design.detail = DetailFamily::Modern;
+        design.wall_material = if use_stone {
+            material::STONE_WALL
+        } else {
+            material::PANEL_WALL
+        };
+        design.wall_variant = 0;
+        design.wall = if use_stone {
+            [
+                [192, 186, 174],
+                [180, 176, 166],
+                [198, 192, 180],
+                [172, 168, 160],
+            ][slot]
+        } else {
+            [
+                [172, 178, 184],
+                [158, 166, 172],
+                [186, 188, 188],
+                [142, 150, 158],
+            ][slot]
+        };
+        design.accent = [206, 208, 210];
+        design.joinery = [60, 66, 72];
+        design.glass = [72, 98, 114];
     }
-    if let Some(system) = design.facade {
-        // The packed system owns one of the existing glass palettes. CPU and
-        // GPU share those constants; opaque wall and frame remain authored.
-        design.glass = system.profile().glass;
+    let mut preserve_cobalt = false;
+    if !is_historic_tower
+        && is_cycladic_aegean(lat_deg, lon_deg)
+        && building.kind != BuildingKind::RoofOnly
+        && !requirements.industrial
+        && building.height_m <= 18.0
+    {
+        // Cycladic / Aegean Islands (e.g. Santorini Oia): preserve chalk-white
+        // stucco walls and whitewashed flat roofs, with occasional cobalt-blue
+        // domes/accents on small civic/chapel footprints.
+        let is_cycladic_chapel = building.roof_shape == Some(RoofShape::Dome)
+            || (building.use_kind == BuildingUse::Civic
+                && shape.area_m2 <= 360.0
+                && shape.aspect <= 2.4)
+            || (building.roof_shape.is_none()
+                && shape.area_m2 >= 18.0
+                && shape.area_m2 <= 120.0
+                && shape.aspect <= 1.55
+                && hash(state ^ 0x4359_4344_4f4d) % 100 < 10);
+        if is_cycladic_chapel {
+            preserve_cobalt = true;
+            design.construction = ConstructionSystem::Rendered;
+            design.wall_material = material::PLASTER_WALL;
+            design.wall = [234, 232, 226];
+            design.accent = [234, 232, 226];
+            design.joinery = [42, 92, 168];
+            design.roof = [42, 92, 168];
+            if building.roof_shape.is_none() {
+                design.inferred_roof = RoofShape::Dome;
+                design.roof_material = material::ROOF;
+            } else if building.roof_shape == Some(RoofShape::Dome) {
+                design.roof_material = material::ROOF;
+            }
+        } else {
+            if building.roof_shape.is_none() {
+                design.inferred_roof = RoofShape::Flat;
+                design.roof_material = material::FLAT_ROOF;
+            }
+            if matches!(
+                resolved.source,
+                DesignSource::NonDomestic | DesignSource::Unmapped
+            ) || design.wall_material != material::PLASTER_WALL
+            {
+                design.construction = ConstructionSystem::Rendered;
+                design.wall_material = material::PLASTER_WALL;
+                design.wall = [234, 232, 226];
+                design.accent = [234, 232, 226];
+                design.joinery = if state & 1 == 0 {
+                    [42, 92, 168]
+                } else {
+                    [76, 122, 176]
+                };
+            }
+            if design.inferred_roof == RoofShape::Flat {
+                design.roof_material = material::FLAT_ROOF;
+                if design.roof[0] < 210 || design.roof[1] < 205 || design.roof[2] < 195 {
+                    design.roof = [234, 232, 226];
+                }
+            }
+        }
     }
+    if !is_historic_tower {
+        if requirements.large && design.construction == ConstructionSystem::Rendered {
+            design.construction = ConstructionSystem::Concrete;
+        }
+        let max_height = design.style.profile().expression_height_m;
+        let span = (building.height_m - building.min_height_m).max(0.0);
+        let t = ((building.height_m - max_height) / (max_height * 0.65).max(0.01)).clamp(0.0, 1.0);
+        let expression_scale = (1.0 - t * t * (3.0 - 2.0 * t)) * (span / 3.5).clamp(0.0, 1.0);
+        design.expression = (f32::from(design.expression) * expression_scale).round() as u8;
+        if building.kind == BuildingKind::RoofOnly {
+            design.expression = 0;
+        }
+        if !requirements.domestic && !requirements.industrial {
+            if !(resolved.source == DesignSource::NonDomestic
+                && design.inferred_roof != RoofShape::Flat)
+            {
+                design.detail = DetailFamily::Modern;
+            }
+            if building.use_kind == BuildingUse::Civic {
+                design.expression = design.expression.min(76);
+            }
+        } else if requirements.large && !requirements.industrial && !requirements.glazed {
+            design.detail = if state % 5 < 3 {
+                DetailFamily::Balcony
+            } else {
+                DetailFamily::Modern
+            };
+        }
+        if requirements.highrise_height.is_none()
+            || (design.expression >= 96
+                && design.style.profile().expression != ExpressionClass::Contemporary)
+        {
+            design.facade = None;
+        }
+        if let Some(system) = design.facade {
+            // The packed system owns one of the existing glass palettes. CPU and
+            // GPU share those constants; opaque wall and frame remain authored.
+            design.glass = system.profile().glass;
+            design.facade_variant = crate::highrise::facade_variant(
+                system,
+                building.height_m,
+                building.seed,
+                context.location,
+            );
+        } else {
+            design.facade_variant = 0;
+        }
+    }
+    clamp_design_chroma(design, preserve_cobalt);
     let climate = ClimateAtlas::bundled().annual_surface(context.location.0, context.location.1);
     let exposure = (climate.precipitation_mm_day / 8.0).clamp(0.0, 1.0)
         * climate.relative_humidity.clamp(0.0, 1.0);
@@ -624,6 +1162,7 @@ mod tests {
                 kind: BuildingKind::Building,
                 roof_shape: None,
                 use_kind: BuildingUse::Residential,
+                landmark_role: Default::default(),
             },
             TallBuildingShape {
                 area_m2: 64.,
@@ -733,7 +1272,8 @@ mod tests {
                     fabric: local.fabric_name()
                 }
             );
-            let expected = local.resolve(local.suggested_roof(state), state);
+            let mut expected = local.resolve(local.suggested_roof(state), state);
+            clamp_design_chroma(&mut expected, false);
             assert_eq!(
                 (
                     resolved.design.wall,
@@ -790,10 +1330,11 @@ mod tests {
                     }
                     selected += 1;
                     let state = hash(seed ^ 0x454e_5630_3642_4c44);
-                    let expected = profile
+                    let mut expected = profile
                         .archetype(state, |_| true)
                         .unwrap()
                         .resolve(roof, state);
+                    clamp_design_chroma(&mut expected, false);
                     assert_eq!(resolved.design.wall_material, material::PLASTER_WALL);
                     assert_eq!(resolved.design.wall, expected.wall);
                     assert_eq!(resolved.design.roof, expected.roof);
@@ -867,10 +1408,11 @@ mod tests {
             if resolved.source == city_source {
                 large_city += 1;
                 let state = hash(seed ^ 0x454e_5630_3642_4c44);
-                let expected = city
+                let mut expected = city
                     .archetype(state, |_| true)
                     .unwrap()
                     .resolve(RoofShape::Flat, state);
+                clamp_design_chroma(&mut expected, false);
                 assert_eq!(resolved.design.wall, expected.wall);
                 assert_eq!(resolved.design.roof, expected.roof);
                 assert_eq!(resolved.design.wall_material, expected.wall_material);
@@ -1068,7 +1610,8 @@ mod tests {
                     .archetype(context.settlement, state, |_| true)
                     .unwrap();
                 let roof = archetype.suggested_roof(state);
-                let expected = archetype.resolve(roof, state);
+                let mut expected = archetype.resolve(roof, state);
+                clamp_design_chroma(&mut expected, false);
                 assert_eq!(resolved.design.wall, expected.wall);
                 assert_eq!(resolved.design.roof, expected.roof);
             }
@@ -1289,5 +1832,282 @@ mod tests {
         shape.area_m2 = 1600.0;
         archetype.form = ResidentialForm::TimberPitch;
         assert!(!requirements(&building, shape).permits(&archetype));
+    }
+
+    #[test]
+    fn european_hilltown_towers_stay_historic_masonry_not_glass_offices() {
+        // San Gimignano medieval stone towers (~64 m² footprint, 24..54 m tall).
+        let context = ArchitectureContext::at((43.4677_f64.to_radians(), 11.0432_f64.to_radians()));
+        for height in [24.0, 38.0, 54.0] {
+            for seed in 0..24 {
+                let (mut building, shape) = source(seed);
+                building.height_m = height;
+                building.use_kind = BuildingUse::Unknown;
+                let resolved = resolve_building_design(&building, context, shape);
+                assert_eq!(resolved.source, DesignSource::HistoricTower);
+                assert_eq!(resolved.design.facade, None);
+                assert_eq!(resolved.design.construction, ConstructionSystem::Masonry);
+                assert_eq!(resolved.design.wall_material, material::WEATHERED_LIMESTONE);
+                assert!(matches!(
+                    resolved.design.inferred_roof,
+                    RoofShape::Hipped | RoofShape::Flat
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn european_alpine_japanese_and_rockies_villages_prefer_pitched_roofs_unless_explicit_flat() {
+        for (name, lat, lon, height, area, use_kind) in [
+            (
+                "Colmar",
+                48.079_f64,
+                7.358_f64,
+                13.0_f32,
+                160.0_f32,
+                BuildingUse::Residential,
+            ),
+            (
+                "Cotswolds",
+                51.882,
+                -1.785,
+                9.5,
+                110.0,
+                BuildingUse::Residential,
+            ),
+            (
+                "Lauterbrunnen",
+                46.593,
+                7.909,
+                11.0,
+                140.0,
+                BuildingUse::Residential,
+            ),
+            (
+                "Kyoto",
+                35.011,
+                135.768,
+                10.5,
+                96.0,
+                BuildingUse::Residential,
+            ),
+            (
+                "Banff Chateau Wing",
+                51.418,
+                -116.217,
+                31.0,
+                6500.0,
+                BuildingUse::Commercial,
+            ),
+            (
+                "Colmar Foreground Block",
+                48.079,
+                7.358,
+                18.5,
+                2200.0,
+                BuildingUse::Commercial,
+            ),
+        ] {
+            let context = ArchitectureContext::at((lat.to_radians(), lon.to_radians()));
+            for seed in 0..32 {
+                let (mut building, mut shape) = source(seed);
+                building.height_m = height;
+                building.use_kind = use_kind;
+                shape.area_m2 = area;
+                let resolved = resolve_building_design(&building, context, shape);
+                assert_ne!(
+                    resolved.design.inferred_roof,
+                    RoofShape::Flat,
+                    "{name} seed {seed} should prefer a pitched roof when OSM roof:shape is unset"
+                );
+                // Explicit OSM `roof:shape=flat` remains authoritative.
+                building.roof_shape = Some(RoofShape::Flat);
+                let explicit = resolve_building_design(&building, context, shape);
+                assert_eq!(explicit.design.inferred_roof, RoofShape::Flat);
+            }
+        }
+    }
+
+    #[test]
+    fn cycladic_santorini_keeps_whitewashed_flat_roofs_and_cobalt_civic_domes() {
+        let context = ArchitectureContext::at((36.4618_f64.to_radians(), 25.3753_f64.to_radians()));
+        let mut flat_white_houses = 0;
+        let mut blue_chapels = 0;
+        for seed in 0..64 {
+            let (mut house, mut shape) = source(seed);
+            house.height_m = 7.0;
+            house.use_kind = BuildingUse::Residential;
+            shape.area_m2 = 160.0;
+            let resolved = resolve_building_design(&house, context, shape);
+            assert_eq!(resolved.design.inferred_roof, RoofShape::Flat);
+            assert_eq!(resolved.design.roof_material, material::FLAT_ROOF);
+            assert_eq!(resolved.design.wall_material, material::PLASTER_WALL);
+            assert!(resolved.design.roof[0] >= 210 && resolved.design.roof[2] >= 195);
+            flat_white_houses += 1;
+
+            let (mut hotel, mut hotel_shape) = source(seed);
+            hotel.height_m = 10.0;
+            hotel.use_kind = BuildingUse::Commercial;
+            hotel_shape.area_m2 = 950.0;
+            let resolved_hotel = resolve_building_design(&hotel, context, hotel_shape);
+            assert_eq!(resolved_hotel.design.inferred_roof, RoofShape::Flat);
+            assert_eq!(resolved_hotel.design.wall, [234, 232, 226]);
+            assert_eq!(resolved_hotel.design.roof, [234, 232, 226]);
+
+            let (mut church, mut church_shape) = source(seed);
+            church.height_m = 9.0;
+            church.use_kind = BuildingUse::Civic;
+            church_shape.area_m2 = 90.0;
+            let resolved_church = resolve_building_design(&church, context, church_shape);
+            assert_eq!(resolved_church.design.inferred_roof, RoofShape::Dome);
+            assert_eq!(resolved_church.design.wall, [234, 232, 226]);
+            assert_eq!(resolved_church.design.roof, [42, 92, 168]);
+            blue_chapels += 1;
+        }
+        assert_eq!(flat_white_houses, 64);
+        assert_eq!(blue_chapels, 64);
+    }
+
+    #[test]
+    fn architectural_chroma_clamps_neon_red_and_bright_teal_while_preserving_whitewash_and_cobalt()
+    {
+        // Garish neon red [210, 35, 30] becomes weathered brick chroma.
+        let brick = clamp_architectural_color([210, 35, 30], material::BRICK_WALL, false);
+        assert!((120..=164).contains(&brick[0]), "brick={brick:?}");
+        assert!(brick[1] >= 64 && brick[2] >= 58, "brick={brick:?}");
+        assert!(brick[0] > brick[1] && brick[1] >= brick[2]);
+
+        // Bright Netherlands teal panel [70, 147, 149] becomes muted slate/zinc.
+        let teal = clamp_architectural_color([70, 147, 149], material::PANEL_WALL, false);
+        let teal_chroma = teal.into_iter().max().unwrap() - teal.into_iter().min().unwrap();
+        assert!(teal_chroma <= 28, "teal={teal:?} chroma={teal_chroma}");
+
+        // Intentional chalk whitewash and Cycladic cobalt domes remain intact.
+        assert_eq!(
+            clamp_architectural_color([234, 232, 226], material::PLASTER_WALL, false),
+            [234, 232, 226]
+        );
+        assert_eq!(
+            clamp_architectural_color([42, 92, 168], material::ROOF, true),
+            [42, 92, 168]
+        );
+
+        // Amsterdam canal district resolves with zero neon-red or bright-teal facades.
+        let ams = ArchitectureContext::at((52.3702_f64.to_radians(), 4.8952_f64.to_radians()));
+        for seed in 0..128 {
+            let (mut b, shape) = source(seed);
+            b.height_m = 13.0;
+            let resolved = resolve_building_design(&b, ams, shape);
+            let w = resolved.design.wall;
+            let max_c = w.into_iter().max().unwrap();
+            let min_c = w.into_iter().min().unwrap();
+            assert!(
+                !(w[0] > 180 && w[1] < 60),
+                "Amsterdam seed {seed} produced neon red wall {w:?}"
+            );
+            assert!(
+                !(w[1] > w[0] + 30 && w[2] > w[0] + 30),
+                "Amsterdam seed {seed} produced bright teal wall {w:?}"
+            );
+            assert!(max_c - min_c <= 72, "Amsterdam seed {seed} wall {w:?}");
+        }
+    }
+
+    #[test]
+    fn bern_and_florence_historic_towers_resolve_as_masonry_not_glass_skyscrapers() {
+        for (name, lat, lon, height, area, role) in [
+            (
+                "Bern Muenster Tower",
+                46.9472_f64,
+                7.4514_f64,
+                96.0_f32,
+                165.0_f32,
+                BuildingLandmarkRole::Church,
+            ),
+            (
+                "Florence Medieval Tower",
+                43.7696_f64,
+                11.2558_f64,
+                48.0_f32,
+                96.0_f32,
+                BuildingLandmarkRole::None,
+            ),
+            (
+                "Palazzo Vecchio Tower",
+                43.7693_f64,
+                11.2562_f64,
+                94.0_f32,
+                110.0_f32,
+                BuildingLandmarkRole::CivicHall,
+            ),
+        ] {
+            let context = ArchitectureContext::at((lat.to_radians(), lon.to_radians()));
+            let (mut b, mut shape) = source(7);
+            b.height_m = height;
+            b.use_kind = BuildingUse::Civic;
+            b.landmark_role = role;
+            shape.area_m2 = area;
+            let resolved = resolve_building_design(&b, context, shape);
+            assert_eq!(
+                resolved.source,
+                DesignSource::HistoricTower,
+                "{name} must resolve as HistoricTower"
+            );
+            assert_eq!(
+                resolved.design.facade, None,
+                "{name} must not get glass highrise facade"
+            );
+            assert_eq!(resolved.design.construction, ConstructionSystem::Masonry);
+        }
+    }
+
+    #[test]
+    fn modern_japanese_city_midrises_use_flat_parapet_roofs_and_panel_cladding() {
+        for (name, lat, lon) in [
+            ("Tokyo Shinjuku", 35.6938_f64, 139.7010_f64),
+            ("Osaka Umeda", 34.7025_f64, 135.4960_f64),
+        ] {
+            let context = ArchitectureContext::at((lat.to_radians(), lon.to_radians()));
+            assert_eq!(context.settlement, SettlementClass::City);
+            for seed in 0..32_u64 {
+                for (height, use_kind) in [
+                    (18.0_f32, BuildingUse::Unknown),
+                    (14.0_f32, BuildingUse::Commercial),
+                    (22.0_f32, BuildingUse::Residential),
+                ] {
+                    let (mut b, mut shape) = source(seed);
+                    b.height_m = height;
+                    b.use_kind = use_kind;
+                    shape.area_m2 = 420.0;
+                    let resolved = resolve_building_design(&b, context, shape);
+                    assert_eq!(
+                        resolved.design.inferred_roof,
+                        RoofShape::Flat,
+                        "{name} height {height} {use_kind:?} seed {seed} must default to flat parapet roof"
+                    );
+                    assert_eq!(resolved.design.roof_material, material::FLAT_ROOF);
+                    assert_eq!(resolved.design.wall_material, material::PANEL_WALL);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn global_cbd_midrises_resolve_with_modern_glazed_cladding() {
+        let context =
+            ArchitectureContext::at((40.7527_f64.to_radians(), (-73.9772_f64).to_radians()));
+        for seed in 0..32_u64 {
+            let (mut b, mut shape) = source(seed);
+            b.height_m = 28.0;
+            b.use_kind = BuildingUse::Commercial;
+            shape.area_m2 = 1200.0;
+            let resolved = resolve_building_design(&b, context, shape);
+            assert_eq!(resolved.design.construction, ConstructionSystem::Glazed);
+            assert_eq!(resolved.design.detail, DetailFamily::Modern);
+            assert!(matches!(
+                resolved.design.wall_material,
+                material::PANEL_WALL | material::STONE_WALL
+            ));
+        }
     }
 }

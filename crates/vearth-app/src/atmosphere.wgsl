@@ -77,6 +77,8 @@ struct PrecipOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) local: vec2<f32>,
     @location(1) @interpolate(flat) particle: vec4<f32>,
+    @location(2) @interpolate(flat) light: vec4<f32>,
+    @location(3) screen_uv: vec2<f32>,
 };
 
 fn particle_hash(index: u32, salt: u32) -> f32 {
@@ -94,12 +96,22 @@ fn invisible_precipitation() -> PrecipOut {
     out.pos = vec4<f32>(2.0, 2.0, 0.0, 1.0);
     out.local = vec2<f32>(0.0);
     out.particle = vec4<f32>(0.0);
+    out.light = vec4<f32>(0.0);
+    out.screen_uv = vec2<f32>(0.0);
     return out;
 }
 
-/// Instanced camera-local world-space precipitation. Every drop is placed in
-/// an ENU volume, moved by a physical velocity and only then projected. Camera
-/// roll or pitch therefore cannot rotate gravity into upward/sideways rain.
+// Precision-preserving toroidal advection modulo 1 across long simulation times.
+fn precip_wrap_cycles(time_s: f32, rate_per_s: f32) -> f32 {
+    let blocks = floor(time_s * (1.0 / 256.0));
+    let rem = time_s - blocks * 256.0;
+    return fract(blocks * fract(rate_per_s * 256.0) + rem * rate_per_s);
+}
+
+/// Instanced world-anchored 3-tier precipitation. Every drop/flake wraps
+/// toroidally in camera-local ENU coordinates anchored to `g.material_origin`,
+/// moves by physical velocity + snow turbulence, and receives physical HDR
+/// sky/sun/Mie/moon/city/lightning illumination before projection.
 @vertex
 fn vs_precipitation(
         @builtin(vertex_index) vertex_index: u32,
@@ -122,7 +134,7 @@ fn vs_precipitation(
     let north = normalize(cross(up, east));
     let rate = max(g.weather0.w, 0.0);
     let activity = clamp(log2(1.0 + rate) / log2(81.0), 0.025, 1.0);
-    let existence = 0.025 + activity * 0.86;
+    let existence = 0.05 + activity * 0.90;
     if particle_hash(instance_index, 3u) > existence {
         return invisible_precipitation();
     }
@@ -136,116 +148,226 @@ fn vs_precipitation(
     let is_hail = phase == 4.0;
     let fall_speed = select(
         mix(15.0, 29.0, activity),
-        mix(2.0, 5.0, activity),
+        mix(1.8, 4.4, activity),
         is_snow,
     );
     let effective_fall_speed = select(fall_speed, mix(13.0, 24.0, activity), is_hail);
-    let volume_height = select(52.0, 38.0, is_snow);
-    let cycle_seconds = volume_height / effective_fall_speed;
-    let life = fract(
-        g.weather2.x / cycle_seconds
-            + particle_hash(instance_index, 7u)
-            + g.weather2.y * 0.37,
-    );
-    let elapsed = life * cycle_seconds;
-    let radius = select(46.0, 34.0, is_snow);
-    let wind_scale = select(1.0, 0.58, is_snow);
+
+    // 3-tier depth stratification: Near (2-11 m), Mid (11-36 m), Far (36-115 m).
+    let tier = instance_index % 3u;
+    let is_near = tier == 0u;
+    let is_mid = tier == 1u;
+    let is_far = tier == 2u;
+    let radius = select(select(115.0, 36.0, is_mid), 11.0, is_near);
+    let volume_height = select(select(96.0, 48.0, is_mid), 20.0, is_near);
+    let z_bottom = select(select(-26.0, -12.0, is_mid), -6.0, is_near);
+    let span_xy = 2.0 * radius;
+
+    let wind_scale = select(1.0, 0.62, is_snow);
     let wind_east = g.wind_low.x * wind_scale;
     let wind_north = g.wind_low.y * wind_scale;
-    let initial_x = (particle_hash(instance_index, 11u) * 2.0 - 1.0) * radius;
-    let initial_y = (particle_hash(instance_index, 13u) * 2.0 - 1.0) * radius;
-    let x = fract((initial_x + wind_east * elapsed + radius) / (2.0 * radius))
-        * (2.0 * radius) - radius;
-    let y = fract((initial_y + wind_north * elapsed + radius) / (2.0 * radius))
-        * (2.0 * radius) - radius;
-    let z = mix(volume_height * 0.88, -4.0, life);
+    let vertical_speed = g.wind_low.z - effective_fall_speed;
+    let time_s = g.weather2.x;
+    let seed_x = particle_hash(instance_index, 11u) + g.weather2.y * 0.19;
+    let seed_y = particle_hash(instance_index, 13u) + g.weather2.y * 0.31;
+    let seed_z = particle_hash(instance_index, 7u) + g.weather2.y * 0.37;
+
+    // World-anchored toroidal parallax via camera ENU projection of material_origin.
+    let cam_east = dot(g.material_origin.xyz, east);
+    let cam_north = dot(g.material_origin.xyz, north);
+    let cam_up = dot(g.material_origin.xyz, up);
+    let inv_xy = 1.0 / span_xy;
+    let inv_z = 1.0 / volume_height;
+    var x = fract(
+        seed_x + precip_wrap_cycles(time_s, wind_east * inv_xy) - cam_east * inv_xy,
+    ) * span_xy - radius;
+    var y = fract(
+        seed_y + precip_wrap_cycles(time_s, wind_north * inv_xy) - cam_north * inv_xy,
+    ) * span_xy - radius;
+    var z = fract(
+        seed_z + precip_wrap_cycles(time_s, vertical_speed * inv_z) - cam_up * inv_z,
+    ) * volume_height + z_bottom;
+
+    // Turbulent snow flutter: sinusoidal + turbulence curl breaks rigid fall lines.
+    let turb = clamp(g.weather4.y, 0.0, 1.0);
+    if is_snow {
+        let ph1 = time_s * (1.25 + particle_hash(instance_index, 19u) * 1.15)
+            + seed_z * 6.2831853 + seed_x * 11.7;
+        let ph2 = time_s * (0.90 + particle_hash(instance_index, 23u) * 0.85)
+            + seed_y * 6.2831853 + seed_z * 7.3;
+        let curl_amp = (0.38 + 1.25 * turb) * select(select(1.45, 0.95, is_mid), 0.52, is_near);
+        x += sin(ph1) * curl_amp + cos(ph2 * 1.65) * (curl_amp * 0.42 * (0.35 + turb));
+        y += cos(ph2) * curl_amp + sin(ph1 * 1.35) * (curl_amp * 0.42 * (0.35 + turb));
+        z += sin(ph1 * 0.72 + ph2 * 0.54) * (0.24 + 0.52 * turb);
+    }
+
     let position = east * x + north * y + up * z;
-    let velocity = east * wind_east + north * wind_north
-        + up * (g.wind_low.z - effective_fall_speed);
+    let dist = length(position);
+    let shell_min = select(select(34.0, 9.5, is_mid), 1.6, is_near);
+    let shell_max = select(select(116.0, 38.0, is_mid), 12.2, is_near);
+    if dist < shell_min || dist > shell_max {
+        return invisible_precipitation();
+    }
+    let shell_fade = smoothstep(shell_min, shell_min + select(select(6.0, 2.5, is_mid), 0.9, is_near), dist)
+        * (1.0 - smoothstep(shell_max - select(select(16.0, 4.5, is_mid), 1.6, is_near), shell_max, dist));
+
     let clip = g.view_proj * vec4<f32>(position, 1.0);
     if clip.w <= 0.05 {
         return invisible_precipitation();
     }
-    let exposure = select(mix(0.020, 0.034, activity), 0.12, is_snow);
-    let tail_clip = g.view_proj * vec4<f32>(position - velocity * exposure, 1.0);
-    let head_ndc = clip.xy / clip.w;
-    let tail_ndc = tail_clip.xy / max(tail_clip.w, 0.05);
-    let delta_pixels = (tail_ndc - head_ndc) * g.viewport.xy * 0.5;
-    var along = vec2<f32>(0.0, 1.0);
-    if length(delta_pixels) > 0.01 {
-        along = normalize(delta_pixels);
-    }
-    let across = vec2<f32>(-along.y, along.x);
-    let half_length_pixels = max(
-        length(delta_pixels) * 0.5,
-        select(0.8, mix(1.8, 3.2, activity), is_snow),
+    let velocity = east * wind_east + north * wind_north
+        + up * (g.wind_low.z - effective_fall_speed);
+    let wind_speed = length(vec2<f32>(wind_east, wind_north));
+    let blizzard_ribbon = select(0.0, clamp((wind_speed - 3.0) / 14.0, 0.0, 1.0), is_snow && is_far);
+
+    // Near/mid snow uses isotropic quads (no rigid 0.12 s streak); far snow forms
+    // wispy wind-driven blizzard squall ribbons while rain forms 3-tier sheets.
+    let rain_exposure = select(
+        select(mix(0.042, 0.082, activity), mix(0.022, 0.040, activity), is_mid),
+        mix(0.016, 0.028, activity),
+        is_near,
     );
-    let half_width_pixels = select(
-        mix(0.42, 0.72, activity),
-        mix(1.2, 2.2, activity),
+    let snow_exposure = select(0.0, mix(0.015, 0.13, blizzard_ribbon), is_far);
+    let exposure = select(
+        select(rain_exposure, mix(0.015, 0.028, activity), is_hail),
+        snow_exposure,
         is_snow,
     );
+
+    let head_ndc = clip.xy / clip.w;
+    var center_ndc = head_ndc;
+    var along = vec2<f32>(0.0, 1.0);
+    var across = vec2<f32>(1.0, 0.0);
+    let size_rand = particle_hash(instance_index, 17u);
+    var half_width_pixels = 1.0;
+    var half_length_pixels = 1.0;
+
+    if exposure > 0.0001 {
+        let tail_clip = g.view_proj * vec4<f32>(position - velocity * exposure, 1.0);
+        let tail_ndc = tail_clip.xy / max(tail_clip.w, 0.05);
+        let delta_pixels = (tail_ndc - head_ndc) * g.viewport.xy * 0.5;
+        let delta_len = length(delta_pixels);
+        if delta_len > 0.01 {
+            along = delta_pixels / delta_len;
+        }
+        across = vec2<f32>(-along.y, along.x);
+        center_ndc = (head_ndc + tail_ndc) * 0.5;
+        if is_snow {
+            // Far-tier blizzard squall ribbon.
+            half_width_pixels = mix(2.6, 5.8, activity) * mix(0.80, 1.20, size_rand);
+            half_length_pixels = clamp(max(delta_len * 0.5, half_width_pixels * 1.4), 2.5, 110.0);
+        } else if is_hail {
+            half_width_pixels = select(mix(0.85, 1.45, activity), mix(1.8, 3.4, activity), is_far);
+            half_length_pixels = clamp(max(delta_len * 0.5, half_width_pixels * 1.3), 1.2, 72.0);
+        } else {
+            let w_rain = select(
+                select(mix(2.2, 4.8, activity), mix(0.62, 1.08, activity), is_mid),
+                mix(0.42, 0.72, activity),
+                is_near,
+            );
+            let min_len = select(select(5.5, 1.6, is_mid), 1.1, is_near);
+            let max_len = select(78.0, 135.0, is_far);
+            half_width_pixels = w_rain * mix(0.82, 1.18, size_rand);
+            half_length_pixels = clamp(max(delta_len * 0.5, min_len), min_len, max_len);
+        }
+    } else {
+        // Isotropic soft tumbling snowflake quad (~1.5..3.4 px).
+        let base_flake = select(mix(1.35, 2.75, activity), mix(1.55, 3.40, activity), is_near);
+        half_width_pixels = base_flake * mix(0.75, 1.15, size_rand);
+        half_length_pixels = half_width_pixels;
+    }
+
     let corners = array<vec2<f32>, 4>(
         vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0),
         vec2<f32>(-1.0, 1.0), vec2<f32>(1.0, 1.0),
     );
     let corner = corners[vertex_index & 3u];
-    let center_ndc = (head_ndc + tail_ndc) * 0.5;
     let offset_pixels = across * corner.x * half_width_pixels
         + along * corner.y * half_length_pixels;
     let ndc = center_ndc + offset_pixels * 2.0 / max(g.viewport.xy, vec2<f32>(1.0));
-    var out: PrecipOut;
-    out.pos = vec4<f32>(ndc * clip.w, clip.z, clip.w);
-    out.local = corner;
+
+    // Physical HDR illumination + Mie backlighting (eliminates midnight glow).
+    let rd = position / max(dist, 0.001);
+    let sun_dir = normalize(g.sun_dir.xyz);
+    let sun_mu = max(dot(rd, sun_dir), 0.0);
+    let mie_back = 0.22 + 1.45 * pow(sun_mu, 6.0);
+    let sun_lit = ld.sun_color_intensity.rgb * (ld.sun_color_intensity.w * mie_back);
+    let oc = clamp(ld.sky_horizon_away.w, 0.0, 1.0);
+    let sky_fill = mix(ld.hemi_sky.rgb * 1.45, ld.fog_away.rgb * 0.52, oc * 0.60)
+        + ld.hemi_ground.rgb * 0.42;
+    let moon_elev = max(dot(up, normalize(g.moon_dir.xyz)), 0.0);
+    let moon_lit = vec3<f32>(0.028, 0.040, 0.068) * (g.moon_dir.w * (0.25 + 0.75 * moon_elev));
+    let city_lit = vec3<f32>(0.045, 0.028, 0.015) * clamp(g.sky.w, 0.0, 1.0);
+    let flash_lit = vec3<f32>(0.72, 0.84, 1.15) * g.weather2.w;
+    let incident = sky_fill + sun_lit * 0.36 + moon_lit + city_lit + flash_lit;
+    let albedo = select(
+        select(vec3<f32>(0.70, 0.78, 0.86), vec3<f32>(0.86, 0.92, 0.98), is_hail),
+        vec3<f32>(0.94, 0.96, 1.00),
+        is_snow,
+    );
+    let shimmer = 1.0 + 0.35 * particle_hash(instance_index, 29u) * pow(sun_mu, 3.0);
+    let hdr_color = max(incident * albedo * shimmer, vec3<f32>(0.0));
+
+    let tier_alpha = select(select(0.25, 0.76, is_mid), 1.0, is_near);
     let altitude_fade = 1.0 - smoothstep(
         precipitation_ceiling * 0.58,
         precipitation_ceiling,
         observer_altitude,
     );
-    out.particle = vec4<f32>(length(position), phase, activity, altitude_fade);
+
+    var out: PrecipOut;
+    out.pos = vec4<f32>(ndc * clip.w, clip.z, clip.w);
+    out.local = corner;
+    out.particle = vec4<f32>(dist, phase, activity, altitude_fade * shell_fade * tier_alpha);
+    // Pack ribbon flag into light.w (1.0 = far wispy snow/rain ribbon, 0.0 = crisp near/mid).
+    out.light = vec4<f32>(hdr_color, select(0.0, 1.0, is_far));
+    out.screen_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     return out;
 }
 
 @fragment
 fn fs_precipitation_world(in: PrecipOut) -> @location(0) vec4<f32> {
+    let depth_dims = vec2<i32>(textureDimensions(depth_tex));
     let coordinate = clamp(
-        vec2<i32>(in.pos.xy),
+        vec2<i32>(in.screen_uv * vec2<f32>(depth_dims)),
         vec2<i32>(0),
-        vec2<i32>(textureDimensions(depth_tex)) - 1,
+        depth_dims - 1,
     );
+    var contact_fade = 1.0;
     let depth = textureLoad(depth_tex, coordinate, 0);
     if depth > 0.0 {
         let ndc = vec2<f32>(
-            in.pos.x / max(g.viewport.x, 1.0) * 2.0 - 1.0,
-            1.0 - in.pos.y / max(g.viewport.y, 1.0) * 2.0,
+            in.screen_uv.x * 2.0 - 1.0,
+            1.0 - in.screen_uv.y * 2.0,
         );
         let surface = g.inv_view_proj * vec4<f32>(ndc, depth, 1.0);
         let surface_distance = length(surface.xyz / max(abs(surface.w), 1e-5));
-        if in.particle.x >= surface_distance - 0.25 {
+        contact_fade = clamp((surface_distance - in.particle.x) / 0.85, 0.0, 1.0);
+        if contact_fade <= 0.001 {
             discard;
         }
     }
     let phase = in.particle.y;
     let activity = in.particle.z;
-    let edge = 1.0 - smoothstep(0.45, 1.0, abs(in.local.x));
-    let cap = 1.0 - smoothstep(0.78, 1.0, abs(in.local.y));
-    let radial = 1.0 - smoothstep(0.42, 1.0, length(in.local));
+    let is_far_curtain = in.light.w;
+    let edge = 1.0 - smoothstep(mix(0.32, 0.12, is_far_curtain), 1.0, abs(in.local.x));
+    let cap = smoothstep(-1.0, -0.42, in.local.y) * (1.0 - smoothstep(0.62, 1.0, in.local.y));
+    let radial_raw = 1.0 - smoothstep(0.24, 1.0, length(in.local));
+    let flake_radial = radial_raw * radial_raw * (3.0 - 2.0 * radial_raw);
     let snow = select(0.0, 1.0, phase == 2.0);
     let hail = select(0.0, 1.0, phase == 4.0);
     let rain = 1.0 - max(snow, hail);
-    let shape = rain * edge * cap + snow * radial + hail * radial;
-    let alpha = shape * in.particle.w * (
-        rain * mix(0.11, 0.28, activity)
-            + snow * mix(0.34, 0.68, activity)
-            + hail * mix(0.42, 0.76, activity)
+    let snow_shape = mix(flake_radial, edge * cap * 0.85, is_far_curtain * 0.65);
+    let shape = rain * edge * cap + snow * snow_shape + hail * radial_raw;
+    let alpha = shape * in.particle.w * contact_fade * (
+        rain * mix(0.14, 0.34, activity)
+            + snow * mix(0.38, 0.72, activity)
+            + hail * mix(0.44, 0.78, activity)
     );
     if alpha <= 0.002 {
         discard;
     }
-    let color = vec3<f32>(0.30, 0.38, 0.46) * rain
-        + vec3<f32>(0.90, 0.94, 0.98) * snow
-        + vec3<f32>(0.72, 0.84, 0.94) * hail;
-    return vec4<f32>(color, clamp(alpha, 0.0, 0.82));
+    return vec4<f32>(in.light.rgb, clamp(alpha, 0.0, 0.84));
 }
 
 const ATMO_THICKNESS: f32 = 180000.0;
@@ -314,13 +436,54 @@ fn celestial_size_scale(zenith_cosine: f32, observer_height: f32,
     return 1.0 + (0.75 + 2.25 * horizon_cue) * ground_cue;
 }
 
-fn celestial_disc_edge(ray: vec3<f32>, direction: vec3<f32>, radius: f32,
-        pixel_angle: f32) -> f32 {
-    // Chord distance avoids loss of f32 precision from subtracting cosines
-    // close to one. The soft edge follows the angular footprint of a pixel.
-    let chord = length(ray - direction);
-    let half_pixel = max(pixel_angle * 0.55, radius * 0.015);
-    return 1.0 - smoothstep(radius - half_pixel, radius + half_pixel, chord);
+struct CelestialDiscSample {
+    edge: f32,
+    disc_uv: vec2<f32>,
+};
+
+// Evaluate a celestial disc in isotropic screen-space pixels around the body's
+// projected center so wide-angle rectilinear perspective never stretches the
+// Sun or Moon into a diagonal oval near screen edges and corners.
+fn celestial_screen_disc(
+    ndc: vec2<f32>,
+    direction: vec3<f32>,
+    radius: f32,
+    pixel_angle: f32,
+    view_proj: mat4x4<f32>,
+    viewport_xy: vec2<f32>,
+) -> CelestialDiscSample {
+    let clip = view_proj * vec4<f32>(direction, 0.0);
+    if clip.w <= 1.0e-4 {
+        return CelestialDiscSample(0.0, vec2<f32>(0.0));
+    }
+    let center_ndc = clip.xy / clip.w;
+    let delta_px = (ndc - center_ndc) * (0.5 * viewport_xy);
+    let radius_px = tan(radius) / max(pixel_angle, 1.0e-6);
+    let dist_px = length(delta_px);
+    let half_px = max(0.55, radius_px * 0.015);
+    let edge = 1.0 - smoothstep(radius_px - half_px, radius_px + half_px, dist_px);
+    let disc_uv = delta_px / max(radius_px, 1.0e-4);
+    return CelestialDiscSample(edge, disc_uv);
+}
+
+// Minimal-twist orthonormal tangent vector on the celestial sphere perpendicular
+// to `direction`, aligned with screen right/up so crescent terminators and
+// lunar maria stay undistorted and circular at every off-axis screen angle.
+fn celestial_screen_tangent(
+    direction: vec3<f32>,
+    disc_uv: vec2<f32>,
+    view_proj: mat4x4<f32>,
+) -> vec3<f32> {
+    let cam_fwd = normalize(vec3<f32>(view_proj[0].w, view_proj[1].w, view_proj[2].w));
+    let row0 = vec3<f32>(view_proj[0].x, view_proj[1].x, view_proj[2].x);
+    let row1 = vec3<f32>(view_proj[0].y, view_proj[1].y, view_proj[2].y);
+    let cam_right = normalize(row0 - cam_fwd * dot(row0, cam_fwd));
+    let cam_up = normalize(row1 - cam_fwd * dot(row1, cam_fwd));
+    let denom = max(1.0 + dot(cam_fwd, direction), 1.0e-4);
+    let transport = cam_fwd + direction;
+    let disc_right = cam_right - (dot(cam_right, direction) / denom) * transport;
+    let disc_up = cam_up - (dot(cam_up, direction) / denom) * transport;
+    return disc_right * disc_uv.x + disc_up * disc_uv.y;
 }
 
 fn lunar_mare(uv: vec2<f32>, center: vec2<f32>, axes: vec2<f32>) -> f32 {
@@ -447,9 +610,31 @@ fn fitted_clear_sky(
         g.surface.z, g.weather0.y);
 }
 
+const WGS84_INV_SCALE: vec3<f32> = vec3<f32>(
+    1.0 / 6378137.0,
+    1.0 / 6378137.0,
+    1.0 / 6356752.314245,
+);
+
 // One intersection routine and one (-1, -1) miss value for sky and cloud.
 fn ray_sphere(ro: vec3<f32>, rd: vec3<f32>, c: vec3<f32>, r: f32) -> vec2<f32> {
     return cloud_common_sphere_interval(ro - c, rd, r);
+}
+
+// WGS84 ellipsoid intersection in unit-sphere space so Earth's ~21 km polar
+// flattening matches rendered cubesphere terrain at the horizon limb.
+fn ray_ellipsoid(ro: vec3<f32>, rd: vec3<f32>, c: vec3<f32>) -> vec2<f32> {
+    let s_ro = (ro - c) * WGS84_INV_SCALE;
+    let s_rd = rd * WGS84_INV_SCALE;
+    let rd_len = length(s_rd);
+    if rd_len <= 1e-12 {
+        return vec2<f32>(-1.0);
+    }
+    let unit_seg = cloud_common_sphere_interval(s_ro, s_rd / rd_len, 1.0);
+    if unit_seg.y < unit_seg.x {
+        return vec2<f32>(-1.0);
+    }
+    return unit_seg / rd_len;
 }
 
 fn lightning_strike_ground() -> vec3<f32> {
@@ -1003,19 +1188,35 @@ fn local_cloud_volume(rd: vec3<f32>, center: vec3<f32>,
             light_valid = true;
         }
         let sun_visibility = light.x;
-        let sample_height_m = max(length(relative) - ground_r, 0.0);
         let height_fraction = density_sample.y;
         let up = normalize(relative);
         let solar_sine = dot(up, sun_dir);
-        let direct_sun = solar_transmittance(solar_sine, sample_height_m);
-        let ambient = cloud_common_ambient(solar_sine, dot(up, moon_dir),
-            g.moon_dir.w, dust_optical_load()) * light.y;
+        // Clouds at 1..10 km altitude catch grazing sunrise/sunset light below
+        // the surface horizon while staying dark at astronomical night.
+        let local_day = smoothstep(-0.12, 0.08, solar_sine);
+        let moon_lift = vec3<f32>(0.065, 0.09, 0.15) * max(dot(up, moon_dir), 0.0) * g.moon_dir.w;
+        // Palette-anchored luminous cloud lighting: snowy-white sunlit cumulus
+        // tops with clean sky-tinted cool blue-grey undersides.
+        let clear_day_cloud = smoothstep(0.16, 0.42, solar_sine)
+            * (1.0 - clamp(ld.sky_horizon_away.w, 0.0, 1.0) * 0.78);
+        let cloud_lit_scale = mix(1.24, 1.62, clear_day_cloud);
+        let cloud_lit = ld.cloud_lit.rgb * (cloud_lit_scale * local_day) + moon_lift;
+        let cloud_shade = mix(
+            vec3<f32>(0.025, 0.036, 0.062),
+            ld.cloud_shade.rgb,
+            smoothstep(-0.18, 0.08, solar_sine),
+        ) * mix(0.92, 1.18, light.y) + moon_lift * 0.65;
         // Segment transmittance describes depth inside this sample, unlike
         // accumulated view transmittance which also includes unrelated clouds.
         let optical_step_m = min(step_m, 900.0);
         let segment_transmittance = cloud_common_extinction(density, optical_step_m);
-        var sample_color = cloud_common_lighting(dot(rd, sun_dir), density,
-            height_fraction, sun_visibility, segment_transmittance, direct_sun, ambient);
+        let cos_theta = dot(rd, sun_dir);
+        var sample_color = cloud_common_lighting(cos_theta, density,
+            height_fraction, sun_visibility, segment_transmittance, cloud_lit, cloud_shade);
+        let silver_rim = pow(max(cos_theta, 0.0), 10.0)
+            * clamp(sun_visibility * segment_transmittance, 0.0, 1.0)
+            * ld.bounce_color.w * local_day;
+        sample_color += ld.sky_glow.rgb * (silver_rim * 0.45);
         if g.weather2.w > 0.001 {
             let strike_ground = lightning_strike_ground();
             let strike_up = normalize(strike_ground - center);
@@ -1044,10 +1245,13 @@ fn local_cloud_volume(rd: vec3<f32>, center: vec3<f32>,
             0.0,
             (segment.x + segment.y) * 0.5, 0.0);
     }
+    let rep_dist = weighted_distance / alpha;
+    // Distance aerial-haze fade melts distant horizon clouds organically into the sky.
+    let hazed = apply_aerial_perspective(radiance / alpha, rd * rep_dist, 0.0);
     return CloudValue(
-        vec4<f32>(radiance / alpha, alpha),
+        vec4<f32>(hazed, alpha),
         front_distance,
-        weighted_distance / alpha, 0.0);
+        rep_dist, 0.0);
 }
 
 /// A separate optically thin ice-cloud sheet. Keeping cirrus out of the dense
@@ -1101,13 +1305,28 @@ fn cirrus_cloud(rd: vec3<f32>, center: vec3<f32>, ground_r: f32,
     let sun_dir = normalize(g.sun_dir.xyz);
     let sun_height = dot(direction, sun_dir);
     let daylight = smoothstep(-0.12, 0.18, sun_height);
+    // High-altitude ice crystals catch blazing scarlet-coral-pink afterglow
+    // across -4.5..+7 deg solar elevation while midday cirrus stays pure white.
+    let cirrus_twilight = smoothstep(-0.115, -0.045, sun_height)
+        * (1.0 - smoothstep(0.085, 0.21, sun_height));
+    let sun_align = smoothstep(-0.35, 0.85, dot(rd, sun_dir));
     let forward = pow(max(dot(rd, sun_dir), 0.0), 10.0);
-    let ice_color = mix(
-        vec3<f32>(0.10, 0.14, 0.24),
-        vec3<f32>(0.82, 0.87, 0.94) + vec3<f32>(0.18, 0.13, 0.08) * forward,
+    let base_lit = ld.cloud_lit.rgb * 1.32 + ld.sky_glow.rgb * (0.36 * forward * ld.sky_mid.w);
+    let afterglow_tint = mix(
+        vec3<f32>(1.18, 0.44, 0.52),
+        vec3<f32>(1.42, 0.58, 0.28),
+        sun_align,
+    );
+    let afterglow_col = max(ld.cloud_lit.rgb, ld.sky_glow.rgb) * afterglow_tint
+        * (0.72 + 0.88 * sun_align);
+    var ice_color = mix(
+        ld.cloud_shade.rgb * 0.90,
+        base_lit,
         daylight,
     );
-    return CloudValue(vec4<f32>(ice_color, alpha), distance_m, distance_m, 0.0);
+    ice_color = mix(ice_color, max(ice_color, afterglow_col), cirrus_twilight * 0.88);
+    let cirrus_alpha = clamp(alpha * (1.0 + 0.55 * cirrus_twilight), 0.0, 0.52);
+    return CloudValue(vec4<f32>(ice_color, cirrus_alpha), distance_m, distance_m, 0.0);
 }
 
 fn encode_cloud_distance(distance_m: f32) -> f32 {
@@ -1168,7 +1387,8 @@ fn scene_distance_ndc(ndc: vec2<f32>) -> f32 {
 /// weather, the same column field hands off to a band-limited aerial
 /// representation without ray-marching every climatological altitude layer.
 fn integrate_clouds(in: VsOut, opaque_distance: f32) -> CloudValue {
-    let far = g.inv_view_proj * vec4<f32>(in.ndc, 0.5, 1.0);
+    let taa_jitter = vec2<f32>(g.aerial_sunward.w, g.aerial_side.w);
+    let far = g.inv_view_proj * vec4<f32>(in.ndc + taa_jitter, 0.5, 1.0);
     let rd = normalize(far.xyz / far.w);
     let center = g.planet_center.xyz;
     let ground_r = g.planet_center.w;
@@ -1282,12 +1502,27 @@ fn integrate_clouds(in: VsOut, opaque_distance: f32) -> CloudValue {
         normalize(g.sun_dir.xyz), opaque_distance, angular_footprint, cloud_shape_tex, cloud_shape_sampler);
     if distant.alpha > 0.001 {
         let up = normalize(distant.position);
-        let direct = solar_transmittance(dot(up, normalize(g.sun_dir.xyz)),
-            max(length(distant.position) - ground_r, 0.0));
-        let ambient = cloud_common_ambient(dot(up, normalize(g.sun_dir.xyz)),
-            dot(up, normalize(g.moon_dir.xyz)), g.moon_dir.w, dust_optical_load());
-        let color = apply_aerial_perspective(cloud_common_lighting(dot(rd, normalize(g.sun_dir.xyz)), distant.density,
-            0.62, distant.sun_visibility, 0.75, direct, ambient), rd * distant.distance, 0.0);
+        let sun_d = normalize(g.sun_dir.xyz);
+        let solar_sine_far = dot(up, sun_d);
+        let local_day = smoothstep(-0.12, 0.08, solar_sine_far);
+        let clear_day_far = smoothstep(0.16, 0.42, solar_sine_far)
+            * (1.0 - clamp(ld.sky_horizon_away.w, 0.0, 1.0) * 0.78);
+        let low_sun_far = smoothstep(-0.12, -0.02, solar_sine_far)
+            * (1.0 - smoothstep(0.08, 0.22, solar_sine_far));
+        let moon_lift = vec3<f32>(0.065, 0.09, 0.15)
+            * max(dot(up, normalize(g.moon_dir.xyz)), 0.0) * g.moon_dir.w;
+        let direct = ld.cloud_lit.rgb * (mix(1.24, 1.62, clear_day_far) * local_day) + moon_lift;
+        let ambient = mix(
+            vec3<f32>(0.025, 0.036, 0.062),
+            ld.cloud_shade.rgb,
+            smoothstep(-0.18, 0.08, solar_sine_far),
+        ) * 1.08 + moon_lift * 0.65;
+        let far_height = mix(0.62, 0.26, low_sun_far);
+        let far_cos = dot(rd, sun_d);
+        var far_lit = cloud_common_lighting(far_cos, distant.density,
+            far_height, distant.sun_visibility, 0.75, direct, ambient);
+        far_lit += ld.sky_glow.rgb * (pow(max(far_cos, 0.0), 6.0) * low_sun_far * 0.28);
+        let color = apply_aerial_perspective(far_lit, rd * distant.distance, 0.0);
         let weight = distant.alpha * (1.0 - local.rgba.a);
         let alpha = local.rgba.a + weight;
         local.rgba = vec4<f32>((local.rgba.rgb * local.rgba.a + color * weight)
@@ -1365,9 +1600,13 @@ fn reproject_cloud_history(rd: vec3<f32>, representative_distance: f32,
     // move its opacity-weighted representative point by kilometres on a long
     // horizon ray; rejecting that otherwise exact history preserved stipple.
     let distance_independent = length(g.camera_to_prev.xyz) < 5.0;
-    let metadata = textureSampleLevel(
-        cloud_history_meta, cloud_history_sampler, uv, 0.0,
+    let meta_dims = vec2<i32>(textureDimensions(cloud_history_meta));
+    let meta_coord = clamp(
+        vec2<i32>(floor(uv * vec2<f32>(meta_dims))),
+        vec2<i32>(0),
+        meta_dims - vec2<i32>(1),
     );
+    let metadata = textureLoad(cloud_history_meta, meta_coord, 0);
     let history_distance = decode_cloud_distance(metadata.y);
     let history_scene_distance = decode_scene_distance(metadata.z);
     let current_has_terrain = current_scene_distance < 1e20;
@@ -1389,8 +1628,9 @@ fn reproject_cloud_history(rd: vec3<f32>, representative_distance: f32,
                 && abs(history_distance - previous_distance) > tolerance) {
         return HistoryValue(vec4<f32>(0.0), vec4<f32>(0.0), 0.0, 0.0);
     }
+    let taa_jitter = vec2<f32>(g.aerial_sunward.w, g.aerial_side.w);
     let current_clip = g.view_proj * vec4<f32>(rd * representative_distance, 1.0);
-    let current_ndc = current_clip.xy / max(current_clip.w, 1e-5);
+    let current_ndc = current_clip.xy / max(current_clip.w, 1e-5) - taa_jitter;
     let motion_pixels = length((ndc - current_ndc) * g.viewport.xy * 0.5);
     return HistoryValue(textureSampleLevel(
         cloud_history_color, cloud_history_sampler, uv, 0.0,
@@ -1528,7 +1768,8 @@ fn fs_cloud_march_interleaved(in: VsOut) -> CloudIntegrateOut {
     var ray_in = in;
     ray_in.pos = vec4<f32>(history_pixel, in.pos.zw);
     ray_in.ndc = sample_ndc;
-    let far = g.inv_view_proj * vec4<f32>(sample_ndc, 0.5, 1.0);
+    let taa_jitter = vec2<f32>(g.aerial_sunward.w, g.aerial_side.w);
+    let far = g.inv_view_proj * vec4<f32>(sample_ndc + taa_jitter, 0.5, 1.0);
     let rd = normalize(far.xyz / far.w);
     let opaque_distance = scene_distance_ndc(sample_ndc);
     let cloud = accumulate_cloud_history(
@@ -1606,7 +1847,8 @@ fn fs_cloud_resolve_interleaved(in: VsOut) -> CloudIntegrateOut {
 
     let prior_metadata = textureLoad(cloud_history_meta, coordinate, 0);
     let representative_distance = decode_cloud_distance(prior_metadata.y);
-    let far = g.inv_view_proj * vec4<f32>(in.ndc, 0.5, 1.0);
+    let taa_jitter = vec2<f32>(g.aerial_sunward.w, g.aerial_side.w);
+    let far = g.inv_view_proj * vec4<f32>(in.ndc + taa_jitter, 0.5, 1.0);
     let rd = normalize(far.xyz / far.w);
     let history = reproject_cloud_history(
         rd, representative_distance, opaque_distance,
@@ -1675,14 +1917,48 @@ fn reconstruction_depth_weight(encoded_sample_depth: f32,
 fn fs_cloud_composite(in: VsOut) -> @location(0) vec4<f32> {
     let uv = in.pos.xy / max(g.viewport.xy, vec2<f32>(1.0));
     let dimensions = vec2<i32>(textureDimensions(cloud_history_color));
+    let max_coord = dimensions - vec2<i32>(1);
     let texel_position = uv * vec2<f32>(dimensions) - vec2<f32>(0.5);
+    let center_coordinate = clamp(
+        vec2<i32>(floor(texel_position + vec2<f32>(0.5))),
+        vec2<i32>(0),
+        max_coord,
+    );
+    // Fast clear-sky / opaque-foreground early-out before scene_distance() and
+    // 9-tap bilateral metadata upscale when center and 4 cardinal neighbors carry
+    // no cloud coverage.
+    let center_alpha = textureLoad(cloud_history_color, center_coordinate, 0).a;
+    if center_alpha < 0.001 {
+        let a_l = textureLoad(
+            cloud_history_color,
+            clamp(center_coordinate + vec2<i32>(-1, 0), vec2<i32>(0), max_coord),
+            0,
+        ).a;
+        let a_r = textureLoad(
+            cloud_history_color,
+            clamp(center_coordinate + vec2<i32>(1, 0), vec2<i32>(0), max_coord),
+            0,
+        ).a;
+        let a_u = textureLoad(
+            cloud_history_color,
+            clamp(center_coordinate + vec2<i32>(0, -1), vec2<i32>(0), max_coord),
+            0,
+        ).a;
+        let a_d = textureLoad(
+            cloud_history_color,
+            clamp(center_coordinate + vec2<i32>(0, 1), vec2<i32>(0), max_coord),
+            0,
+        ).a;
+        if max(max(a_l, a_r), max(a_u, a_d)) < 0.001 {
+            discard;
+        }
+    }
     let opaque_distance = scene_distance(in);
     var weight_sum = 0.0;
     var alpha_sum = 0.0;
     var premultiplied_sum = vec3<f32>(0.0);
     var front_distance = 0.0;
     if g.surface.w > 1.5 {
-        let center_coordinate = vec2<i32>(floor(texel_position + vec2<f32>(0.5)));
         let offsets = array<vec2<i32>, 9>(
             vec2<i32>(-1, -1), vec2<i32>(0, -1), vec2<i32>(1, -1),
             vec2<i32>(-1, 0), vec2<i32>(0, 0), vec2<i32>(1, 0),
@@ -1692,7 +1968,7 @@ fn fs_cloud_composite(in: VsOut) -> @location(0) vec4<f32> {
             let coordinate = clamp(
                 center_coordinate + offsets[index],
                 vec2<i32>(0),
-                dimensions - vec2<i32>(1),
+                max_coord,
             );
             let cloud_sample = textureLoad(cloud_history_color, coordinate, 0);
             let metadata = textureLoad(cloud_history_meta, coordinate, 0);
@@ -2001,6 +2277,77 @@ fn fs_precipitation(in: VsOut) -> @location(0) vec4<f32> {
     return vec4<f32>(color, clamp(alpha, 0.0, 0.72));
 }
 
+// Unified painterly 3-stop sky dome below 12 km (blending cleanly into the
+// spherical Rayleigh orbital atmosphere across 12..32 km). Horizon radiance is
+// locked identically to `aerial_haze_color` so distant mountain silhouettes melt
+// seamlessly into the sky without any LUT splice or yellow-green band.
+fn painterly_sky_dome(rd: vec3<f32>, up: vec3<f32>, sun_dir: vec3<f32>) -> vec3<f32> {
+    let up_el = clamp(dot(rd, up), 0.0, 1.0);
+    let sun_dot = clamp(dot(rd, sun_dir), -1.0, 1.0);
+    let sun_h = sun_dir - up * dot(sun_dir, up);
+    let rd_h = rd - up * dot(rd, up);
+    let az_cos = clamp(
+        dot(rd_h, sun_h) / max(length(rd_h) * length(sun_h), 0.0001),
+        -1.0,
+        1.0,
+    );
+    let az_toward = smoothstep(-0.35, 0.85, az_cos);
+
+    let horizon_col = mix(ld.sky_horizon_away.rgb, ld.sky_horizon_sun.rgb, az_toward);
+    let clear_day = smoothstep(0.18, 0.45, ld.sky_glow.w) * (1.0 - ld.sky_horizon_away.w * 0.85);
+    let t_low = smoothstep(0.0, mix(0.24, 0.16, clear_day), up_el);
+    let t_hi = smoothstep(mix(0.18, 0.11, clear_day), mix(0.78, 0.56, clear_day), up_el);
+    var col = mix(horizon_col, ld.sky_mid.rgb, t_low);
+    col = mix(col, ld.sky_zenith.rgb, t_hi);
+    // Deepen clear midday/afternoon dome into vivid cobalt-cerulean above
+    // cumulus decks while leaving low sunrise/sunset domes untouched.
+    let zenith_deepen = clear_day * smoothstep(0.10, 0.54, up_el);
+    col *= mix(vec3<f32>(1.0), vec3<f32>(0.72, 0.88, 1.14), zenith_deepen);
+
+    // Sweeping low-sun crimson/coral horizon afterglow arc & warm-to-cool
+    // twilight transition (-5..+8 deg), strictly 0 at night and midday.
+    let twilight_arc = smoothstep(-0.12, -0.035, ld.sky_glow.w)
+        * (1.0 - smoothstep(0.11, 0.22, ld.sky_glow.w))
+        * (1.0 - clamp(ld.sky_horizon_away.w, 0.0, 1.0) * 0.85);
+    if (twilight_arc > 0.001) {
+        let horizon_ribbon = exp(-up_el * 7.5);
+        let az_arc = pow(max(0.5 + 0.5 * az_cos, 0.0), 2.4);
+        let afterglow_hue = ld.sky_glow.rgb * vec3<f32>(1.18, 0.78, 0.56);
+        col += afterglow_hue * (horizon_ribbon * az_arc * twilight_arc * 0.42);
+        // Warm rose-coral transition belt prevents muddy grey between the
+        // fiery horizon and deep twilight indigo/cobalt zenith.
+        let mid_blush = exp(-pow((up_el - 0.14) / 0.14, 2.0));
+        let rose_bridge = mix(ld.sky_horizon_sun.rgb, vec3<f32>(0.92, 0.32, 0.44), 0.48);
+        col += rose_bridge * (mid_blush * (0.28 + 0.72 * az_arc) * twilight_arc * 0.22);
+        // Subtle anti-solar Belt of Venus rose-violet glow above Earth's shadow.
+        let anti_az = smoothstep(0.25, -0.85, az_cos);
+        let venus_band = smoothstep(0.02, 0.12, up_el) * (1.0 - smoothstep(0.16, 0.36, up_el));
+        col += vec3<f32>(0.42, 0.18, 0.30) * (venus_band * anti_az * twilight_arc * 0.18);
+    }
+
+    // Wide atmospheric solar glow + soft warm halo (tamed so low sunrise/sunset
+    // skies keep fiery coral-gold gradients instead of clipping into white).
+    let sun_vis = ld.sun_color_intensity.w;
+    let glow_str = ld.sky_mid.w;
+    if (sun_dot > 0.0 && sun_vis > 0.001) {
+        let sun_ang = acos(sun_dot);
+        let wide_glow = pow(sun_dot, 5.0) * 0.11 + pow(sun_dot, 24.0) * 0.24;
+        let halo = exp(-sun_ang / 0.022) * 1.35 + exp(-sun_ang / 0.080) * 0.24;
+        let lens_core = pow(sun_dot, 220.0) * 0.62;
+        col += ld.sky_glow.rgb * (wide_glow * glow_str + (lens_core + halo * 0.28) * sun_vis);
+    }
+
+    // Project the closed-form thermal inversion slab (smog / dust / valley mist)
+    // onto the lower sky dome before the exact horizon seam lock so terrain and
+    // sky share the identical ceiling angle with zero band seam.
+    col = apply_sky_inversion_dome(col, rd, up, sun_dir);
+
+    // Exact horizon seam lock with `aerial_haze_color`.
+    let haze_lock = aerial_haze_color(rd, up, sun_dir);
+    col = mix(haze_lock, col, smoothstep(0.0, mix(0.085, 0.058, clear_day), up_el));
+    return col;
+}
+
 fn atmosphere_at_depth(in: VsOut, d: f32) -> vec4<f32> {
     if d > 0.0 && g.weather2.w <= 0.002 {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
@@ -2034,137 +2381,119 @@ fn atmosphere_at_depth(in: VsOut, d: f32) -> vec4<f32> {
     let observer_alt = max(length(c) - r_ground, 0.0);
     let observer_up = normalize(-c);
     let observer_solar_alt = dot(observer_up, sun_dir);
-    let observer_twilight = smoothstep(-0.26, -0.01, observer_solar_alt)
-        * (1.0 - smoothstep(0.08, 0.30, observer_solar_alt));
     let local_weather_fade = 1.0 - smoothstep(25000.0, 120000.0, observer_alt);
     let humidity = clamp(g.weather0.y, 0.0, 1.0);
     let aerosol = clamp(g.surface.z, 0.0, 1.0);
-    let visibility_haze = visibility_haze_factor();
     let cloudiness = clamp(g.weather1.z, 0.0, 1.0);
     let overcast = smoothstep(2.4, 8.5, g.weather5.w)
         * local_weather_fade;
-    let dust_load = dust_optical_load() * local_weather_fade;
-    let humid_load = humid_optical_load() * local_weather_fade;
-    let pollution_load = pollution_optical_load() * local_weather_fade;
-    let aerosol_load = clamp(
-        aerosol * 0.44 + dust_load * 0.72 + humid_load * 0.68
-            + pollution_load * 0.62 + visibility_haze * 0.30,
-        0.0, 1.35,
-    );
 
-    // The planet itself blocks atmosphere and celestial bodies.
-    let ground = ray_sphere(vec3<f32>(0.0), rd, c, r_ground);
+    // The planet itself blocks atmosphere and celestial bodies (WGS84 ellipsoid).
+    let ground = ray_ellipsoid(vec3<f32>(0.0), rd, c);
     let planet_blocks = ground.y > ground.x && ground.x > 0.0;
-    let seg = ray_sphere(vec3<f32>(0.0), rd, c, r_atmo);
-    let t0 = max(seg.x, 0.0);
-    var t1 = seg.y;
-    if planet_blocks {
-        t1 = min(t1, ground.x);
-    }
+
+    // Below 12 km, use the unified painterly 3-stop sky dome with exact horizon
+    // seam lock to `aerial_haze_color`, transitioning smoothly to the spherical
+    // Rayleigh orbital sky across 12..32 km using altitude-exact horizon dip.
+    let painterly_altitude_weight =
+        1.0 - smoothstep(12000.0, 32000.0, observer_alt);
+    let dip_sin = -sqrt(max(observer_alt * (2.0 * r_ground + observer_alt), 0.0))
+        / max(r_ground + observer_alt, 1.0);
+    let above_geometric_horizon = smoothstep(
+        dip_sin - 0.028, dip_sin + 0.008, dot(rd, observer_up));
+    let painterly_weight = painterly_altitude_weight * above_geometric_horizon;
 
     var color = vec3<f32>(0.0);
-    if t1 > t0 {
-        let midpoint = rd * ((t0 + t1) * 0.5);
-        let height_m = max(length(midpoint - c) - r_ground, 0.0);
-        let density = exp(-height_m / SCALE_HEIGHT);
-        let optical = density * (t1 - t0);
-        let up_mid = normalize(midpoint - c);
-        let solar_alt_mid = dot(up_mid, sun_dir);
-        let day = max(solar_alt_mid, 0.0);
-        let twilight_energy = smoothstep(-0.30, 0.035, solar_alt_mid);
-        let optical_uv = clamp(1.0 - exp(-optical * 2.0e-5), 0.0, 1.0);
-        let lookup = textureSampleLevel(atmosphere_lut, atmosphere_lut_sampler,
-            vec2<f32>(clamp(day, 0.0, 1.0), optical_uv), 0.0);
-        let sky_light = max(day, twilight_energy * (0.36 + lookup.a * 0.24));
-        let amount = lookup.g * sky_light;
-        let cosine = dot(rd, sun_dir);
-        let horizon = pow(1.0 - abs(dot(rd, up_mid)), 2.4);
-        let direct_spectrum = solar_transmittance(solar_alt_mid, height_m);
-        // Direct long-path sunlight belongs to the lower sky. Letting it
-        // whiten the whole dome was what turned the upper sunset sky mauve;
-        // the zenith remains dominated by diffuse Rayleigh scattering.
-        let molecular_spectrum = RAYLEIGH
-            * (vec3<f32>(0.72) + direct_spectrum * (0.85 * horizon));
-        color = molecular_spectrum * rayleigh_phase(cosine) * amount
-            * (0.67 + 0.25 * lookup.r);
+    if painterly_weight < 0.999 {
+        let seg = ray_sphere(vec3<f32>(0.0), rd, c, r_atmo);
+        let t0 = max(seg.x, 0.0);
+        var t1 = seg.y;
+        if planet_blocks {
+            t1 = min(t1, ground.x);
+        }
+        if t1 > t0 {
+            let observer_twilight = smoothstep(-0.26, -0.01, observer_solar_alt)
+                * (1.0 - smoothstep(0.08, 0.30, observer_solar_alt));
+            let visibility_haze = visibility_haze_factor();
+            let dust_load = dust_optical_load() * local_weather_fade;
+            let humid_load = humid_optical_load() * local_weather_fade;
+            let pollution_load = pollution_optical_load() * local_weather_fade;
+            let aerosol_load = clamp(
+                aerosol * 0.44 + dust_load * 0.72 + humid_load * 0.68
+                    + pollution_load * 0.62 + visibility_haze * 0.30,
+                0.0, 1.35,
+            );
+            let midpoint = rd * ((t0 + t1) * 0.5);
+            let height_m = max(length(midpoint - c) - r_ground, 0.0);
+            let density = exp(-height_m / SCALE_HEIGHT);
+            let optical = density * (t1 - t0);
+            let up_mid = normalize(midpoint - c);
+            let solar_alt_mid = dot(up_mid, sun_dir);
+            let day = max(solar_alt_mid, 0.0);
+            let twilight_energy = smoothstep(-0.30, 0.035, solar_alt_mid);
+            let optical_uv = clamp(1.0 - exp(-optical * 2.0e-5), 0.0, 1.0);
+            let lookup = textureSampleLevel(atmosphere_lut, atmosphere_lut_sampler,
+                vec2<f32>(clamp(day, 0.0, 1.0), optical_uv), 0.0);
+            let sky_light = max(day, twilight_energy * (0.36 + lookup.a * 0.24));
+            let amount = lookup.g * sky_light;
+            let cosine = dot(rd, sun_dir);
+            let horizon = pow(1.0 - abs(dot(rd, up_mid)), 2.4);
+            let direct_spectrum = solar_transmittance(solar_alt_mid, height_m);
+            // Direct long-path sunlight belongs to the lower sky. Letting it
+            // whiten the whole dome was what turned the upper sunset sky mauve;
+            // the zenith remains dominated by diffuse Rayleigh scattering.
+            let molecular_spectrum = RAYLEIGH
+                * (vec3<f32>(0.72) + direct_spectrum * (0.85 * horizon));
+            color = molecular_spectrum * rayleigh_phase(cosine) * amount
+                * (0.67 + 0.25 * lookup.r);
 
-        let asymmetry = mix(0.69, 0.82,
-            clamp(humid_load * 0.72 + dust_load * 0.35, 0.0, 1.0));
-        let phase_m = min(mie_phase(cosine, asymmetry) * 0.012, 0.72);
-        let neutral_mie = mix(
-            vec3<f32>(0.72, 0.80, 0.91),
-            vec3<f32>(0.90, 0.91, 0.92),
-            humid_load,
-        );
-        let mie_color = mix(neutral_mie, vec3<f32>(1.00, 0.54, 0.19),
-            clamp(dust_load * 1.18, 0.0, 1.0));
-        color += mie_color * aerosol_load * amount
-            * (0.010 + phase_m * (0.012 + horizon * 0.038));
+            let asymmetry = mix(0.69, 0.82,
+                clamp(humid_load * 0.72 + dust_load * 0.35, 0.0, 1.0));
+            let phase_m = min(mie_phase(cosine, asymmetry) * 0.012, 0.72);
+            let neutral_mie = mix(
+                vec3<f32>(0.72, 0.80, 0.91),
+                vec3<f32>(0.90, 0.91, 0.92),
+                humid_load,
+            );
+            let mie_color = mix(neutral_mie, vec3<f32>(1.00, 0.54, 0.19),
+                clamp(dust_load * 1.18, 0.0, 1.0));
+            color += mie_color * aerosol_load * amount
+                * (0.010 + phase_m * (0.012 + horizon * 0.038));
 
-        let mineral_extinction = clamp(
-            dust_load * (0.32 + 0.68 * horizon), 0.0, 0.88);
-        color *= mix(vec3<f32>(1.0),
-            vec3<f32>(1.0, 0.62, 0.24), mineral_extinction);
-        let luminance = dot(color, vec3<f32>(0.2126, 0.7152, 0.0722));
-        color = mix(color, vec3<f32>(1.05, 1.00, 0.91) * luminance,
-            pollution_load * (0.46 + horizon * 0.30));
-        color *= 1.0 - pollution_load * (0.08 + horizon * 0.12);
+            let mineral_extinction = clamp(
+                dust_load * (0.32 + 0.68 * horizon), 0.0, 0.88);
+            color *= mix(vec3<f32>(1.0),
+                vec3<f32>(1.0, 0.62, 0.24), mineral_extinction);
+            let luminance = dot(color, vec3<f32>(0.2126, 0.7152, 0.0722));
+            color = mix(color, vec3<f32>(1.05, 1.00, 0.91) * luminance,
+                pollution_load * (0.46 + horizon * 0.30));
+            color *= 1.0 - pollution_load * (0.08 + horizon * 0.12);
 
-        let horizon_spectrum = solar_transmittance(
-            observer_solar_alt, observer_alt);
-        let spectrum_peak = max(horizon_spectrum.r,
-            max(horizon_spectrum.g, horizon_spectrum.b));
-        let spectral_color = horizon_spectrum / max(spectrum_peak, 0.025);
-        let warm_spectrum = mix(spectral_color,
-            vec3<f32>(1.0, 0.24, 0.045), dust_load * 0.62);
-        let spread = clamp(dust_load * 0.92 + humid_load * 0.48
-            + pollution_load * 0.34 + visibility_haze * 0.22, 0.0, 1.0);
-        // Twilight warmth follows the atmospheric horizon and changes
-        // gradually across the solar hemisphere without a radial hotspot.
-        let solar_hemisphere = 0.38 + 0.62 * pow(max(cosine, 0.0), 2.0);
-        color += warm_spectrum * lookup.b * observer_twilight * horizon
-            * solar_hemisphere * (0.20 + spread * 0.34);
+            let horizon_spectrum = solar_transmittance(
+                observer_solar_alt, observer_alt);
+            let spectrum_peak = max(horizon_spectrum.r,
+                max(horizon_spectrum.g, horizon_spectrum.b));
+            let spectral_color = horizon_spectrum / max(spectrum_peak, 0.025);
+            let warm_spectrum = mix(spectral_color,
+                vec3<f32>(1.0, 0.24, 0.045), dust_load * 0.62);
+            let spread = clamp(dust_load * 0.92 + humid_load * 0.48
+                + pollution_load * 0.34 + visibility_haze * 0.22, 0.0, 1.0);
+            // Twilight warmth follows the atmospheric horizon and changes
+            // gradually across the solar hemisphere without a radial hotspot.
+            let solar_hemisphere = 0.38 + 0.62 * pow(max(cosine, 0.0), 2.0);
+            color += warm_spectrum * lookup.b * observer_twilight * horizon
+                * solar_hemisphere * (0.20 + spread * 0.34);
 
-        let overcast_light = vec3<f32>(0.30, 0.33, 0.36)
-            * amount * (0.44 + 0.34 * max(observer_solar_alt, 0.0));
-        color = mix(color, overcast_light, overcast * 0.88);
-        color *= 1.0 - cloudiness * local_weather_fade * 0.08;
+            let overcast_light = vec3<f32>(0.30, 0.33, 0.36)
+                * amount * (0.44 + 0.34 * max(observer_solar_alt, 0.0));
+            color = mix(color, overcast_light, overcast * 0.88);
+            color *= 1.0 - cloudiness * local_weather_fade * 0.08;
+        }
     }
 
-    // Close to the surface, use the fitted radiative-transfer all-sky
-    // distribution as the clear-air solution. The shell approximation above
-    // remains for aircraft/orbit views where a surface sky dome is not
-    // geometrically valid.
-    let surface_altitude_weight =
-        1.0 - smoothstep(8000.0, 24000.0, observer_alt);
-    let above_geometric_horizon = smoothstep(
-        -0.06, -0.015, dot(rd, observer_up));
-    let sky_elevation_sine = max(dot(rd, observer_up), 0.0);
-    let lower_atmosphere_weight =
-        1.0 - smoothstep(0.12, 0.58, sky_elevation_sine);
-    // Below sunset, direct warm radiance survives mainly on the solar
-    // side. The opposite and upper sky stay on the spherical Rayleigh
-    // solution instead of inheriting a global brown/violet tint.
-    let twilight_solar_side = 0.08 + 0.92
-        * smoothstep(-0.35, 0.55, dot(rd, sun_dir));
-    let directional_weight = select(
-        twilight_solar_side, 1.0, observer_solar_alt >= 0.0);
-    let surface_sky_weight = surface_altitude_weight
-        * above_geometric_horizon * lower_atmosphere_weight
-        * directional_weight * (1.0 - overcast * 0.82);
-    if surface_sky_weight > 0.001 {
-        var surface_sky = fitted_clear_sky(rd, observer_up, sun_dir);
-        let surface_luminance = dot(
-            surface_sky, vec3<f32>(0.2126, 0.7152, 0.0722));
-        let pollution_neutral = vec3<f32>(1.03, 1.0, 0.93)
-            * surface_luminance;
-        surface_sky = mix(
-            surface_sky,
-            pollution_neutral,
-            pollution_load * (0.42 + lower_atmosphere_weight * 0.26),
-        );
-        surface_sky *= 1.0 - pollution_load * 0.10;
-        color = mix(color, surface_sky, surface_sky_weight);
+    if painterly_weight > 0.001 {
+        let dome = painterly_sky_dome(rd, observer_up, sun_dir);
+        color = mix(color, dome, painterly_weight);
     }
 
     // Discs remain outside the atmosphere intersection so orbit can see them.
@@ -2191,10 +2520,32 @@ fn atmosphere_at_depth(in: VsOut, d: f32) -> vec4<f32> {
             * darkness * aerosol_column;
         let sun_mu = dot(rd, sun_dir);
         let pixel_angle = 2.0 * g.viewport.z / max(g.viewport.y, 1.0);
+        // Orbital solar corona above 12 km; low-altitude glow is owned by `painterly_sky_dome`.
+        let sun_above = smoothstep(-0.035, 0.035, solar_alt);
+        if sun_mu > 0.0 && sun_above > 0.0 && painterly_weight < 0.999 {
+            let sun_ang = acos(clamp(sun_mu, -1.0, 1.0));
+            let daylight = smoothstep(0.02, 0.34, max(solar_alt, 0.0));
+            let corona_tint = mix(vec3<f32>(1.85, 0.96, 0.46), vec3<f32>(1.45, 1.32, 1.08), daylight);
+            let wide_glare = 0.11 * pow(sun_mu, 6.0) + 0.24 * pow(sun_mu, 26.0);
+            let tight_corona = 1.35 * exp(-sun_ang / 0.022) + 0.24 * exp(-sun_ang / 0.080);
+            let clear_sky = 1.0 - overcast * 0.78;
+            color += corona_tint * (wide_glare + tight_corona) * air * sun_above * clear_sky
+                * (1.28 - 0.30 * daylight) * (1.0 - painterly_weight);
+        }
         if sun_mu > cos(0.00465 * 4.0 + pixel_angle) {
-            let sun_radius = 0.00465 * celestial_size_scale(
+            let orbital_radius = 0.00465 * celestial_size_scale(
                 solar_alt, observer_alt, r_ground);
-            let sun_disc = celestial_disc_edge(rd, sun_dir, sun_radius, pixel_angle);
+            // At surface altitudes keep the solar disc compact and bounded so
+            // low sunrise/sunset skies preserve peach-gold gradients through bloom.
+            let sun_radius = mix(orbital_radius, 0.0068, painterly_weight);
+            let sun_disc = celestial_screen_disc(
+                in.ndc,
+                sun_dir,
+                sun_radius,
+                pixel_angle,
+                g.view_proj,
+                g.viewport.xy,
+            ).edge;
             // The camera's local weather must not describe an entire remote
             // orbital limb. Above that weather column use the clear baseline.
             let aod = mix(0.08, clamp(g.surface.z, 0.0, 2.0), local_weather_fade);
@@ -2203,19 +2554,27 @@ fn atmosphere_at_depth(in: VsOut, d: f32) -> vec4<f32> {
                 vec3<f32>(angstrom)) * aod * (1.0 + humidity * humidity * 0.4 * local_weather_fade);
             let direct_sun = solar_disc_transmittance(observer_alt,
                 dot(rd, observer_up), r_ground, aerosol_spectrum);
-            color += direct_sun * sun_disc * 64.0;
+            color += direct_sun * sun_disc * mix(64.0, 13.0, painterly_weight);
         }
 
         let moon_mu = dot(rd, moon_dir);
         if moon_mu > cos(0.00452 * 4.0 + pixel_angle) {
             let moon_radius = 0.00452 * celestial_size_scale(
                 dot(observer_up, moon_dir), observer_alt, r_ground);
-            let edge = celestial_disc_edge(rd, moon_dir, moon_radius, pixel_angle);
-            // Reconstruct the visible unit-sphere normal from the angular
-            // offset. Sun illumination then draws the crescent/terminator
-            // with the correct orientation for this date.
-            let tangent = (rd - moon_dir * moon_mu) / sin(moon_radius);
-            let radial_sq = dot(tangent, tangent);
+            let moon_sample = celestial_screen_disc(
+                in.ndc,
+                moon_dir,
+                moon_radius,
+                pixel_angle,
+                g.view_proj,
+                g.viewport.xy,
+            );
+            let edge = moon_sample.edge;
+            // Reconstruct the visible unit-sphere normal from the undistorted
+            // isotropic screen-space offset. Sun illumination then draws the
+            // circular crescent/terminator with the exact orientation for this date.
+            let tangent = celestial_screen_tangent(moon_dir, moon_sample.disc_uv, g.view_proj);
+            let radial_sq = min(dot(tangent, tangent), 1.0);
             let face_normal = normalize(tangent
                 - moon_dir * sqrt(max(1.0 - radial_sq, 0.0)));
             let lunar_light = smoothstep(-0.025, 0.025, dot(face_normal, sun_dir));
@@ -2236,11 +2595,14 @@ fn atmosphere_at_depth(in: VsOut, d: f32) -> vec4<f32> {
 
         color = transient_sky_effects(color, rd, sun_dir, observer_up, solar_alt, air);
     }
+    // Overcast modulation for the surface sky dome is already handled cleanly in
+    // `LookDev` without muddy double-darkening; retain only orbital attenuation.
+    let orbital_overcast = overcast * 0.72 * (1.0 - painterly_weight);
     color = mix(
         color,
         color * 0.30 + vec3<f32>(0.022, 0.027, 0.033)
             * (0.35 + 0.65 * max(observer_solar_alt, 0.0)),
-        overcast * 0.72,
+        orbital_overcast,
     );
     // Diffuse in-cloud discharge lifts the nearby storm sky while the narrow
     // channel remains a strongly HDR source after tone mapping.

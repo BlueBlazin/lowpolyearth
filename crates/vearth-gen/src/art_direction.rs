@@ -22,9 +22,8 @@ pub fn imagery_surface(material: u8, observed: Rgb, regional: Rgb, detail: f32) 
     let (source_value_weight, value_radius, source_chroma_weight, chroma_radius) = match material {
         material::GRASS | material::WETLAND => (0.58, 95.0, 0.28, 45.0),
         material::SOIL => (0.62, 110.0, 0.50, 65.0),
-        material::ROCK | material::SAND | material::VOLCANIC | material::SEABED => {
-            (0.72, 135.0, 0.60, 75.0)
-        }
+        material::SAND => (0.36, 55.0, 0.36, 48.0),
+        material::ROCK | material::VOLCANIC | material::SEABED => (0.72, 135.0, 0.60, 75.0),
         material::SNOW | material::SALT | material::ICE => (0.35, 60.0, 0.30, 35.0),
         material::ASPHALT | material::PAVED | material::RAIL | material::PATH => {
             (0.44, 75.0, 0.25, 35.0)
@@ -39,8 +38,13 @@ pub fn imagery_surface(material: u8, observed: Rgb, regional: Rgb, detail: f32) 
     // An aerial photograph already contains lighting. Bound its contribution
     // around the local material value so dark photographic shadows do not
     // become black albedo that receives a second shadow in the renderer.
-    let value =
-        anchor_value + soft_bound(source_value - anchor_value, value_radius) * source_value_weight;
+    // On bright sand, also lift very dark 1.85 km satellite pixels (shadowed
+    // dune troughs or adjacent hamada rock) without disturbing volcanic black sand.
+    let mut delta_value = source_value - anchor_value;
+    if material == material::SAND && anchor_value > 110.0 && delta_value < 0.0 {
+        delta_value *= 0.45;
+    }
+    let value = anchor_value + soft_bound(delta_value, value_radius) * source_value_weight;
     let styled: Rgb = std::array::from_fn(|channel| {
         let local_chroma = observed[channel] - source_value;
         let family_chroma = regional[channel] - anchor_value;
@@ -79,7 +83,8 @@ pub fn landscape_surface(material: u8, color: Rgb, variation: [f32; 2], detail: 
     let (hue_delta, value_amount) = match material {
         material::GRASS | material::WETLAND => ([15.0, 0.5, -15.0], 9.0),
         material::SOIL => ([8.0, -1.0, -6.0], 6.0),
-        material::ROCK | material::SAND | material::SEABED => ([8.0, -0.5, -7.0], 7.0),
+        material::SAND => ([5.0, -0.3, -4.5], 4.5),
+        material::ROCK | material::SEABED => ([8.0, -0.5, -7.0], 7.0),
         material::VOLCANIC => ([3.0, -0.5, -2.0], 4.0),
         _ => return color,
     };

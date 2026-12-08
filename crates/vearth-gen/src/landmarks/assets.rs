@@ -210,6 +210,7 @@ fn parse_level(section: &[u8]) -> Result<Level, String> {
     if cursor.offset != section.len() {
         return Err("trailing landmark data".into());
     }
+    separate_coplanar_roof_faces(&mut mesh, &mut normals, low, high);
     let mut bins = vec![Vec::new(); GRID * GRID];
     let scale = Vec2::splat(GRID as f32) / (high - low).xz().max(Vec2::splat(0.01));
     for (index, ids) in mesh.indices.chunks_exact(3).enumerate() {
@@ -238,6 +239,231 @@ fn parse_level(section: &[u8]) -> Result<Level, String> {
         high,
         bins,
     })
+}
+
+/// Priority tier for resolving coplanar overlapping upward-facing landmark
+/// faces (`dy <= 0.055 m`) that have different materials or colours. Higher
+/// tiers stay on top (e.g. slate/metal roofs above limestone box tops).
+fn landmark_coplanar_tier(material: u8) -> u8 {
+    use crate::material;
+    match material {
+        material::ROOF
+        | material::TILE_ROOF
+        | material::SLATE_ROOF
+        | material::METAL_ROOF
+        | material::SHINGLE_ROOF
+        | material::FLAT_ROOF
+        | material::THATCH_ROOF
+        | material::SCULPTURE_METAL
+        | material::LANDMARK_LIGHT
+        | material::LANDMARK_SPARKLE
+        | material::CITY_LIGHT => 4,
+        material::WINDOW | material::STEEL | material::LIT_WINDOW => 3,
+        material::ASPHALT
+        | material::PAVED
+        | material::RAIL
+        | material::PATH
+        | material::CONCRETE_PATH
+        | material::BRICK_PAVING
+        | material::STONE_PAVING
+        | material::GRAVEL_PATH
+        | material::COBBLESTONE
+        | material::STONE_SLAB => 2,
+        material::WALL
+        | material::MARBLE
+        | material::BRICK_WALL
+        | material::STONE_WALL
+        | material::PLASTER_WALL
+        | material::TIMBER_WALL
+        | material::PANEL_WALL
+        | material::SIDING_WALL
+        | material::NAMAKO_WALL
+        | material::WEATHERED_LIMESTONE
+        | material::VEINED_MARBLE
+        | material::EARTHEN_PLASTER => 1,
+        _ => 0,
+    }
+}
+
+/// Deterministically separates coplanar overlapping upward-facing landmark
+/// triangles (roofs, terraces, courtyard slabs) that have different materials
+/// or colours so they never z-fight or collapse under `1/64`-grid packing.
+///
+/// Offset triangles receive fresh duplicated vertices so adjacent walls sharing
+/// the original vertices remain watertight, and all displaced coordinates stay
+/// clamped within `[low, high]` so activation bounding boxes never grow.
+fn separate_coplanar_roof_faces(
+    mesh: &mut MeshBuffers,
+    normals: &mut Vec<[f32; 3]>,
+    low: Vec3,
+    high: Vec3,
+) {
+    // 0.09 m survives L18 (~0.019 m), L17 (~0.038 m), and L16 (~0.076 m) q64
+    // vertex quantization without visibly shifting architectural rooflines.
+    const LAYER_SEPARATION_M: f32 = 0.09;
+    const PLANE_TOL_M: f32 = 0.055;
+    const OVERLAP_TOL_M: f32 = 0.02;
+
+    struct FaceInfo {
+        tri_idx: usize,
+        normal: Vec3,
+        plane_d: f32,
+        min: Vec3,
+        max: Vec3,
+        area: f32,
+        key: (u8, [u8; 3]),
+    }
+
+    let mut buckets: HashMap<(i8, i8, i8), Vec<FaceInfo>> = HashMap::new();
+    for (tri_idx, ids) in mesh.indices.chunks_exact(3).enumerate() {
+        let p0 = Vec3::from_array(mesh.vertices[ids[0] as usize].pos);
+        let p1 = Vec3::from_array(mesh.vertices[ids[1] as usize].pos);
+        let p2 = Vec3::from_array(mesh.vertices[ids[2] as usize].pos);
+        let cross = (p1 - p0).cross(p2 - p0);
+        let len = cross.length();
+        if len < 1.0e-4 {
+            continue;
+        }
+        let normal = cross / len;
+        if normal.y <= 0.25 {
+            continue;
+        }
+        let first = mesh.vertices[ids[0] as usize];
+        let material = ((first.face_ao >> 5) & 255) as u8;
+        let color = [first.rgba[0], first.rgba[1], first.rgba[2]];
+        let nb = (
+            (normal.x * 8.0).round() as i8,
+            (normal.y * 8.0).round() as i8,
+            (normal.z * 8.0).round() as i8,
+        );
+        let min = p0.min(p1).min(p2);
+        let max = p0.max(p1).max(p2);
+        let plane_d = normal.dot((p0 + p1 + p2) * (1.0 / 3.0));
+        buckets.entry(nb).or_default().push(FaceInfo {
+            tri_idx,
+            normal,
+            plane_d,
+            min,
+            max,
+            area: 0.5 * len,
+            key: (material, color),
+        });
+    }
+
+    let mut tri_offsets: Vec<(usize, Vec3)> = Vec::new();
+    for faces in buckets.values_mut() {
+        if faces.len() < 2 {
+            continue;
+        }
+        faces.sort_by(|a, b| a.plane_d.total_cmp(&b.plane_d));
+
+        // Partition into contiguous plane-offset clusters separated by > PLANE_TOL_M.
+        let mut start = 0usize;
+        while start < faces.len() {
+            let mut end = start + 1;
+            let mut cluster_max_d = faces[start].plane_d;
+            while end < faces.len() && faces[end].plane_d - cluster_max_d <= PLANE_TOL_M {
+                cluster_max_d = cluster_max_d.max(faces[end].plane_d);
+                end += 1;
+            }
+            let cluster = &faces[start..end];
+            start = end;
+            if cluster.len() < 2 {
+                continue;
+            }
+
+            // Detect which distinct (material, color) keys actually overlap another key
+            // in this plane cluster.
+            let mut area_by_key: HashMap<(u8, [u8; 3]), f32> = HashMap::new();
+            let mut min_y = f32::INFINITY;
+            let mut avg_n = Vec3::ZERO;
+            for f in cluster {
+                *area_by_key.entry(f.key).or_insert(0.0) += f.area;
+                min_y = min_y.min(f.min.y);
+                avg_n += f.normal * f.area;
+            }
+            if area_by_key.len() < 2 {
+                continue;
+            }
+            let mut overlapping_keys: HashMap<(u8, [u8; 3]), bool> = HashMap::new();
+            for i in 0..cluster.len() {
+                let a = &cluster[i];
+                for b in &cluster[i + 1..] {
+                    if a.key == b.key || (b.plane_d - a.plane_d).abs() > PLANE_TOL_M {
+                        continue;
+                    }
+                    let ox = a.max.x.min(b.max.x) - a.min.x.max(b.min.x);
+                    let oz = a.max.z.min(b.max.z) - a.min.z.max(b.min.z);
+                    if ox > OVERLAP_TOL_M && oz > OVERLAP_TOL_M {
+                        overlapping_keys.insert(a.key, true);
+                        overlapping_keys.insert(b.key, true);
+                    }
+                }
+            }
+            if overlapping_keys.len() < 2 {
+                continue;
+            }
+
+            // Order competing surface keys from top-most (rank 0) to bottom-most:
+            // higher material tier first, then smaller cap area above larger base slab,
+            // then deterministic material/colour order.
+            let mut ranked_keys: Vec<(u8, [u8; 3])> = overlapping_keys.into_keys().collect();
+            ranked_keys.sort_by(|a, b| {
+                landmark_coplanar_tier(b.0)
+                    .cmp(&landmark_coplanar_tier(a.0))
+                    .then_with(|| {
+                        let area_a = area_by_key[a];
+                        let area_b = area_by_key[b];
+                        area_a.total_cmp(&area_b)
+                    })
+                    .then_with(|| b.0.cmp(&a.0))
+                    .then_with(|| b.1.cmp(&a.1))
+            });
+            let rank_map: HashMap<(u8, [u8; 3]), usize> = ranked_keys
+                .iter()
+                .enumerate()
+                .map(|(r, &k)| (k, r))
+                .collect();
+
+            let dir = avg_n.normalize_or(Vec3::Y);
+            let max_rank = ranked_keys.len() - 1;
+            let lift_up = min_y < low.y + 0.15;
+            for f in cluster {
+                let Some(&rank) = rank_map.get(&f.key) else {
+                    continue;
+                };
+                let delta = if lift_up {
+                    let up_steps = (max_rank - rank).min(4) as f32;
+                    if up_steps == 0.0 {
+                        continue;
+                    }
+                    dir * (up_steps * LAYER_SEPARATION_M)
+                } else {
+                    let down_steps = rank.min(4) as f32;
+                    if down_steps == 0.0 {
+                        continue;
+                    }
+                    -dir * (down_steps * LAYER_SEPARATION_M)
+                };
+                tri_offsets.push((f.tri_idx, delta));
+            }
+        }
+    }
+
+    tri_offsets.sort_unstable_by_key(|(tri_idx, _)| *tri_idx);
+    for (tri_idx, delta) in tri_offsets {
+        let base_i = tri_idx * 3;
+        for slot in 0..3 {
+            let old_idx = mesh.indices[base_i + slot] as usize;
+            let mut v = mesh.vertices[old_idx];
+            let p = (Vec3::from_array(v.pos) + delta).clamp(low, high);
+            v.pos = p.to_array();
+            let new_idx = mesh.vertices.len() as u32;
+            mesh.vertices.push(v);
+            normals.push(normals[old_idx]);
+            mesh.indices[base_i + slot] = new_idx;
+        }
+    }
 }
 
 /// Published path of one level of a landmark in the browser build.
@@ -489,5 +715,48 @@ mod tests {
     fn malformed_asset_cannot_allocate_an_unbounded_decode() {
         assert!(parse(&u32::MAX.to_le_bytes()).is_err());
         assert!(parse(b"bad").is_err());
+    }
+
+    #[test]
+    fn palace_of_westminster_has_no_coplanar_overlapping_roof_faces() {
+        let asset = get("palace-of-westminster").unwrap();
+        let level = asset.level(0);
+        let mut roofs = Vec::new();
+        for ids in level.mesh.indices.chunks_exact(3) {
+            let p0 = Vec3::from_array(level.mesh.vertices[ids[0] as usize].pos);
+            let p1 = Vec3::from_array(level.mesh.vertices[ids[1] as usize].pos);
+            let p2 = Vec3::from_array(level.mesh.vertices[ids[2] as usize].pos);
+            let cross = (p1 - p0).cross(p2 - p0);
+            let len = cross.length();
+            if len < 1.0e-3 || cross.y / len <= 0.9 {
+                continue;
+            }
+            let first = level.mesh.vertices[ids[0] as usize];
+            let mat = ((first.face_ao >> 5) & 255) as u8;
+            let rgb = [first.rgba[0], first.rgba[1], first.rgba[2]];
+            let min = p0.min(p1).min(p2);
+            let max = p0.max(p1).max(p2);
+            roofs.push(((p0.y + p1.y + p2.y) / 3.0, min, max, (mat, rgb)));
+        }
+        for i in 0..roofs.len() {
+            for j in (i + 1)..roofs.len() {
+                if roofs[i].3 == roofs[j].3 {
+                    continue;
+                }
+                if (roofs[i].0 - roofs[j].0).abs() >= 0.055 {
+                    continue;
+                }
+                let ox = roofs[i].2.x.min(roofs[j].2.x) - roofs[i].1.x.max(roofs[j].1.x);
+                let oz = roofs[i].2.z.min(roofs[j].2.z) - roofs[i].1.z.max(roofs[j].1.z);
+                assert!(
+                    !(ox > 0.2 && oz > 0.2),
+                    "coplanar roof overlap remained at y=({:.3},{:.3}) ox={ox:.2} oz={oz:.2} mats=({:?},{:?})",
+                    roofs[i].0,
+                    roofs[j].0,
+                    roofs[i].3,
+                    roofs[j].3,
+                );
+            }
+        }
     }
 }

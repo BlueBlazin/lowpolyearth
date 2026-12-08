@@ -742,10 +742,10 @@ fn parse_screenshot_args() -> Option<vearth_app::screenshot::Args> {
     let explicit_size = argv.iter().position(|a| a == "--size");
     if let Some(i) = explicit_size
         && let Some((w, h)) = argv.get(i + 1).and_then(|s| s.split_once('x'))
-        && let (Ok(w), Ok(h)) = (w.parse(), h.parse())
+        && let (Ok(_w), Ok(_h)) = (w.parse::<u32>(), h.parse::<u32>())
     {
-        args.width = w;
-        args.height = h;
+        args.width = vearth_app::gfx::ENGINE_RENDER_WIDTH;
+        args.height = vearth_app::gfx::ENGINE_RENDER_HEIGHT;
     }
     if let Some(index) = argv.iter().position(|a| a == "--photo-quality") {
         if explicit_size.is_some() {
@@ -754,7 +754,7 @@ fn parse_screenshot_args() -> Option<vearth_app::screenshot::Args> {
         }
         let quality = argv
             .get(index + 1)
-            .ok_or_else(|| "--photo-quality expects 1024|2k|4k|8k".to_string())
+            .ok_or_else(|| "--photo-quality expects 1080p".to_string())
             .and_then(|value| vearth_app::capture::PhotoResolution::parse(value))
             .unwrap_or_else(|error| {
                 eprintln!("{error}");
@@ -990,15 +990,17 @@ fn parse_capture_trace_args(argv: &[String]) -> Option<Result<CaptureTraceArgs, 
             let (width, height) = size
                 .split_once('x')
                 .ok_or_else(|| "--size expects WIDTHxHEIGHT".to_string())?;
-            base.width = width
+            let parsed_w = width
                 .parse::<u32>()
                 .map_err(|_| "--size expects WIDTHxHEIGHT".to_string())?;
-            base.height = height
+            let parsed_h = height
                 .parse::<u32>()
                 .map_err(|_| "--size expects WIDTHxHEIGHT".to_string())?;
-            if base.width == 0 || base.height == 0 {
+            if parsed_w == 0 || parsed_h == 0 {
                 return Err("--size dimensions must be greater than zero".into());
             }
+            base.width = vearth_app::gfx::ENGINE_RENDER_WIDTH;
+            base.height = vearth_app::gfx::ENGINE_RENDER_HEIGHT;
         }
         if time_span_seconds != 0.0
             && !matches!(base.solar_start, vearth_app::solar::SolarStart::At(_))
@@ -1341,6 +1343,9 @@ fn run_capture_trace(options: CaptureTraceArgs) -> Result<(), String> {
         vearth_app::capture::CinematicCaptureSession::new(surface_month, options.base.post_process)
             .map_err(|error| format!("could not initialize cinematic renderer: {error}"))?;
     session.set_samples_per_frame(options.samples_per_frame);
+    if options.ground_clearance_m.is_none() {
+        session.lock_lod_for_poses(&poses);
+    }
     for (output_index, pose) in poses.into_iter().enumerate() {
         let mut args = options.base.clone();
         args.lat_deg = pose.lat_deg;

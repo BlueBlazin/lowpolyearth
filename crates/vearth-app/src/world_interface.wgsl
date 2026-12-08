@@ -14,6 +14,7 @@ struct WorldVsOut {
     @location(6) @interpolate(flat) face_mat: u32,
     @location(7) construction_height: f32,
     @location(8) terrain_weights: vec4<WorldScalar>,
+    @location(9) terrain_subweights: vec4<WorldScalar>,
 };
 
 fn world_surface_output(source: VsOut) -> WorldVsOut {
@@ -26,8 +27,9 @@ fn world_surface_output(source: VsOut) -> WorldVsOut {
     out.sample_pitch_m = source.sample_pitch_m;
     out.local_pos = source.local_pos;
     out.face_mat = source.face_mat;
-    out.construction_height = source.construction_height;
+    out.construction_height = source.height_emissive.x;
     out.terrain_weights = vec4<WorldScalar>(source.terrain_weights);
+    out.terrain_subweights = vec4<WorldScalar>(source.terrain_subweights);
     return out;
 }
 
@@ -58,14 +60,14 @@ fn fs_world_opaque(in: WorldVsOut) -> @location(0) vec4<f32> {
     surface.sample_pitch_m = in.sample_pitch_m;
     surface.local_pos = in.local_pos;
     surface.face_mat = in.face_mat;
-    surface.construction_height = in.construction_height;
+    surface.height_emissive = vec2<f32>(in.construction_height, 0.0);
     surface.terrain_weights = vec4<f32>(in.terrain_weights);
+    surface.terrain_subweights = vec4<f32>(in.terrain_subweights);
     // The ordinary world vertex path supplies these constants. Stable opaque
     // chunks cannot enter the screen-door or tree transition fragment paths.
     surface.fade = 1.0;
-    surface.emissive = 0.0;
     surface.vehicle_uv = vec2<f32>(0.0);
     surface.tree_transition = 0.0;
     surface.tree_lod_alpha = 1.0;
-    return shade_surface(surface, vec2<f32>(0.0), vec2<f32>(0.0));
+    return shade_surface(surface, vec2<f32>(0.0), vec2<f32>(0.0), vec4<f32>(0.72, 0.5, 0.0, 1.0));
 }

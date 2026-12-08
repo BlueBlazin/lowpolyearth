@@ -20,13 +20,22 @@ struct WaterPlane {
     points: [DVec3; 3],
     polygon: Vec<DVec2>,
     depth: f64,
+    bed_depths: [f64; 3],
     ocean: bool,
 }
 impl WaterPlane {
+    fn bed_depth(&self, p: DVec2) -> f64 {
+        if !self.ocean {
+            return self.depth;
+        }
+        let w = weights(self.points, p);
+        (0..3).map(|i| w[i] * self.bed_depths[i]).sum()
+    }
     fn height(&self, p: DVec2) -> f64 {
-        height(self.points, p) - self.depth
+        height(self.points, p) - self.bed_depth(p)
     }
 }
+
 struct Shore {
     a: DVec2,
     b: DVec2,
@@ -435,6 +444,9 @@ fn natural_bank(vertex: SurfaceVertex) -> bool {
             | material::ROCK
             | material::SEABED
             | material::SOIL
+            | material::SALT
+            | material::ICE
+            | material::SNOW
             | material::VOLCANIC
             | material::WETLAND
     )
@@ -464,18 +476,47 @@ fn emit_bank(
     water_height: [f64; 2],
     scale_y: f64,
     ocean: bool,
+    seamless_beach: bool,
 ) {
+    if seamless_beach {
+        // Watertight seamless skirt for gentle/sandy ocean shorelines: keep
+        // original smooth upward vertex normals and un-darkened sand colors so
+        // tiny sub-decimetre polygon-clip transitions never open cracks or
+        // paint dark vertical stripes.
+        let quad = [top[0], top[1], bottom[1], bottom[0]];
+        for indices in [[0, 1, 2], [0, 2, 3]] {
+            let first = mesh.vertices.len() as u32;
+            for i in indices {
+                mesh.vertices.push(quad[i]);
+            }
+            mesh.indices.extend([first, first + 1, first + 2]);
+        }
+        return;
+    }
     if !top.into_iter().all(natural_bank) {
         emit_bank_quad(mesh, [top[0], top[1], bottom[1], bottom[0]]);
         return;
     }
-    let upper_m = if ocean { 0.65 } else { 0.35 };
+    let upper_m = if ocean { 0.85 } else { 0.45 };
     let shade = |mut vertex: SurfaceVertex, i: usize| {
         let relative_m = (f64::from(vertex.pos[1]) - water_height[i]) * scale_y;
         let t = ((relative_m + 0.15) / (upper_m + 0.15)).clamp(0.0, 1.0);
-        let tint = 0.76 + 0.24 * t * t * (3.0 - 2.0 * t);
-        for channel in &mut vertex.rgba[..3] {
-            *channel = (f64::from(*channel) * tint).round() as u8;
+        let mat = ((vertex.face_ao >> 5) & 255) as u8;
+        let (floor, span) = match mat {
+            crate::material::ICE | crate::material::SNOW => {
+                ([0.88, 0.94, 0.99], [0.12, 0.06, 0.01])
+            }
+            crate::material::SALT => ([0.84; 3], [0.16; 3]),
+            crate::material::SAND | crate::material::SEABED if ocean => {
+                ([0.80, 0.78, 0.75], [0.20, 0.22, 0.25])
+            }
+            _ if ocean => ([0.74; 3], [0.26; 3]),
+            _ => ([0.52; 3], [0.48; 3]),
+        };
+        let smooth = t * t * (3.0 - 2.0 * t);
+        for (ch, channel) in vertex.rgba[..3].iter_mut().enumerate() {
+            let tint = floor[ch] + span[ch] * smooth;
+            *channel = (f64::from(*channel) * tint).round().clamp(0.0, 255.0) as u8;
         }
         vertex
     };
@@ -756,18 +797,21 @@ fn carve_with_query<const UNIT_BIN: bool>(
     water: &[WaterTriangle],
     heightfield_columns: &mut [u32; N],
 ) -> Option<Conditioned> {
-    let water: Vec<_> = water
+    let mut water: Vec<_> = water
         .iter()
         .filter_map(|triangle| {
             let points = triangle
                 .vertices
                 .map(|p| DVec3::from_array(p.map(f64::from)));
             let polygon = canonical(points.map(xz).to_vec());
+            let ocean = triangle.kind.is_ocean();
+            let depth = if ocean { 0.03 } else { 1.2 } / frame.grid_scale.y;
             (polygon.len() >= 3).then_some(WaterPlane {
                 points,
                 polygon,
-                depth: if triangle.kind.is_ocean() { 0.05 } else { 1.2 } / frame.grid_scale.y,
-                ocean: triangle.kind.is_ocean(),
+                depth,
+                bed_depths: [depth; 3],
+                ocean,
             })
         })
         .collect();
@@ -776,8 +820,58 @@ fn carve_with_query<const UNIT_BIN: bool>(
         let (lo, hi) = bounds(plane.polygon.iter().copied());
         buckets.insert(i, lo, hi);
     }
-    // Existing bathymetry needs no subdivision. This cheap overlap proof
-    // avoids shoreline arrangement and preserves its original vertex payloads.
+    // Existing deep bathymetry needs no subdivision. This cheap overlap proof
+    // avoids shoreline arrangement and preserves original vertex payloads.
+    let max_ocean_depth = 1.5 / frame.grid_scale.y;
+    let may_need_carve = source.indices.chunks_exact(3).any(|ids| {
+        let points = [0, 1, 2].map(|i| vec(source.vertices[ids[i] as usize]));
+        let polygon = canonical(points.map(xz).to_vec());
+        if polygon.len() < 3 {
+            return false;
+        }
+        let (lo, hi) = bounds(polygon.iter().copied());
+        buckets
+            .terrain_polygon_candidates::<UNIT_BIN>(points, lo, hi)
+            .iter()
+            .copied()
+            .any(|id| {
+                let plane = &water[id];
+                let min_bed = |p: DVec2| {
+                    if plane.ocean {
+                        height(plane.points, p) - max_ocean_depth
+                    } else {
+                        plane.height(p)
+                    }
+                };
+                if points.iter().all(|&p| p.y <= min_bed(xz(p)) + 1e-10) {
+                    return false;
+                }
+                intersection(&polygon, &plane.polygon)
+                    .iter()
+                    .any(|&p| height(points, p) > min_bed(p) + 1e-10)
+            })
+    });
+    if !may_need_carve {
+        return None;
+    }
+    let source_edges = Perimeter::new(perimeter(source));
+    let shores = shorelines(&water, &buckets, &source_edges);
+    let mut shore_buckets = Buckets::new();
+    for (i, shore) in shores.iter().enumerate() {
+        shore_buckets.insert(i, shore.a.min(shore.b), shore.a.max(shore.b));
+    }
+    // Ocean seabed slopes are shaped seam-free on the shared corner lattice by
+    // `condition_coastal_elevation`. Keep ocean carving to a tiny uniform 4 mm
+    // clearance across all chunks so adjacent chunks never jump depth across a
+    // chunk border when one chunk contains the shoreline and its offshore
+    // neighbor does not.
+    let ocean_clearance = 0.004 / frame.grid_scale.y;
+    for plane in &mut water {
+        if !plane.ocean {
+            continue;
+        }
+        plane.bed_depths = [ocean_clearance; 3];
+    }
     let needs_carve = source.indices.chunks_exact(3).any(|ids| {
         let points = [0, 1, 2].map(|i| vec(source.vertices[ids[i] as usize]));
         let polygon = canonical(points.map(xz).to_vec());
@@ -801,12 +895,6 @@ fn carve_with_query<const UNIT_BIN: bool>(
     });
     if !needs_carve {
         return None;
-    }
-    let source_edges = Perimeter::new(perimeter(source));
-    let shores = shorelines(&water, &buckets, &source_edges);
-    let mut shore_buckets = Buckets::new();
-    for (i, shore) in shores.iter().enumerate() {
-        shore_buckets.insert(i, shore.a.min(shore.b), shore.a.max(shore.b));
     }
     let mut mesh = MeshBuffers::default();
     let mut bank_seen = HashSet::new();
@@ -884,13 +972,25 @@ fn carve_with_query<const UNIT_BIN: bool>(
                 continue;
             }
             if original.into_iter().all(natural_bank) {
+                let step_m = ((f64::from(top[0].pos[1]) - f64::from(bottom[0].pos[1]))
+                    .max(f64::from(top[1].pos[1]) - f64::from(bottom[1].pos[1])))
+                    * frame.grid_scale.y;
+                let is_sand = original
+                    .into_iter()
+                    .any(|v| ((v.face_ao >> 5) & 255) as u8 == crate::material::SAND);
+                // Keep every carved shoreline edge 100% watertight (never leave
+                // an un-stitched hole). Gentle/sandy ocean shores use a seamless
+                // smooth-normal skirt; steep sea cliffs (`> 1.2–1.5 m`) and
+                // engineered docks/quays keep crisp vertical banks.
+                let seamless_beach = plane.ocean && (step_m <= 1.2 || (is_sand && step_m <= 1.5));
                 emit_bank(
                     &mut mesh,
                     top,
                     bottom,
-                    [plane.height(a) + plane.depth, plane.height(b) + plane.depth],
+                    [height(plane.points, a), height(plane.points, b)],
                     frame.grid_scale.y,
                     plane.ocean,
+                    seamless_beach,
                 );
             } else {
                 emit_bank_quad(&mut mesh, [top[0], top[1], bottom[1], bottom[0]]);
@@ -926,8 +1026,15 @@ pub(super) fn append_skirts(mesh: &mut MeshBuffers, boundary: Vec<[SurfaceVertex
         if n.length_squared() < 1e-20 {
             continue;
         }
+        let encoded = encode_surface_normal(0, n.normalize().as_vec3().to_array());
         for v in &mut vertices {
-            v.face_ao = encode_surface_normal(v.face_ao, n.normalize().as_vec3().to_array());
+            // Preserve smooth natural terrain corner normals so exposed LOD
+            // skirts match the adjacent ground instead of lighting as cliffs.
+            if (v.face_ao & (vearth_core::mesh::SURFACE_NORMAL_FLAG | 7))
+                != (vearth_core::mesh::SURFACE_NORMAL_FLAG | vearth_core::mesh::TERRAIN_BLEND_FACE)
+            {
+                v.face_ao = (v.face_ao & 0x7fff) | (encoded & !0x7fff);
+            }
         }
         let first = mesh.vertices.len() as u32;
         mesh.vertices.extend(vertices);
@@ -1373,7 +1480,7 @@ mod tests {
         let bottom = [v(0.0, -1.0), v(10.0, 0.0)];
         for ocean in [false, true] {
             let mut mesh = MeshBuffers::default();
-            emit_bank(&mut mesh, top, bottom, [0.0, 1.0], 1.0, ocean);
+            emit_bank(&mut mesh, top, bottom, [0.0, 1.0], 1.0, ocean, false);
             assert!(mesh.indices.len() <= 18);
             let area: f64 = mesh
                 .indices
@@ -1384,8 +1491,9 @@ mod tests {
                 })
                 .sum();
             assert!((area - 70.0).abs() < 1e-5);
-            let upper = if ocean { 0.65 } else { 0.35 };
-            assert!(mesh.vertices.iter().any(|v| v.rgba[0] < 100));
+            let upper = if ocean { 0.85 } else { 0.45 };
+            let max_wet_red = if ocean { 78 } else { 55 };
+            assert!(mesh.vertices.iter().any(|v| v.rgba[0] <= max_wet_red));
             for vertex in &mesh.vertices {
                 assert_eq!(vertex.pos[2], 0.0);
                 assert_eq!(vertex.rgba[3], 255);
@@ -1399,13 +1507,11 @@ mod tests {
     }
 
     #[test]
-    fn managed_and_frozen_banks_keep_original_geometry_and_color() {
+    fn managed_banks_keep_original_geometry_and_color() {
         for material in [
             material::ASPHALT,
             material::PAVED,
             material::WALL,
-            material::SNOW,
-            material::ICE,
             material::FIELD_CROP,
         ] {
             let v = |x, y| SurfaceVertex {
@@ -1418,9 +1524,35 @@ mod tests {
             let mut expected = MeshBuffers::default();
             emit_bank_quad(&mut expected, [top[0], top[1], bottom[1], bottom[0]]);
             let mut actual = MeshBuffers::default();
-            emit_bank(&mut actual, top, bottom, [0.0; 2], 1.0, false);
+            emit_bank(&mut actual, top, bottom, [0.0; 2], 1.0, false, false);
             assert_eq!(actual.vertices, expected.vertices);
             assert_eq!(actual.indices, expected.indices);
+        }
+    }
+
+    #[test]
+    fn glacial_ice_and_snow_banks_use_bright_glacial_waterline_tint() {
+        for material in [material::ICE, material::SNOW] {
+            let v = |x, y| SurfaceVertex {
+                pos: [x, y, 0.0],
+                face_ao: 2 | (3 << 3) | (u32::from(material) << 5),
+                rgba: [200, 220, 240, 255],
+            };
+            let top = [v(0.0, 4.0), v(10.0, 4.0)];
+            let bottom = [v(0.0, -1.0), v(10.0, -1.0)];
+            let mut mesh = MeshBuffers::default();
+            emit_bank(&mut mesh, top, bottom, [0.0; 2], 1.0, false, false);
+            assert!(mesh.vertices.len() > 6, "glacial bank should subdivide");
+            for vertex in &mesh.vertices {
+                assert!(
+                    vertex.rgba[0] >= 175 && vertex.rgba[1] >= 205 && vertex.rgba[2] >= 235,
+                    "glacial calving wall must stay luminous: {:?}",
+                    vertex.rgba
+                );
+                if vertex.pos[1] >= 0.45 + 1e-6 {
+                    assert_eq!(vertex.rgba, [200, 220, 240, 255]);
+                }
+            }
         }
     }
 
@@ -1752,6 +1884,7 @@ mod tests {
                 points,
                 polygon: canonical(points.map(xz).to_vec()),
                 depth,
+                bed_depths: [depth; 3],
                 ocean,
             }
         })
@@ -2059,6 +2192,7 @@ mod tests {
                     points: triangle.map(|p| DVec3::new(p.x, 5.0, p.y)),
                     polygon: canonical(triangle.to_vec()),
                     depth: 1.2,
+                    bed_depths: [1.2; 3],
                     ocean: false,
                 })
                 .collect();
@@ -2183,10 +2317,12 @@ mod tests {
                         if reversed && i % 2 == 0 {
                             triangle.swap(0, 2);
                         }
+                        let depth = if i % 2 == 0 { 0.05 } else { 1.2 };
                         WaterPlane {
                             points: triangle.map(|p| DVec3::new(p.x, i as f64, p.y)),
                             polygon: canonical(triangle.to_vec()),
-                            depth: if i % 2 == 0 { 0.05 } else { 1.2 },
+                            depth,
+                            bed_depths: [depth; 3],
                             ocean: i % 2 == 0,
                         }
                     })
@@ -2560,6 +2696,65 @@ mod tests {
         assert!(
             render(&pack).complete,
             "semantically excluded water does not require valid surface geometry"
+        );
+    }
+
+    #[test]
+    fn ocean_carve_suppresses_shallow_beach_bank_walls_and_slopes_bed() {
+        let (frame, mut source) = fixture(17, 0.0);
+        // Gentle beach at +0.6 m meeting ocean on the west half (x < 16).
+        source.heights_m.fill(0.6);
+        let mut pack = FeaturePack::empty();
+        pack.water
+            .push(Water::ocean(vec![ring(&frame, -4.0, -4.0, 16.0, 36.0)]));
+        let water = water_surface::build(
+            &frame,
+            &source,
+            Some(&pack),
+            &|_, _| Some(0.0),
+            &|_, _, _, _, _| SurfaceAppearance {
+                material: material::WATER,
+                tint: [30, 140, 170],
+            },
+        );
+        let sand_app = [[SurfaceAppearance {
+            material: material::SAND,
+            tint: [224, 210, 178],
+        }; N]; N];
+        let conditioned =
+            terrain_surface::build_with_water(&frame, &source, &sand_app, &water.triangles);
+        // Verify interior beach shoreline stays watertight without darkened
+        // flat-faced horizontal retaining-wall normals.
+        for ids in conditioned.mesh.indices.chunks_exact(3) {
+            let verts = [0, 1, 2].map(|i| conditioned.mesh.vertices[ids[i] as usize]);
+            let p = verts.map(vec);
+            let n = (p[1] - p[0]).cross(p[2] - p[0]);
+            if n.y.abs() > 1e-10 {
+                continue;
+            }
+            let center = (p[0] + p[1] + p[2]) / 3.0;
+            if center.x > 0.1 && center.x < 31.9 && center.z > 0.1 && center.z < 31.9 {
+                for v in verts {
+                    let dec_n = vearth_core::mesh::decode_surface_normal(v.face_ao);
+                    assert!(
+                        dec_n.is_none_or(|n| n[1] > 0.5),
+                        "gentle sandy ocean shore skirt must preserve smooth upward normal, got {:?}",
+                        dec_n
+                    );
+                    assert_eq!(
+                        v.rgba[0], 224,
+                        "gentle sandy ocean shore skirt must not darken sand into a dark retaining strip"
+                    );
+                }
+            }
+        }
+        // Verify ocean bed clearance stays uniform and minimal right below 0.0 m
+        // across the carved ocean polygon (no deep abrupt step at chunk borders).
+        let near_shore = top(&conditioned.mesh, DVec2::new(15.5, 16.0)).unwrap();
+        let offshore = top(&conditioned.mesh, DVec2::new(6.0, 16.0)).unwrap();
+        assert!(
+            (offshore - near_shore).abs() < 0.02 / frame.grid_scale.y,
+            "uniform ocean safety clearance must stay seam-free across chunks: near={near_shore} offshore={offshore}"
         );
     }
 }

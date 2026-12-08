@@ -36,6 +36,8 @@ pub(crate) struct Corner {
     pub spacing_m: f64,
     /// Largest height change to a neighbouring corner, metres.
     pub altitude_step_m: f64,
+    /// Two-bit physical sub-biome (`0..=3`) within the corner's family.
+    pub subtype: u8,
 }
 
 /// Linear-light multiplier encoded as `round(128 * m)`; 128 is neutral.
@@ -178,20 +180,30 @@ fn evaluate(albedo: [f64; 3], family: Family, corner: &Corner) -> [f64; 3] {
                 albedo[i] * (1.0 + (tint[i] - 1.0) * dry.abs() * 0.80) * gain
             });
             // Steep turf breaks into outcrops before the rock family owns it.
-            let exposure = smoothstep(0.10, 0.42, steep);
+            // Gate grey stone outcrops off gentle/moderate slopes in lush humid
+            // climates (strong green dominance) so tropical/cloud-forest and
+            // fjord hillsides hold mossy green up to steep walls (`steep >= 0.36`).
+            let green_dominance =
+                ((albedo[1] - albedo[0].max(albedo[2])) / value.max(0.01)).clamp(0.0, 1.0);
+            let lush_humid = smoothstep(0.06, 0.24, green_dominance);
+            let exposure = smoothstep(0.14 + 0.22 * lush_humid, 0.44 + 0.22 * lush_humid, steep);
             let outcrop = smoothstep(
                 0.0,
                 0.08,
                 clump + meso * 0.7 - flow * 0.35 + exposure * 0.6 - 0.62,
             ) * exposure;
             let stone = (value * 1.25).clamp(0.035, 0.18);
-            let stone = [stone * 1.03, stone, stone * 0.94];
+            let dry_stone = [stone * 1.03, stone, stone * 0.94];
+            let mossy_stone = [stone * 0.84, stone * 1.04, stone * 0.78];
+            let stone = lerp3(dry_stone, mossy_stone, lush_humid * 0.75);
             clamp_albedo(std::array::from_fn(|i| {
-                c[i] + (stone[i] - c[i]) * outcrop * 0.6
+                c[i] + (stone[i] - c[i]) * outcrop * (0.60 - 0.22 * lush_humid)
             }))
         }
         Family::Rock | Family::Aggregate => {
             let rock = family == Family::Rock;
+            let warmth = ((albedo[0] - albedo[2]) / value.max(0.01)).clamp(0.0, 1.5);
+            let arid_warm = smoothstep(0.12, 0.42, warmth);
             let bedding = strata(albedo, value, corner, cliff, broad, meso, clump);
             // Staining runs down steep faces, strongest below member contacts.
             let run = 1.0
@@ -210,7 +222,7 @@ fn evaluate(albedo: [f64; 3], family: Family, corner: &Corner) -> [f64; 3] {
                 let hue = if bedding.hue > 0.0 {
                     [1.16, 1.0, 0.80]
                 } else {
-                    [0.90, 0.97, 1.08]
+                    lerp3([0.92, 0.97, 1.05], [0.98, 0.92, 0.84], arid_warm)
                 };
                 let hue_amount = (bedding.hue.abs() * 0.9).min(0.6);
                 let stain = lerp3([0.40, 0.40, 0.42], [1.02, 0.70, 0.46], iron);
@@ -219,21 +231,69 @@ fn evaluate(albedo: [f64; 3], family: Family, corner: &Corner) -> [f64; 3] {
                     let c = c * (1.0 + (stain[i] - 1.0) * streak * 0.85);
                     c * (1.0 + ([1.30, 1.28, 1.22][i] - 1.0) * bloom)
                 }))
-            } else {
-                // Bare ground: warm/pale soil and sand patches, darker fines in
-                // rills, fresh pale debris down chutes.
-                let gain =
-                    (tone * 0.40 + clump * 0.85 + bedding.tone * 0.35 * cliff - flow * 0.30).exp2();
+            } else if corner.subtype == 0 {
+                // Interior desert erg dune sand: silky, wind-sorted, luminous and
+                // uniform with zero rock bedding strata and zero dark runoff stain.
+                let gain = (tone * 0.065 + clump * 0.055 - flow * 0.025).exp2();
                 let hue = if moisture > 0.0 {
-                    [1.16, 0.99, 0.78]
+                    lerp3([1.06, 1.00, 0.93], [1.05, 1.00, 0.94], arid_warm)
                 } else {
-                    [0.90, 0.97, 1.08]
+                    lerp3([0.98, 0.99, 1.01], [1.02, 0.98, 0.94], arid_warm)
                 };
-                let hue_amount = (moisture.abs() * 0.80).min(0.70);
-                let stain = lerp3([0.62, 0.61, 0.62], [1.08, 0.84, 0.62], iron);
+                let hue_amount = (moisture.abs() * 0.09).min(0.075);
+                clamp_albedo(std::array::from_fn(|i| {
+                    albedo[i] * gain * (1.0 + (hue[i] - 1.0) * hue_amount)
+                }))
+            } else if corner.subtype == 1 {
+                // Coastal beach & barrier dune sand: keep pigment variation soft,
+                // silky, and uniform without blotchy 16–256 m camouflage mottling.
+                let gain =
+                    (tone * 0.06 + clump * 0.06 + bedding.tone * 0.14 * cliff - flow * 0.04).exp2();
+                let hue = if moisture > 0.0 {
+                    lerp3([1.06, 1.00, 0.92], [1.05, 1.00, 0.94], arid_warm)
+                } else {
+                    lerp3([0.98, 0.99, 1.01], [1.02, 0.98, 0.93], arid_warm)
+                };
+                let hue_amount = (moisture.abs() * 0.08).min(0.06);
+                let stain = lerp3([0.74, 0.68, 0.62], [1.10, 0.88, 0.68], iron);
                 clamp_albedo(std::array::from_fn(|i| {
                     let c = albedo[i] * gain * (1.0 + (hue[i] - 1.0) * hue_amount);
-                    c * (1.0 + (stain[i] - 1.0) * streak * 0.5 * cliff)
+                    c * (1.0 + (stain[i] - 1.0) * streak * 0.25 * cliff)
+                }))
+            } else {
+                // Evaporite salt crust (subtype 2) and arid soil / outback clay /
+                // canyon floors (subtype 3): keep soil marbling moderate so red-rock
+                // desert floors retain warmth without oil-slick dark brown swirls.
+                let (tone_amp, clump_amp, flow_amp, hue_scale, hue_cap) = if corner.subtype == 3 {
+                    (
+                        (0.22 - 0.08 * arid_warm).max(0.14),
+                        (0.38 - 0.16 * arid_warm).max(0.22),
+                        (0.14 - 0.07 * arid_warm).max(0.06),
+                        0.28 - 0.08 * arid_warm,
+                        0.26,
+                    )
+                } else {
+                    (
+                        (0.30 - 0.14 * arid_warm).max(0.24),
+                        (0.72 - 0.50 * arid_warm).max(0.42),
+                        (0.22 - 0.16 * arid_warm).max(0.10),
+                        0.46 - 0.16 * arid_warm,
+                        0.42,
+                    )
+                };
+                let gain = (tone * tone_amp + clump * clump_amp + bedding.tone * 0.24 * cliff
+                    - flow * flow_amp)
+                    .exp2();
+                let hue = if moisture > 0.0 {
+                    lerp3([1.12, 1.00, 0.84], [1.09, 1.01, 0.88], arid_warm)
+                } else {
+                    lerp3([0.96, 0.98, 1.01], [1.03, 0.96, 0.86], arid_warm)
+                };
+                let hue_amount = (moisture.abs() * hue_scale).min(hue_cap);
+                let stain = lerp3([0.74, 0.68, 0.62], [1.10, 0.88, 0.68], iron);
+                clamp_albedo(std::array::from_fn(|i| {
+                    let c = albedo[i] * gain * (1.0 + (hue[i] - 1.0) * hue_amount);
+                    c * (1.0 + (stain[i] - 1.0) * streak * 0.28 * cliff)
                 }))
             }
         }
@@ -272,7 +332,7 @@ fn strata(
     let vm = band_visibility(31.0);
     let vc = band_visibility(120.0);
     let vg = band_visibility(400.0) * layered;
-    let continuity = 0.35 * smoothstep(-0.05, 0.25, meso + clump * 0.6) * (1.0 - layered) + layered;
+    let continuity = 0.08 * smoothstep(-0.05, 0.25, meso + clump * 0.6) * (1.0 - layered) + layered;
     let amount = (0.15 + 0.85 * cliff) * continuity;
     let band = |band_m: f64, visible: f64, salt: u64| {
         if visible > 0.0 {
@@ -424,6 +484,7 @@ mod tests {
             altitude_m: position.length() - 6_371_000.0,
             spacing_m,
             altitude_step_m: spacing_m * 2.0,
+            subtype: 0,
         }
     }
 
@@ -498,6 +559,7 @@ mod tests {
                     altitude_m: p.dot(up) - 6_371_000.0,
                     spacing_m: 2.0,
                     altitude_step_m: 2.0,
+                    subtype: 0,
                 },
                 16.0,
                 0x22,
@@ -511,5 +573,55 @@ mod tests {
             across += (sample(p + north * 4.0) - sample(p)).abs();
         }
         assert!(along * 2.5 < across, "along {along} across {across}");
+    }
+
+    #[test]
+    fn non_erg_aggregate_retains_stronger_mid_altitude_contrast_than_erg_sand() {
+        let origin = DVec3::new(4_000_000.0, 600_000.0, 4_900_000.0);
+        let up = origin.normalize();
+        let east = DVec3::Z.cross(up).normalize();
+        let warm_buff = [204, 186, 146];
+        let spread = |subtype: u8| {
+            let mut lo = 255u8;
+            let mut hi = 0u8;
+            for step in 0..400 {
+                let p = origin + east * (step as f64 * 10.0);
+                let mut c = corner(p, up, 4.0);
+                c.subtype = subtype;
+                let out = pigment(warm_buff, Family::Aggregate, &c, 1.0);
+                lo = lo.min(out[0]);
+                hi = hi.max(out[0]);
+            }
+            hi - lo
+        };
+        let erg = spread(0);
+        let coastal = spread(1);
+        let soil = spread(3);
+        assert!(
+            coastal > 0 && coastal <= 22,
+            "coastal beach sand must stay soft and uniform: coastal={coastal}"
+        );
+        assert!(
+            erg > 0 && erg <= 24,
+            "interior erg dune sand must stay silky and uniform: erg={erg}"
+        );
+        assert!(soil > erg + 12, "soil={soil} erg={erg}");
+
+        // Steep 34-degree erg slip faces must remain free of cliff bedding and runoff stains.
+        let slip_normal = (up * 0.829 + east * 0.559).normalize();
+        let mut slip_lo = 255u8;
+        let mut slip_hi = 0u8;
+        for step in 0..400 {
+            let p = origin + east * (step as f64 * 10.0) + up * (step as f64 * 2.5);
+            let mut c = corner(p, slip_normal, 4.0);
+            c.subtype = 0;
+            let out = pigment([228, 158, 96], Family::Aggregate, &c, 1.0);
+            slip_lo = slip_lo.min(out[0]);
+            slip_hi = slip_hi.max(out[0]);
+        }
+        assert!(
+            slip_hi - slip_lo <= 26 && slip_lo >= 205,
+            "erg slip face must stay silky without dark runoff/bedding: {slip_lo}..{slip_hi}"
+        );
     }
 }

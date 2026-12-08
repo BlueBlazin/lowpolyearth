@@ -17,7 +17,14 @@ pub(crate) enum Cover {
 pub(crate) fn palette(cover: Cover, climate: Climate, elevation_m: f32) -> [f32; 3] {
     let temperature = climate.temp_c;
     let tropical = ramp(17.0, 25.0, temperature);
-    let dry = ramp(0.30, 0.68, climate.arid);
+    let raw_dry = ramp(0.30, 0.68, climate.arid);
+    // Maritime marine-layer humidity (>= 0.60) tempers summer-drought yellowing
+    // on coastal hillsides (including 1-degree WorldClim ocean-mask edges) so
+    // they retain living green-olive chaparral and golden grass instead of
+    // bleaching to interior desert beige.
+    let maritime_relief =
+        ramp(0.56, 0.78, climate.humidity) * (1.0 - ramp(0.84, 0.94, climate.arid));
+    let dry = raw_dry * (1.0 - 0.50 * maritime_relief);
     let humid = ramp(1.8, 4.5, climate.precipitation_mm_day) * ramp(0.58, 0.82, climate.humidity);
     let cold = 1.0 - ramp(0.0, 8.0, temperature);
     let dry_grass = lerp3(p::STEPPE, p::SAVANNA, tropical);
@@ -104,6 +111,28 @@ mod tests {
             palette(Cover::Grass, moist, 300.0),
             palette(Cover::Grass, moist, 2_200.0)
         );
+    }
+
+    #[test]
+    fn maritime_humidity_tempers_summer_drought_yellowing_on_coastal_hills() {
+        let coastal = Climate {
+            temp_c: 15.0,
+            arid: 0.54,
+            precipitation_mm_day: 1.0,
+            humidity: 0.74,
+        };
+        let inland = Climate {
+            humidity: 0.34,
+            ..coastal
+        };
+        for cover in [Cover::Inferred, Cover::Grass, Cover::Scrub] {
+            let coast_rgb = palette(cover, coastal, 160.0);
+            let inland_rgb = palette(cover, inland, 160.0);
+            assert!(
+                coast_rgb[1] - coast_rgb[0] > inland_rgb[1] - inland_rgb[0] + 4.0,
+                "humid coast should retain richer living green-olive than dry inland: coast={coast_rgb:?} inland={inland_rgb:?}"
+            );
+        }
     }
 
     #[test]

@@ -260,11 +260,23 @@ impl ReplayMeasurement {
         row.completed_gpu_id = Some(id);
         row.measurement.gpu_ms = sample.gpu_ms;
         row.measurement.gpu_shadow_ms = sample.gpu_shadow_ms;
+        row.measurement.gpu_sky_env_ms = sample.gpu_sky_env_ms;
+        row.measurement.gpu_planar_refl_ms = sample.gpu_planar_refl_ms;
         row.measurement.gpu_world_ms = sample.gpu_world_ms;
+        row.measurement.gpu_depth_resolve_ms = sample.gpu_depth_resolve_ms;
         row.measurement.gpu_flora_ms = sample.gpu_flora_ms;
         row.measurement.gpu_atmosphere_ms = sample.gpu_atmosphere_ms;
+        row.measurement.gpu_gtao_ms = sample.gpu_gtao_ms;
+        row.measurement.gpu_water_prep_ms = sample.gpu_water_prep_ms;
+        row.measurement.gpu_cloud_march_ms = sample.gpu_cloud_march_ms;
+        row.measurement.gpu_cloud_composite_ms = sample.gpu_cloud_composite_ms;
         row.measurement.gpu_cloud_ms = sample.gpu_cloud_ms;
+        row.measurement.gpu_water_ms = sample.gpu_water_ms;
+        row.measurement.gpu_waterfall_ms = sample.gpu_waterfall_ms;
         row.measurement.gpu_precipitation_ms = sample.gpu_precipitation_ms;
+        row.measurement.gpu_volumetric_ms = sample.gpu_volumetric_ms;
+        row.measurement.gpu_taa_ms = sample.gpu_taa_ms;
+        row.measurement.gpu_bloom_ms = sample.gpu_bloom_ms;
         row.measurement.gpu_tonemap_ms = sample.gpu_tonemap_ms;
     }
 
@@ -330,11 +342,23 @@ impl ReplayMeasurement {
 fn clear_gpu(frame: &mut FrameMeasurement) {
     frame.gpu_ms = None;
     frame.gpu_shadow_ms = None;
+    frame.gpu_sky_env_ms = None;
+    frame.gpu_planar_refl_ms = None;
     frame.gpu_world_ms = None;
+    frame.gpu_depth_resolve_ms = None;
     frame.gpu_flora_ms = None;
     frame.gpu_atmosphere_ms = None;
+    frame.gpu_gtao_ms = None;
+    frame.gpu_water_prep_ms = None;
+    frame.gpu_cloud_march_ms = None;
+    frame.gpu_cloud_composite_ms = None;
     frame.gpu_cloud_ms = None;
+    frame.gpu_water_ms = None;
+    frame.gpu_waterfall_ms = None;
     frame.gpu_precipitation_ms = None;
+    frame.gpu_volumetric_ms = None;
+    frame.gpu_taa_ms = None;
+    frame.gpu_bloom_ms = None;
     frame.gpu_tonemap_ms = None;
 }
 

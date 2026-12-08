@@ -18,14 +18,56 @@ pub(crate) use surface::generate as source_surface;
 /// Start canonical bridge synthesis at the same level as the road network.
 pub const BRIDGE_MIN_LEVEL: u8 = 11;
 
+pub(super) const fn bridge_step_m(level: u8) -> f64 {
+    match level {
+        0..=11 => 64.0,
+        12 => 32.0,
+        13 => 16.0,
+        14 => 12.0,
+        _ => 8.0,
+    }
+}
+
+pub(super) fn canonical_is_major_crossing(bridge: &CanonicalBridge) -> bool {
+    bridge.structure != BridgeStructure::Beam
+        || (bridge.bridge_end_m - bridge.bridge_start_m) >= 120.0
+}
+
+pub(super) fn include_bridge_at_level(
+    level: u8,
+    sample_pitch_m: f64,
+    width_m: f64,
+    class: RoadClass,
+    major_crossing: bool,
+) -> bool {
+    if level > 13 {
+        return true;
+    }
+    if major_crossing || matches!(class, RoadClass::Highway | RoadClass::Major) {
+        return true;
+    }
+    width_m >= 0.25 * sample_pitch_m
+}
+
 pub fn source_footprint(frame: &ChunkFrame, pack: &FeaturePack) -> Option<crate::SourceFootprint> {
-    if frame.addr.cell.level < BRIDGE_MIN_LEVEL {
+    let level = frame.addr.cell.level;
+    if level < BRIDGE_MIN_LEVEL {
         return None;
     }
+    let sample_pitch_m = frame.grid_scale.x.max(frame.grid_scale.z);
     let (center_lat, center_lon) = frame.column_latlon(0.5, 0.5);
     let mut radius_rad = 0.0f64;
     let mut found = false;
-    for bridge in pack.bridges.iter().filter(|_| pack.bridge_authority) {
+    for bridge in pack.bridges.iter().filter(|b| {
+        pack.bridge_authority
+            && include_bridge_at_level(
+                level,
+                sample_pitch_m,
+                f64::from(b.deck_width_m.max(b.road_width_m)),
+                b.class,
+                canonical_is_major_crossing(b),
+            )
+    }) {
         let pad = f64::from(bridge.deck_width_m.max(bridge.road_width_m)) + 8.0;
         for point in bridge.alignment.iter().chain(&bridge.deck_outline) {
             if !point.iter().all(|v| v.is_finite()) || !pad.is_finite() {
@@ -39,7 +81,18 @@ pub fn source_footprint(frame: &ChunkFrame, pack: &FeaturePack) -> Option<crate:
             );
         }
     }
-    if fallback::has_source(pack) {
+    let has_fallback_bridge = pack.roads.iter().any(|road| {
+        road.is_bridge
+            && road.pts.len() >= 2
+            && include_bridge_at_level(
+                level,
+                sample_pitch_m,
+                f64::from(road.width_m()),
+                road.class,
+                false,
+            )
+    });
+    if has_fallback_bridge {
         for (x, z) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
             let (lat, lon) = frame.column_latlon(x, z);
             let mut delta = (lon - center_lon).abs();
@@ -160,10 +213,20 @@ fn closest_path_hit(profile: &Profile, column: [f32; 2], step_m: f64) -> Option<
     best
 }
 
+#[cfg(test)]
 fn build_profile(
     bridge: &CanonicalBridge,
     projection: &GridProj,
     elev_en: &dyn Fn(f64, f64) -> f32,
+) -> Option<Profile> {
+    build_profile_with_step(bridge, projection, elev_en, 8.0)
+}
+
+fn build_profile_with_step(
+    bridge: &CanonicalBridge,
+    projection: &GridProj,
+    elev_en: &dyn Fn(f64, f64) -> f32,
+    step_m: f64,
 ) -> Option<Profile> {
     if bridge.alignment.len() < 2 {
         return None;
@@ -208,7 +271,7 @@ fn build_profile(
         water_level(&points_en, &cumulative, water_start, water_end, elev_en)
     };
     let target = water_level + clearance_m(bridge.class, span) as f32;
-    let station_count = ((total / 8.0).ceil() as usize).clamp(2, 4096);
+    let station_count = ((total / step_m.max(8.0)).ceil() as usize).clamp(2, 4096);
     let station_s: Vec<_> = (0..=station_count)
         .map(|index| total * index as f64 / station_count as f64)
         .collect();

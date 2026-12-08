@@ -1,12 +1,20 @@
 //! Metric road ribbons clipped to the existing graded terrain triangles.
 
-use crate::{N, SurfaceAppearance, TerrainSurfaceData, tier0};
+use crate::{
+    N, SurfaceAppearance, TerrainSurfaceData, built_surface::SpatialAabbGrid, material, tier0,
+};
 use glam::{DVec2, DVec3};
 use vearth_core::{
     frame::ChunkFrame,
     mesh::{MeshBuffers, SurfaceVertex, encode_surface_normal},
 };
-use vearth_data::vectors::{FeaturePack, RoadClass};
+use vearth_data::{
+    road_profile::RoadDetail,
+    settlement::{SettlementAtlas, SettlementClass},
+    vectors::{Building, BuildingKind, BuildingUse, FeaturePack, GroundKind, Road, RoadClass},
+};
+
+mod engineering;
 
 #[cfg(test)]
 fn road_appearance(class: RoadClass, jitter: f32, scale: f32) -> SurfaceAppearance {
@@ -21,17 +29,40 @@ const MAX_PRIMITIVES: usize = 8_192;
 const MAX_PIECES_PER_TRIANGLE: usize = 256;
 const MAX_TRIANGLES: usize = 196_608;
 const POLYGON_EPS: f64 = 1.0e-10;
-const ROAD_LIFT_M: f64 = 0.035;
+pub(super) const ROAD_LIFT_M: f64 = 0.035;
+const SIDEWALK_LIFT_M: f64 = 0.028;
+const APRON_LIFT_M: f64 = 0.022;
+const SIDEWALK_MIN_LEVEL: u8 = 15;
+const APRON_MIN_LEVEL: u8 = 16;
+const SIDEWALK_PRIORITY: u8 = 1;
+const APRON_PRIORITY: u8 = 0;
+const RAIL_TRACK_PRIORITY: u8 = 9;
 const RAIL_LIFT_M: f64 = 0.09;
-const RAIL_OFFSET_M: f64 = 1.435 * 0.5;
+pub(super) const RAIL_OFFSET_M: f64 = 1.435 * 0.5;
 const RAIL_HALF_WIDTH_M: f64 = 0.075;
+const MITER_LIMIT: f64 = 2.2;
+const MITER_COS_MIN: f64 = 0.7;
+const CROWN_INNER_FRACTION: f64 = 0.55;
+
+pub(super) fn crown_height_m(class: RoadClass, level: u8) -> f64 {
+    if level < 18 {
+        return 0.0;
+    }
+    match class {
+        RoadClass::Highway => 0.12,
+        RoadClass::Major | RoadClass::Medium => 0.09,
+        RoadClass::Minor => 0.06,
+        RoadClass::Service => 0.04,
+        RoadClass::Path | RoadClass::Rail => 0.0,
+    }
+}
 /// Roads narrower than this fraction of the terrain sample pitch are omitted.
 /// Selection shows a sample at roughly 1.5-4.5 px, so an omitted ribbon is at
 /// most about half a pixel wide. Its clipped pieces would only add sub-pixel
 /// triangles, which multiply fragment shading under MSAA. Every mapped way
-/// remains from L15. L14 omits 1.8 m footways and sidewalks, L13 also
-/// service ways, alleys and paths, L12 keeps major roads and L11 highways.
-const MIN_ROAD_WIDTH_SAMPLE_FRACTION: f64 = 0.12;
+/// remains from L15. L14 omits 2.4 m paths and footways, L13 also
+/// minor roads and service ways, and L12 keeps highways.
+const MIN_ROAD_WIDTH_SAMPLE_FRACTION: f64 = 0.18;
 
 pub(crate) struct RoadSurfaceData {
     /// Positions are in the cell's k=0 frame, before chunk rebasing.
@@ -39,11 +70,32 @@ pub(crate) struct RoadSurfaceData {
     pub complete: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum CrossProfile {
+    Flat {
+        ao: u32,
+    },
+    Shoulder {
+        inner_origin: DVec2,
+        outward_inv: DVec2,
+        crown_m: f64,
+        tilt_xz: DVec2,
+        camber_tan: f64,
+    },
+    Apron {
+        inner_origin: DVec2,
+        outward_inv: DVec2,
+        wall_lift_m: f64,
+        wall_shade: f64,
+    },
+}
+
 struct Primitive {
     polygon: Vec<DVec2>,
     appearance: SurfaceAppearance,
     priority: u8,
     lift_m: f64,
+    profile: CrossProfile,
 }
 
 /// Surface eligibility resolves mapped water, structure and curated ownership
@@ -97,6 +149,23 @@ fn build_bounded_with_reuse<const REUSE: bool>(
             build_ribbons::<REUSE>(frame, pack, terrain, exclusions, water, true, piece_limit)?;
         crate::built_surface::compact_mesh(&mut result.mesh);
     }
+    if budget > 0 && frame.addr.cell.level >= 15 {
+        let mut eng = engineering::build(frame, pack, terrain, exclusions, water);
+        if !eng.indices.is_empty() {
+            crate::built_surface::compact_mesh(&mut eng);
+            if crate::built_surface::mesh_bytes(&result.mesh)
+                + crate::built_surface::mesh_bytes(&eng)
+                <= budget
+            {
+                let offset = result.mesh.vertices.len() as u32;
+                result.mesh.vertices.extend(eng.vertices);
+                result
+                    .mesh
+                    .indices
+                    .extend(eng.indices.into_iter().map(|i| i + offset));
+            }
+        }
+    }
     result.complete &= crate::built_surface::mesh_bytes(&result.mesh) <= 128 * 1024 * 1024;
     Some(result)
 }
@@ -110,17 +179,55 @@ fn build_ribbons<const REUSE: bool>(
     simple: bool,
     piece_limit: usize,
 ) -> Option<RoadSurfaceData> {
-    if frame.addr.cell.level < tier0::ROADS_MIN_LEVEL || pack.roads.is_empty() {
+    let level = frame.addr.cell.level;
+    let has_aprons = level >= APRON_MIN_LEVEL && !simple && !pack.buildings.is_empty();
+    if level < tier0::ROADS_MIN_LEVEL || (pack.roads.is_empty() && !has_aprons) {
         return None;
     }
     let (lat, lon) = frame.column_latlon(0.5, 0.5);
+    let lat_deg = lat.to_degrees();
+    let lon_deg = lon.to_degrees();
     let projection = tier0::GridProj::of(frame, lat, lon);
     let mut complete = true;
     let mut primitives = Vec::new();
     let materials = crate::road_materials::Resolver::new(frame, pack);
     let min_width_m = MIN_ROAD_WIDTH_SAMPLE_FRACTION * frame.addr.cell.sample_pitch_m();
+    let settlement = SettlementAtlas::bundled().class_at(lat, lon);
+
+    let mut heights = [0.0_f64; (N + 1) * (N + 1)];
+    for z in 0..=N {
+        for x in 0..=N {
+            let (_, offset) = frame.column_surface(x as f64 / N as f64, z as f64 / N as f64);
+            let height =
+                (f64::from(terrain.heights_m[z * (N + 1) + x]) + offset) / frame.grid_scale.y;
+            if !height.is_finite() {
+                return Some(RoadSurfaceData {
+                    mesh: MeshBuffers::default(),
+                    complete: false,
+                });
+            }
+            heights[z * (N + 1) + x] = f64::from(height as f32);
+        }
+    }
+
+    let need_grounding_context =
+        (level >= SIDEWALK_MIN_LEVEL && !pack.roads.is_empty()) || has_aprons;
+    let ground_query = (need_grounding_context && !pack.ground.is_empty())
+        .then(|| tier0::SourceSurfaceQuery::new(pack));
+    let building_grid = (level >= SIDEWALK_MIN_LEVEL && !pack.buildings.is_empty()).then(|| {
+        let bounds: Vec<[f64; 4]> = pack
+            .buildings
+            .iter()
+            .map(|b| rings_aabb_en(&b.rings))
+            .collect();
+        SpatialAabbGrid::<8>::new(bounds)
+    });
+
+    // Pass 1: all road carriageways and rails (highest priority).
+    let mut sidewalk_candidates: Vec<(Vec<DVec2>, f64)> = Vec::new();
     for road in &pack.roads {
-        if road.is_bridge || road.pts.len() < 2 {
+        // Piers are built as 3D timber structures over water by harbor_anchors.
+        if road.is_bridge || road.profile.detail == RoadDetail::Pier || road.pts.len() < 2 {
             continue;
         }
         if road.class != RoadClass::Rail && f64::from(road.width_m()) < min_width_m {
@@ -148,24 +255,38 @@ fn build_ribbons<const REUSE: bool>(
                     &track,
                     RAIL_HALF_WIDTH_M,
                     appearance,
-                    7,
+                    RAIL_TRACK_PRIORITY,
                     RAIL_LIFT_M,
+                    0.0,
                     &projection,
                     &mut primitives,
                     simple,
                 );
             }
         } else {
+            let half_w = f64::from(road.width_m()) * 0.5;
             stroke(
                 &points,
-                f64::from(road.width_m()) * 0.5,
+                half_w,
                 appearance,
                 priority(road.class),
                 ROAD_LIFT_M,
+                crown_height_m(road.class, level),
                 &projection,
                 &mut primitives,
                 simple,
             );
+            if let Some(sidewalk_w) = urban_sidewalk_width_m(
+                road,
+                &points,
+                level,
+                settlement,
+                ground_query.as_ref(),
+                building_grid.as_ref(),
+                pack,
+            ) {
+                sidewalk_candidates.push((points, half_w + sidewalk_w));
+            }
         }
         if primitives.len() > MAX_PRIMITIVES {
             return Some(RoadSurfaceData {
@@ -173,6 +294,52 @@ fn build_ribbons<const REUSE: bool>(
                 complete: false,
             });
         }
+    }
+
+    // Pass 2: terrain-conforming urban/town sidewalks flanking carriageways.
+    // Higher-priority roads punch out intersections cleanly via planar union.
+    if !sidewalk_candidates.is_empty() {
+        let sidewalk_appearance = regional_sidewalk_appearance(lat_deg, lon_deg);
+        let sidewalk_cap = (MAX_PRIMITIVES * 3) / 4;
+        for (points, outer_half_w) in sidewalk_candidates {
+            if primitives.len() >= sidewalk_cap {
+                break;
+            }
+            stroke(
+                &points,
+                outer_half_w,
+                sidewalk_appearance,
+                SIDEWALK_PRIORITY,
+                SIDEWALK_LIFT_M,
+                0.0,
+                &projection,
+                &mut primitives,
+                simple,
+            );
+        }
+    }
+
+    // Pass 3: terrain-conforming building base aprons with contact-shadow AO.
+    // Building footprints in `blockers` subtract interiors and merge attached
+    // rowhouses automatically; sidewalks and roads take priority cleanly.
+    if has_aprons {
+        let apron_cap = if level <= APRON_MIN_LEVEL {
+            MAX_PRIMITIVES / 2
+        } else {
+            (MAX_PRIMITIVES * 3) / 4
+        };
+        emit_building_aprons(
+            frame,
+            pack,
+            &heights,
+            &projection,
+            settlement,
+            lat_deg,
+            lon_deg,
+            ground_query.as_ref(),
+            apron_cap,
+            &mut primitives,
+        );
     }
     if primitives.is_empty() {
         return (!complete).then_some(RoadSurfaceData {
@@ -254,21 +421,6 @@ fn build_ribbons<const REUSE: bool>(
             }
         }
     }
-    let mut heights = [0.0_f64; (N + 1) * (N + 1)];
-    for z in 0..=N {
-        for x in 0..=N {
-            let (_, offset) = frame.column_surface(x as f64 / N as f64, z as f64 / N as f64);
-            let height =
-                (f64::from(terrain.heights_m[z * (N + 1) + x]) + offset) / frame.grid_scale.y;
-            if !height.is_finite() {
-                return Some(RoadSurfaceData {
-                    mesh: MeshBuffers::default(),
-                    complete: false,
-                });
-            }
-            heights[z * (N + 1) + x] = f64::from(height as f32);
-        }
-    }
     let mut mesh = MeshBuffers::default();
     let mut subtraction = SubtractionScratch::default();
     for z in 0..N {
@@ -329,6 +481,8 @@ fn build_ribbons<const REUSE: bool>(
                             elevation,
                             primitive.appearance,
                             primitive.lift_m / frame.grid_scale.y,
+                            primitive.profile,
+                            frame.grid_scale.y,
                         );
                         accepted.push(polygon);
                     }
@@ -357,8 +511,10 @@ fn build_ribbons<const REUSE: bool>(
                                 triangle,
                                 elevation,
                                 primitive.appearance,
-                                (primitive.lift_m + f64::from(primitive.priority) * 0.001)
+                                (primitive.lift_m + f64::from(primitive.priority) * 0.0005)
                                     / frame.grid_scale.y,
+                                primitive.profile,
+                                frame.grid_scale.y,
                             );
                         }
                     }
@@ -371,13 +527,540 @@ fn build_ribbons<const REUSE: bool>(
 
 fn priority(class: RoadClass) -> u8 {
     match class {
-        RoadClass::Highway => 6,
-        RoadClass::Major => 5,
-        RoadClass::Medium => 4,
-        RoadClass::Minor => 3,
-        RoadClass::Service => 2,
-        RoadClass::Rail => 1,
-        RoadClass::Path => 0,
+        RoadClass::Highway => 8,
+        RoadClass::Major => 7,
+        RoadClass::Medium => 6,
+        RoadClass::Minor => 5,
+        RoadClass::Service => 4,
+        RoadClass::Rail => 3,
+        RoadClass::Path => 2,
+    }
+}
+
+fn rings_aabb_en(rings: &vearth_data::vectors::Rings) -> [f64; 4] {
+    let mut b = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    for ring in rings {
+        for &p in ring {
+            let x = f64::from(p[0]);
+            let y = f64::from(p[1]);
+            b[0] = b[0].min(x);
+            b[1] = b[1].min(y);
+            b[2] = b[2].max(x);
+            b[3] = b[3].max(y);
+        }
+    }
+    b
+}
+
+fn rings_within_dist_sq_en(p: DVec2, rings: &vearth_data::vectors::Rings, dist_sq: f64) -> bool {
+    for ring in rings {
+        if ring.len() < 2 {
+            continue;
+        }
+        for i in 0..ring.len() {
+            let a = DVec2::new(f64::from(ring[i][0]), f64::from(ring[i][1]));
+            let b = DVec2::new(
+                f64::from(ring[(i + 1) % ring.len()][0]),
+                f64::from(ring[(i + 1) % ring.len()][1]),
+            );
+            let ab = b - a;
+            let len2 = ab.length_squared();
+            let t = if len2 > 1.0e-10 {
+                ((p - a).dot(ab) / len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            if (p - (a + ab * t)).length_squared() <= dist_sq {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn regional_sidewalk_appearance(lat_deg: f64, lon_deg: f64) -> SurfaceAppearance {
+    let in_med = (34.0..=45.5).contains(&lat_deg) && (-9.0..=29.0).contains(&lon_deg);
+    let in_europe = (34.0..=58.0).contains(&lat_deg) && (-11.0..=32.0).contains(&lon_deg);
+    let in_east_asia = (24.0..=46.5).contains(&lat_deg) && (122.0..=148.0).contains(&lon_deg);
+    if in_med {
+        SurfaceAppearance {
+            material: material::STONE_SLAB,
+            tint: [190, 184, 170],
+        }
+    } else if in_europe {
+        SurfaceAppearance {
+            material: material::STONE_PAVING,
+            tint: [168, 166, 160],
+        }
+    } else if in_east_asia {
+        SurfaceAppearance {
+            material: material::CONCRETE_PATH,
+            tint: [176, 176, 172],
+        }
+    } else {
+        SurfaceAppearance {
+            material: material::CONCRETE_PATH,
+            tint: [176, 174, 168],
+        }
+    }
+}
+
+fn urban_sidewalk_width_m(
+    road: &Road,
+    points: &[DVec2],
+    level: u8,
+    settlement: SettlementClass,
+    ground_query: Option<&tier0::SourceSurfaceQuery<'_>>,
+    building_grid: Option<&SpatialAabbGrid<8>>,
+    pack: &FeaturePack,
+) -> Option<f64> {
+    if level < SIDEWALK_MIN_LEVEL {
+        return None;
+    }
+    if matches!(
+        road.profile.detail,
+        RoadDetail::Pier | RoadDetail::Track | RoadDetail::Bridleway
+    ) {
+        return None;
+    }
+    let class_ok = if level == SIDEWALK_MIN_LEVEL {
+        road.class == RoadClass::Major
+    } else {
+        matches!(
+            road.class,
+            RoadClass::Major | RoadClass::Medium | RoadClass::Minor
+        )
+    };
+    if !class_ok {
+        return None;
+    }
+
+    // Representative sample points along the polyline to test urban context
+    // consistently across neighboring cells.
+    let mid = points[points.len() / 2];
+    let samples = [points[0], mid, *points.last().unwrap()];
+    let is_natural_only = |pt: DVec2| {
+        ground_query.is_some_and(|gq| {
+            let g = gq.at([pt.x as f32, pt.y as f32]).0;
+            matches!(
+                g,
+                Some(
+                    GroundKind::Forest
+                        | GroundKind::Wetland
+                        | GroundKind::Sand
+                        | GroundKind::BareRock
+                )
+            )
+        })
+    };
+    let is_urban_ground = |pt: DVec2| {
+        ground_query.is_some_and(|gq| {
+            matches!(
+                gq.at([pt.x as f32, pt.y as f32]).0,
+                Some(GroundKind::Urban | GroundKind::Paved)
+            )
+        })
+    };
+    let near_building = |pt: DVec2, radius: f64| {
+        let r2 = radius * radius;
+        building_grid.is_some_and(|grid| {
+            grid.any_within(pt.x, pt.y, radius, |idx| {
+                rings_within_dist_sq_en(pt, &pack.buildings[idx].rings, r2)
+            })
+        })
+    };
+
+    let eligible = match settlement {
+        SettlementClass::City => !is_natural_only(mid) || near_building(mid, 28.0),
+        SettlementClass::Town | SettlementClass::Suburban | SettlementClass::Village => samples
+            .iter()
+            .any(|&pt| is_urban_ground(pt) || near_building(pt, 38.0)),
+        SettlementClass::Rural | SettlementClass::Unknown => samples
+            .iter()
+            .any(|&pt| is_urban_ground(pt) && near_building(pt, 22.0)),
+    };
+    if !eligible {
+        return None;
+    }
+
+    let is_city = settlement == SettlementClass::City;
+    let width = match road.profile.detail {
+        RoadDetail::Alley | RoadDetail::LivingStreet => 0.95,
+        _ => match road.class {
+            RoadClass::Major => {
+                if is_city {
+                    3.6
+                } else {
+                    2.1
+                }
+            }
+            RoadClass::Medium => {
+                if is_city {
+                    2.6
+                } else {
+                    1.7
+                }
+            }
+            RoadClass::Minor => {
+                if is_city {
+                    2.1
+                } else {
+                    1.3
+                }
+            }
+            _ => return None,
+        },
+    };
+    Some(width)
+}
+
+fn building_apron_spec(
+    building: &Building,
+    footprint_area_m2: f64,
+    settlement: SettlementClass,
+    ground: Option<GroundKind>,
+    lat_deg: f64,
+    lon_deg: f64,
+) -> Option<(f64, SurfaceAppearance, f64)> {
+    let urban_ground = matches!(ground, Some(GroundKind::Urban | GroundKind::Paved));
+    let is_rural = matches!(
+        settlement,
+        SettlementClass::Rural | SettlementClass::Unknown
+    ) && !urban_ground;
+
+    if is_rural {
+        if matches!(
+            ground,
+            Some(
+                GroundKind::Forest | GroundKind::Wetland | GroundKind::Sand | GroundKind::BareRock
+            )
+        ) {
+            return None;
+        }
+        return Some((
+            0.70,
+            SurfaceAppearance {
+                material: material::GRAVEL_PATH,
+                tint: [134, 128, 116],
+            },
+            0.84,
+        ));
+    }
+
+    let in_med = (34.0..=45.5).contains(&lat_deg) && (-9.0..=29.0).contains(&lon_deg);
+    let in_europe = (34.0..=58.0).contains(&lat_deg) && (-11.0..=32.0).contains(&lon_deg);
+    let in_east_asia = (24.0..=46.5).contains(&lat_deg) && (122.0..=148.0).contains(&lon_deg);
+
+    // On already-paved urban slabs (Shibuya/Innsbruck/downtown plazas), contrast
+    // the building collar with a darker architectural granite/slate stone apron
+    // and deeper wall-contact shadow. On natural grass/soil suburban lots, use a
+    // lighter warm concrete/stone walkway apron that cleanly frames the base.
+    let on_paved_plaza = urban_ground || settlement == SettlementClass::City;
+    let appearance = if building.use_kind == BuildingUse::Industrial {
+        SurfaceAppearance {
+            material: material::CONCRETE_PATH,
+            tint: [120, 120, 116],
+        }
+    } else if on_paved_plaza {
+        if in_med {
+            SurfaceAppearance {
+                material: material::STONE_SLAB,
+                tint: [138, 132, 122],
+            }
+        } else if in_europe {
+            SurfaceAppearance {
+                material: material::STONE_PAVING,
+                tint: [122, 122, 118],
+            }
+        } else if in_east_asia {
+            SurfaceAppearance {
+                material: material::STONE_PAVING,
+                tint: [124, 126, 128],
+            }
+        } else {
+            SurfaceAppearance {
+                material: material::CONCRETE_PATH,
+                tint: [126, 125, 122],
+            }
+        }
+    } else if in_med {
+        SurfaceAppearance {
+            material: material::STONE_SLAB,
+            tint: [176, 170, 158],
+        }
+    } else if in_europe {
+        SurfaceAppearance {
+            material: material::STONE_PAVING,
+            tint: [158, 156, 150],
+        }
+    } else if in_east_asia {
+        SurfaceAppearance {
+            material: material::CONCRETE_PATH,
+            tint: [164, 164, 160],
+        }
+    } else {
+        SurfaceAppearance {
+            material: material::CONCRETE_PATH,
+            tint: [166, 162, 154],
+        }
+    };
+
+    let (width_m, wall_shade) =
+        if building.height_m >= 24.0 || building.use_kind == BuildingUse::Civic {
+            (2.25, if on_paved_plaza { 0.66 } else { 0.74 })
+        } else if building.height_m >= 10.0
+            || matches!(
+                building.use_kind,
+                BuildingUse::Commercial | BuildingUse::Industrial
+            )
+            || footprint_area_m2 >= 220.0
+        {
+            (1.75, if on_paved_plaza { 0.68 } else { 0.76 })
+        } else {
+            (1.15, if on_paved_plaza { 0.72 } else { 0.78 })
+        };
+    Some((width_m, appearance, wall_shade))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_building_aprons(
+    frame: &ChunkFrame,
+    pack: &FeaturePack,
+    heights: &[f64; (N + 1) * (N + 1)],
+    projection: &tier0::GridProj,
+    settlement: SettlementClass,
+    lat_deg: f64,
+    lon_deg: f64,
+    ground_query: Option<&tier0::SourceSurfaceQuery<'_>>,
+    primitive_cap: usize,
+    primitives: &mut Vec<Primitive>,
+) {
+    let to_col = |point: DVec2| {
+        let p = projection.to_cols([point.x as f32, point.y as f32]);
+        DVec2::new(f64::from(p[0]), f64::from(p[1]))
+    };
+    let square = [
+        DVec2::ZERO,
+        DVec2::new(N as f64, 0.0),
+        DVec2::splat(N as f64),
+        DVec2::new(0.0, N as f64),
+    ];
+    let p_apron = APRON_PRIORITY.saturating_mul(4).saturating_add(1);
+    let p_bevel = APRON_PRIORITY.saturating_mul(4);
+
+    for building in &pack.buildings {
+        if primitives.len() >= primitive_cap {
+            break;
+        }
+        if building.min_height_m > 0.5
+            || building.kind == BuildingKind::RoofOnly
+            || building.use_kind == BuildingUse::Utility
+            || building.rings.is_empty()
+        {
+            continue;
+        }
+        let raw_ring = &building.rings[0];
+        if raw_ring.len() < 3 || raw_ring.len() > 96 {
+            continue;
+        }
+        let mut pts: Vec<DVec2> = Vec::with_capacity(raw_ring.len());
+        let mut valid = true;
+        for &p in raw_ring {
+            let v = DVec2::new(f64::from(p[0]), f64::from(p[1]));
+            if !v.is_finite() {
+                valid = false;
+                break;
+            }
+            if pts
+                .last()
+                .is_none_or(|prev| prev.distance_squared(v) > 0.30)
+            {
+                pts.push(v);
+            }
+        }
+        if !valid {
+            continue;
+        }
+        while pts.len() > 3 && pts[0].distance_squared(*pts.last().unwrap()) <= 0.30 {
+            pts.pop();
+        }
+        if pts.len() < 3 {
+            continue;
+        }
+        let signed = area(&pts);
+        let footprint_area = signed.abs();
+        let min_area = if frame.addr.cell.level <= APRON_MIN_LEVEL {
+            if building.height_m >= 9.5
+                || matches!(
+                    building.use_kind,
+                    BuildingUse::Commercial | BuildingUse::Civic | BuildingUse::Industrial
+                )
+            {
+                28.0
+            } else {
+                85.0
+            }
+        } else {
+            22.0
+        };
+        if footprint_area < min_area {
+            continue;
+        }
+        if signed < 0.0 {
+            pts.reverse();
+        }
+
+        // Quick cell-bounds cull before per-edge geometry.
+        let mut col_lo = DVec2::splat(f64::INFINITY);
+        let mut col_hi = DVec2::splat(f64::NEG_INFINITY);
+        let mut en_lo = DVec2::splat(f64::INFINITY);
+        let mut en_hi = DVec2::splat(f64::NEG_INFINITY);
+        let mut centroid = DVec2::ZERO;
+        for &p in &pts {
+            en_lo = en_lo.min(p);
+            en_hi = en_hi.max(p);
+            centroid += p;
+            let c = to_col(p);
+            col_lo = col_lo.min(c);
+            col_hi = col_hi.max(c);
+        }
+        centroid /= pts.len() as f64;
+        let pad_cols = (2.5 / frame.grid_scale.x.min(frame.grid_scale.z).max(0.25)).max(0.5);
+        if col_hi.x < -pad_cols
+            || col_lo.x > N as f64 + pad_cols
+            || col_hi.y < -pad_cols
+            || col_lo.y > N as f64 + pad_cols
+        {
+            continue;
+        }
+
+        // Steep cliff guard: skip ground aprons on >~23° slopes where hillside
+        // buildings already anchor via deep dressed-stone retaining plinths.
+        let cx0 = (col_lo.x.floor() as isize).clamp(0, N as isize) as usize;
+        let cz0 = (col_lo.y.floor() as isize).clamp(0, N as isize) as usize;
+        let cx1 = (col_hi.x.ceil() as isize).clamp(0, N as isize) as usize;
+        let cz1 = (col_hi.y.ceil() as isize).clamp(0, N as isize) as usize;
+        let mut h_min = f64::INFINITY;
+        let mut h_max = f64::NEG_INFINITY;
+        for &(cx, cz) in &[(cx0, cz0), (cx1, cz0), (cx0, cz1), (cx1, cz1)] {
+            let h = heights[cz * (N + 1) + cx];
+            h_min = h_min.min(h);
+            h_max = h_max.max(h);
+        }
+        let span_m = (en_hi - en_lo).length().max(4.0);
+        let slope_tan = ((h_max - h_min) * frame.grid_scale.y) / span_m;
+        if slope_tan > 0.42 {
+            continue;
+        }
+
+        let ground = ground_query.and_then(|gq| gq.at([centroid.x as f32, centroid.y as f32]).0);
+        let Some((apron_w, appearance, wall_shade)) =
+            building_apron_spec(building, signed.abs(), settlement, ground, lat_deg, lon_deg)
+        else {
+            continue;
+        };
+
+        let n = pts.len();
+        let mut dirs = Vec::with_capacity(n);
+        let mut lens = Vec::with_capacity(n);
+        let mut normals = Vec::with_capacity(n);
+        for i in 0..n {
+            let d = pts[(i + 1) % n] - pts[i];
+            let len = d.length();
+            let dir = if len > 1.0e-9 { d / len } else { DVec2::X };
+            dirs.push(dir);
+            lens.push(len);
+            // Outward normal of CCW ring in EN coordinates.
+            normals.push(DVec2::new(dir.y, -dir.x));
+        }
+
+        // Precompute mitered corner offsets; sharp corners or concave insets
+        // whose miter would fold a short edge fall back to bevels / straight normals.
+        let mut corner_miter: Vec<Option<DVec2>> = vec![None; n];
+        let mut convex_bevel: Vec<bool> = vec![false; n];
+        for i in 0..n {
+            let prev = (i + n - 1) % n;
+            let n0 = normals[prev];
+            let n1 = normals[i];
+            let bisector = n0 + n1;
+            let denom = bisector.dot(n1);
+            let is_convex = dirs[prev].perp_dot(dirs[i]) > 0.0;
+            let concave_ok =
+                is_convex || (apron_w / denom.max(1.0e-6) <= lens[prev].min(lens[i]) * 0.45);
+            if denom >= 0.55 && concave_ok {
+                corner_miter[i] = Some(bisector * (apron_w / denom));
+            } else if is_convex {
+                convex_bevel[i] = true;
+            }
+        }
+
+        let mut push_apron = |poly: Vec<DVec2>, prio: u8, inner_en: DVec2, outer_en: DVec2| {
+            if primitives.len() >= primitive_cap {
+                return false;
+            }
+            let polygon: Vec<_> = poly.into_iter().map(to_col).collect();
+            let polygon = canonical(polygon);
+            let polygon = canonical(intersection(&polygon, &square));
+            if polygon.len() < 3 {
+                return true;
+            }
+            let inner_col = to_col(inner_en);
+            let outer_col = to_col(outer_en);
+            let delta = outer_col - inner_col;
+            let len2 = delta.length_squared();
+            let profile = if len2 > 1.0e-12 {
+                CrossProfile::Apron {
+                    inner_origin: inner_col,
+                    outward_inv: delta / len2,
+                    wall_lift_m: 0.014,
+                    wall_shade,
+                }
+            } else {
+                CrossProfile::Flat { ao: 2 }
+            };
+            primitives.push(Primitive {
+                polygon,
+                appearance,
+                priority: prio,
+                lift_m: APRON_LIFT_M,
+                profile,
+            });
+            true
+        };
+
+        for i in 0..n {
+            let next = (i + 1) % n;
+            let a = pts[i];
+            let b = pts[next];
+            let norm = normals[i];
+            let off_a = corner_miter[i].unwrap_or(norm * apron_w);
+            let off_b = corner_miter[next].unwrap_or(norm * apron_w);
+            if !push_apron(
+                vec![a, a + off_a, b + off_b, b],
+                p_apron,
+                a,
+                a + norm * apron_w,
+            ) {
+                return;
+            }
+            if convex_bevel[i] && frame.addr.cell.level > APRON_MIN_LEVEL {
+                let prev = (i + n - 1) % n;
+                let bis = (normals[prev] + norm).normalize_or(norm);
+                if !push_apron(
+                    vec![a, a + normals[prev] * apron_w, a + norm * apron_w],
+                    p_bevel,
+                    a,
+                    a + bis * apron_w,
+                ) {
+                    return;
+                }
+            }
+        }
     }
 }
 
@@ -422,27 +1105,100 @@ pub(crate) fn offset_polyline(points: &[DVec2], offset: f64) -> Vec<DVec2> {
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stroke(
     points: &[DVec2],
     radius: f64,
     appearance: SurfaceAppearance,
-    priority: u8,
+    base_priority: u8,
     lift_m: f64,
+    crown_m: f64,
     projection: &tier0::GridProj,
     primitives: &mut Vec<Primitive>,
     simple: bool,
 ) {
-    let mut add = |polygon: Vec<DVec2>| {
+    if points.len() < 2 {
+        return;
+    }
+    // Canonicalize open polyline direction so reversed and duplicate ways
+    // produce bit-identical mitered quads and shoulder profiles.
+    let mut pts = points.to_vec();
+    let closed = pts.len() > 3 && pts[0].distance_squared(*pts.last().unwrap()) < 1.0e-8;
+    if !closed {
+        let first = pts[0];
+        let last = *pts.last().unwrap();
+        if (last.x, last.y) < (first.x, first.y) {
+            pts.reverse();
+        }
+    }
+
+    let seg_count = pts.len() - 1;
+    let mut seg_dirs = Vec::with_capacity(seg_count);
+    let mut seg_lens = Vec::with_capacity(seg_count);
+    for pair in pts.windows(2) {
+        let d = pair[1] - pair[0];
+        let len = d.length();
+        seg_lens.push(len);
+        seg_dirs.push(if len > 1.0e-9 { d / len } else { DVec2::X });
+    }
+    let seg_normals: Vec<DVec2> = seg_dirs.iter().map(|d| DVec2::new(-d.y, d.x)).collect();
+
+    // Compute mitered normal vectors at interior bends when turn angle is gentle
+    // (dot >= 0.7) and miter scale <= MITER_LIMIT (2.2) without folding short segments.
+    let mut miter_vec: Vec<Option<DVec2>> = vec![None; pts.len()];
+    let mut needs_round_cap: Vec<bool> = vec![false; pts.len()];
+    for i in 0..pts.len() {
+        if i == 0 || i == pts.len() - 1 {
+            if !closed {
+                needs_round_cap[i] = true;
+            } else if i == 0 {
+                let d0 = seg_dirs[seg_count - 1];
+                let d1 = seg_dirs[0];
+                let n0 = seg_normals[seg_count - 1];
+                let n1 = seg_normals[0];
+                let bisector = n0 + n1;
+                let denom = bisector.dot(n1);
+                let min_len = seg_lens[seg_count - 1].min(seg_lens[0]);
+                if d0.dot(d1) >= MITER_COS_MIN
+                    && denom >= 1.0 / MITER_LIMIT
+                    && radius / denom <= min_len * 0.45
+                {
+                    let m = bisector / denom;
+                    miter_vec[0] = Some(m);
+                    miter_vec[pts.len() - 1] = Some(m);
+                } else {
+                    needs_round_cap[0] = true;
+                }
+            }
+            continue;
+        }
+        let d0 = seg_dirs[i - 1];
+        let d1 = seg_dirs[i];
+        let n0 = seg_normals[i - 1];
+        let n1 = seg_normals[i];
+        let bisector = n0 + n1;
+        let denom = bisector.dot(n1);
+        let min_len = seg_lens[i - 1].min(seg_lens[i]);
+        if d0.dot(d1) >= MITER_COS_MIN
+            && denom >= 1.0 / MITER_LIMIT
+            && radius / denom <= min_len * 0.45
+        {
+            miter_vec[i] = Some(bisector / denom);
+        } else {
+            needs_round_cap[i] = true;
+        }
+    }
+
+    let to_col = |point: DVec2| {
+        let p = projection.to_cols([point.x as f32, point.y as f32]);
+        DVec2::new(f64::from(p[0]), f64::from(p[1]))
+    };
+
+    let mut add = |polygon: Vec<DVec2>, prio: u8, strip_lift: f64, profile: CrossProfile| {
         if primitives.len() > MAX_PRIMITIVES {
             return false;
         }
-        let polygon: Vec<_> = polygon
-            .into_iter()
-            .map(|point| {
-                let p = projection.to_cols([point.x as f32, point.y as f32]);
-                DVec2::new(f64::from(p[0]), f64::from(p[1]))
-            })
-            .collect();
+        let polygon: Vec<_> = polygon.into_iter().map(to_col).collect();
         let polygon = canonical(polygon);
         let square = [
             DVec2::ZERO,
@@ -455,39 +1211,123 @@ fn stroke(
             primitives.push(Primitive {
                 polygon,
                 appearance,
-                priority,
-                lift_m,
+                priority: prio,
+                lift_m: strip_lift,
+                profile,
             });
         }
         primitives.len() <= MAX_PRIMITIVES
     };
-    for pair in points.windows(2) {
-        let direction = (pair[1] - pair[0]).normalize();
-        let side = DVec2::new(-direction.y, direction.x) * radius;
-        if !add(vec![
-            pair[0] - side,
-            pair[1] - side,
-            pair[1] + side,
-            pair[0] + side,
-        ]) {
+
+    let crowned = crown_m > 0.0 && !simple;
+    let p_crown = base_priority.saturating_mul(4).saturating_add(2);
+    let p_shoulder = base_priority.saturating_mul(4).saturating_add(1);
+    let p_cap = base_priority.saturating_mul(4);
+
+    for i in 0..seg_count {
+        let a = pts[i];
+        let b = pts[i + 1];
+        let na = miter_vec[i].unwrap_or(seg_normals[i]);
+        let nb = miter_vec[i + 1].unwrap_or(seg_normals[i]);
+        if crowned {
+            let inner = radius * CROWN_INNER_FRACTION;
+            let shoulder_w = radius - inner;
+            let camber_tan = (crown_m / shoulder_w.max(0.25)).clamp(0.0, 0.25);
+
+            // 1. Center crown strip (-0.55R .. +0.55R): full crown lift, ao = 3.
+            if !add(
+                vec![
+                    a - na * inner,
+                    b - nb * inner,
+                    b + nb * inner,
+                    a + na * inner,
+                ],
+                p_crown,
+                lift_m + crown_m,
+                CrossProfile::Flat { ao: 3 },
+            ) {
+                return;
+            }
+            // 2. Left & right shoulder strips: linear height taper to ROAD_LIFT_M,
+            // ao = 3 at crown seam -> ao = 0 at outer kerb (activating shader edge_mask!),
+            // with gently outward-tilted camber normals.
+            for sign in [-1.0_f64, 1.0_f64] {
+                let inner_en = a + seg_normals[i] * (sign * inner);
+                let outer_en = a + seg_normals[i] * (sign * radius);
+                let inner_col = to_col(inner_en);
+                let outer_col = to_col(outer_en);
+                let delta_col = outer_col - inner_col;
+                let len2 = delta_col.length_squared();
+                let profile = if len2 > 1.0e-12 {
+                    let tilt_xz = delta_col / len2.sqrt();
+                    CrossProfile::Shoulder {
+                        inner_origin: inner_col,
+                        outward_inv: delta_col / len2,
+                        crown_m,
+                        tilt_xz,
+                        camber_tan,
+                    }
+                } else {
+                    CrossProfile::Flat { ao: 0 }
+                };
+                let (la, lb, ra, rb) = if sign < 0.0 {
+                    (
+                        a - na * radius,
+                        b - nb * radius,
+                        a - na * inner,
+                        b - nb * inner,
+                    )
+                } else {
+                    (
+                        a + na * inner,
+                        b + nb * inner,
+                        a + na * radius,
+                        b + nb * radius,
+                    )
+                };
+                if !add(vec![la, lb, rb, ra], p_shoulder, lift_m, profile) {
+                    return;
+                }
+            }
+        } else if !add(
+            vec![
+                a - na * radius,
+                b - nb * radius,
+                b + nb * radius,
+                a + na * radius,
+            ],
+            p_crown,
+            lift_m,
+            CrossProfile::Flat { ao: 3 },
+        ) {
             return;
         }
     }
-    // A shared round join has bounded reach regardless of turn angle and
-    // survives reversed ways, duplicate fragments, and short segments.
+
+    // Round end-caps & sharp-corner joins only where mitering does not apply.
     let sides = if simple {
         8
     } else {
-        ((std::f64::consts::TAU * radius / 1.25).ceil() as usize).clamp(12, 32)
+        ((std::f64::consts::TAU * radius / 1.5).ceil() as usize).clamp(10, 20)
     };
-    for &point in points {
-        if !add((0..sides)
-            .map(|index| {
-                let angle = index as f64 / sides as f64 * std::f64::consts::TAU;
-                point + DVec2::new(angle.cos(), angle.sin()) * radius
-            })
-            .collect())
-        {
+    let cap_profile = CrossProfile::Flat {
+        ao: if crowned { 0 } else { 3 },
+    };
+    for (i, &point) in pts.iter().enumerate() {
+        if !needs_round_cap[i] {
+            continue;
+        }
+        if !add(
+            (0..sides)
+                .map(|index| {
+                    let angle = index as f64 / sides as f64 * std::f64::consts::TAU;
+                    point + DVec2::new(angle.cos(), angle.sin()) * radius
+                })
+                .collect(),
+            p_cap,
+            lift_m,
+            cap_profile,
+        ) {
             return;
         }
     }
@@ -737,6 +1577,7 @@ fn difference_partition(polygon: &[DVec2], clip: &[DVec2]) -> Vec<Vec<DVec2>> {
     output
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit(
     mesh: &mut MeshBuffers,
     polygon: &[DVec2],
@@ -744,37 +1585,115 @@ fn emit(
     heights: [f64; 3],
     appearance: SurfaceAppearance,
     lift: f64,
+    profile: CrossProfile,
+    grid_scale_y: f64,
 ) {
     if polygon.len() < 3 {
         return;
     }
     let [a, b, c] = triangle;
     let denominator = (b - a).perp_dot(c - a);
-    let point = |p: DVec2| {
+    let base_point = |p: DVec2, extra_lift: f64| {
         let v = (p - a).perp_dot(c - a) / denominator;
         let w = (b - a).perp_dot(p - a) / denominator;
         DVec3::new(
             p.x,
-            heights[0] + (heights[1] - heights[0]) * v + (heights[2] - heights[0]) * w + lift,
+            heights[0]
+                + (heights[1] - heights[0]) * v
+                + (heights[2] - heights[0]) * w
+                + lift
+                + extra_lift,
             p.y,
         )
     };
-    let normal = (point(c) - point(a)).cross(point(b) - point(a)).normalize();
-    let payload = encode_surface_normal(
-        2 | (3 << 3) | (u32::from(appearance.material) << 5),
-        normal.as_vec3().to_array(),
-    );
+    let base_normal = (base_point(c, 0.0) - base_point(a, 0.0))
+        .cross(base_point(b, 0.0) - base_point(a, 0.0))
+        .normalize();
     let base = mesh.vertices.len() as u32;
-    mesh.vertices.extend(polygon.iter().map(|&p| SurfaceVertex {
-        pos: point(p).as_vec3().to_array(),
-        face_ao: payload,
-        rgba: [
-            appearance.tint[0],
-            appearance.tint[1],
-            appearance.tint[2],
-            255,
-        ],
-    }));
+    match profile {
+        CrossProfile::Flat { ao } => {
+            let payload = encode_surface_normal(
+                2 | ((ao & 3) << 3) | (u32::from(appearance.material) << 5),
+                base_normal.as_vec3().to_array(),
+            );
+            mesh.vertices.extend(polygon.iter().map(|&p| SurfaceVertex {
+                pos: base_point(p, 0.0).as_vec3().to_array(),
+                face_ao: payload,
+                rgba: [
+                    appearance.tint[0],
+                    appearance.tint[1],
+                    appearance.tint[2],
+                    255,
+                ],
+            }));
+        }
+        CrossProfile::Shoulder {
+            inner_origin,
+            outward_inv,
+            crown_m,
+            tilt_xz,
+            camber_tan,
+        } => {
+            let tilted = (base_normal
+                + DVec3::new(tilt_xz.x * camber_tan, 0.0, tilt_xz.y * camber_tan))
+            .normalize()
+            .as_vec3()
+            .to_array();
+            mesh.vertices.extend(polygon.iter().map(|&p| {
+                let u = (p - inner_origin).dot(outward_inv).clamp(0.0, 1.0);
+                let extra_lift = (crown_m * (1.0 - u)) / grid_scale_y;
+                let ao = ((1.0 - u) * 3.0).round().clamp(0.0, 3.0) as u32;
+                let payload = encode_surface_normal(
+                    2 | ((ao & 3) << 3) | (u32::from(appearance.material) << 5),
+                    tilted,
+                );
+                SurfaceVertex {
+                    pos: base_point(p, extra_lift).as_vec3().to_array(),
+                    face_ao: payload,
+                    rgba: [
+                        appearance.tint[0],
+                        appearance.tint[1],
+                        appearance.tint[2],
+                        255,
+                    ],
+                }
+            }));
+        }
+        CrossProfile::Apron {
+            inner_origin,
+            outward_inv,
+            wall_lift_m,
+            wall_shade,
+        } => {
+            let normal = base_normal.as_vec3().to_array();
+            mesh.vertices.extend(polygon.iter().map(|&p| {
+                let u = (p - inner_origin).dot(outward_inv).clamp(0.0, 1.0);
+                let extra_lift = (wall_lift_m * (1.0 - u)) / grid_scale_y;
+                let ao = (1.0 + u * 2.0).round().clamp(1.0, 3.0) as u32;
+                let shade = wall_shade + (1.0 - wall_shade) * u;
+                let payload = encode_surface_normal(
+                    2 | ((ao & 3) << 3) | (u32::from(appearance.material) << 5),
+                    normal,
+                );
+                SurfaceVertex {
+                    pos: base_point(p, extra_lift).as_vec3().to_array(),
+                    face_ao: payload,
+                    rgba: [
+                        (f64::from(appearance.tint[0]) * shade)
+                            .round()
+                            .clamp(0.0, 255.0) as u8,
+                        (f64::from(appearance.tint[1]) * shade)
+                            .round()
+                            .clamp(0.0, 255.0) as u8,
+                        (f64::from(appearance.tint[2]) * shade)
+                            .round()
+                            .clamp(0.0, 255.0) as u8,
+                        255,
+                    ],
+                }
+            }));
+        }
+    }
     for index in 1..polygon.len().saturating_sub(1) {
         mesh.indices
             .extend([base, base + index as u32 + 1, base + index as u32]);
@@ -893,6 +1812,8 @@ mod tests {
                     tint: [80; 3],
                 },
                 0.03,
+                CrossProfile::Flat { ao: 3 },
+                1.0,
             );
         }
         assert!(mesh.vertices.is_empty());
@@ -954,14 +1875,13 @@ mod tests {
                 .is_some_and(|surface| !surface.mesh.indices.is_empty())
         };
         let cases = [
-            (11, RoadClass::Highway, RoadDetail::Generic, true),
-            (11, RoadClass::Major, RoadDetail::Generic, false),
-            (12, RoadClass::Major, RoadDetail::Generic, true),
-            (12, RoadClass::Medium, RoadDetail::Generic, false),
-            (13, RoadClass::Minor, RoadDetail::Generic, true),
-            (13, RoadClass::Service, RoadDetail::Generic, false),
-            (14, RoadClass::Path, RoadDetail::Generic, true),
-            (14, RoadClass::Path, RoadDetail::Sidewalk, false),
+            (11, RoadClass::Highway, RoadDetail::Generic, false),
+            (12, RoadClass::Highway, RoadDetail::Generic, true),
+            (12, RoadClass::Major, RoadDetail::Generic, false),
+            (13, RoadClass::Medium, RoadDetail::Generic, true),
+            (13, RoadClass::Minor, RoadDetail::Generic, false),
+            (14, RoadClass::Service, RoadDetail::Generic, true),
+            (14, RoadClass::Path, RoadDetail::Generic, false),
             (15, RoadClass::Path, RoadDetail::Sidewalk, true),
         ];
         for (level, class, detail, expected) in cases {
@@ -990,15 +1910,31 @@ mod tests {
             &[[-100.0, -40.0], [0.0, 1.0], [100.0, 55.0]],
             RoadClass::Minor,
         ));
-        let surface = build_test(&frame, &pack, &terrain, &[]).unwrap();
+        let surface = build_ribbons::<true>(&frame, &pack, &terrain, &[], &[], false, 256).unwrap();
+        let crown = crown_height_m(RoadClass::Minor, 19);
+        let mut has_outer_ao0 = false;
+        let mut has_crown_ao3 = false;
         for vertex in &surface.mesh.vertices {
             let [x, y, z] = vertex.pos.map(f64::from);
             let ground = collision.sample_local(x, z).unwrap();
+            let lift_m = (y - ground) * frame.grid_scale.y;
             assert!(
-                (y - ground - ROAD_LIFT_M / frame.grid_scale.y).abs() < 1.0e-5,
-                "{x}/{z}: road {y}, ground {ground}"
+                lift_m >= ROAD_LIFT_M - 1.0e-3 && lift_m <= ROAD_LIFT_M + crown + 1.0e-3,
+                "{x}/{z}: road lift_m {lift_m}, expected [{ROAD_LIFT_M}, {}]",
+                ROAD_LIFT_M + crown
             );
+            let ao = (vertex.face_ao >> 3) & 3;
+            has_outer_ao0 |= ao == 0;
+            has_crown_ao3 |= ao == 3 && lift_m > ROAD_LIFT_M + crown * 0.8;
         }
+        assert!(
+            has_outer_ao0,
+            "crowned road outer edges must emit ao = 0 for edge_mask"
+        );
+        assert!(
+            has_crown_ao3,
+            "crowned road center must emit ao = 3 at crown height"
+        );
     }
 
     #[test]
@@ -1010,7 +1946,8 @@ mod tests {
             .push(road(&[[-1000.0, 0.0], [1000.0, 0.0]], RoadClass::Minor));
         pack.roads
             .push(road(&[[0.0, -1000.0], [0.0, 1000.0]], RoadClass::Major));
-        let surface = build_test(&frame, &pack, &terrain(&frame), &[]).unwrap();
+        let surface =
+            build_ribbons::<true>(&frame, &pack, &terrain(&frame), &[], &[], false, 256).unwrap();
         for row in 0..35 {
             for column in 0..35 {
                 let point = DVec2::new(
@@ -1090,14 +2027,16 @@ mod tests {
     }
 
     #[test]
-    fn rail_pair_has_standard_gauge_and_no_synthesized_bed() {
+    fn rail_pair_has_standard_gauge_ballast_and_sleepers() {
         let frame = frame(19, 47.0, 8.0);
         let projection = projection(&frame);
         let mut pack = FeaturePack::empty();
         pack.roads
             .push(road(&[[-100.0, 0.0], [100.0, 0.0]], RoadClass::Rail));
-        let surface = build_test(&frame, &pack, &terrain(&frame), &[]).unwrap();
-        for vertex in &surface.mesh.vertices {
+        // Base ribbon pass keeps exact standard-gauge steel strips (for level crossings & coarse LOD).
+        let ribbons =
+            build_ribbons::<true>(&frame, &pack, &terrain(&frame), &[], &[], false, 256).unwrap();
+        for vertex in &ribbons.mesh.vertices {
             assert_eq!((vertex.face_ao >> 5) & 255, u32::from(material::STEEL));
             let en = to_en(
                 &projection,
@@ -1109,7 +2048,20 @@ mod tests {
             );
         }
         let middle = projection.to_cols([0.123, 0.0]).map(f64::from);
-        assert!(covering(&surface.mesh, DVec2::from_array(middle)).is_empty());
+        assert!(covering(&ribbons.mesh, DVec2::from_array(middle)).is_empty());
+
+        // Full road_surface::build appends crushed-stone ballast prism, sleepers & extruded steel rails.
+        let full = build_test(&frame, &pack, &terrain(&frame), &[]).unwrap();
+        let has_mat = |m: u8| {
+            full.mesh
+                .vertices
+                .iter()
+                .any(|v| ((v.face_ao >> 5) & 255) == u32::from(m))
+        };
+        assert!(has_mat(material::STEEL));
+        assert!(has_mat(material::GRAVEL_PATH));
+        assert!(has_mat(material::TIMBER_WALL) || has_mat(material::CONCRETE_PATH));
+
         let loop_points = [
             DVec2::ZERO,
             DVec2::new(20.0, 0.0),
@@ -1120,6 +2072,50 @@ mod tests {
         let offset = offset_polyline(&loop_points, RAIL_OFFSET_M);
         assert_eq!(offset[0], *offset.last().unwrap());
         assert!(offset.iter().all(|point| point.is_finite()));
+    }
+
+    #[test]
+    fn pier_ways_are_excluded_from_road_surface() {
+        let frame = frame(17, 45.44, 12.33);
+        let mut pack = FeaturePack::empty();
+        let mut pier = road(&[[-60.0, 0.0], [60.0, 0.0]], RoadClass::Path);
+        pier.profile.detail = RoadDetail::Pier;
+        pack.roads.push(pier);
+        assert!(
+            build_test(&frame, &pack, &terrain(&frame), &[]).is_none(),
+            "RoadDetail::Pier must be skipped by road_surface so harbor_anchors builds 3D piers"
+        );
+    }
+
+    #[test]
+    fn mitered_gentle_curve_avoids_interior_round_disc_spam() {
+        let frame = frame(15, 47.0, 8.0);
+        let projection = projection(&frame);
+        let pts: Vec<DVec2> = (0..12)
+            .map(|i| {
+                let x = -40.0 + i as f64 * 8.0;
+                let y = (i as f64 * 0.15).sin() * 3.0;
+                DVec2::new(x, y)
+            })
+            .collect();
+        let mut primitives = Vec::new();
+        stroke(
+            &pts,
+            3.5,
+            road_appearance(RoadClass::Minor, 0.5, 1.0),
+            priority(RoadClass::Minor),
+            ROAD_LIFT_M,
+            0.0,
+            &projection,
+            &mut primitives,
+            false,
+        );
+        // 11 mitered segments + at most 2 open end-caps (<= 13), vs 11 + 12 = 23 with disc spam.
+        assert!(
+            primitives.len() <= 13,
+            "gentle curve emitted {} primitives; expected <= 13 mitered quads + end caps",
+            primitives.len()
+        );
     }
 
     #[test]
@@ -1280,6 +2276,7 @@ mod tests {
                     kind: BuildingKind::Building,
                     roof_shape: None,
                     use_kind: Default::default(),
+                    landmark_role: Default::default(),
                 });
             }
         }
@@ -1692,5 +2689,158 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn urban_roads_emit_non_overlapping_sidewalks_while_rural_roads_do_not() {
+        // Urban context (NYC Midtown) at L16: intersecting Major & Minor roads
+        // must get flanking sidewalks without overlapping triangles.
+        let urban_frame = frame(16, 40.758, -73.985);
+        let proj = projection(&urban_frame);
+        let mut pack = FeaturePack::empty();
+        pack.roads
+            .push(road(&[[-200.0, 0.0], [200.0, 0.0]], RoadClass::Minor));
+        pack.roads
+            .push(road(&[[0.0, -200.0], [0.0, 200.0]], RoadClass::Major));
+        let surface = build_test(&urban_frame, &pack, &terrain(&urban_frame), &[]).unwrap();
+        let has_sidewalk = surface
+            .mesh
+            .vertices
+            .iter()
+            .any(|v| ((v.face_ao >> 5) & 0xff) as u8 == material::CONCRETE_PATH);
+        assert!(has_sidewalk, "urban L16 roads must emit concrete sidewalks");
+        for row in 0..24 {
+            for col in 0..24 {
+                let pt = DVec2::new(
+                    (col as f64 + 0.37) / 24.0 * N as f64,
+                    (row as f64 + 0.61) / 24.0 * N as f64,
+                );
+                let covers = covering(&surface.mesh, pt);
+                assert!(
+                    covers.len() <= 1,
+                    "overlapping road/sidewalk triangles at {:?}: {}",
+                    to_en(&proj, pt),
+                    covers.len()
+                );
+            }
+        }
+
+        // Rural context (Swiss Alps) with no buildings or urban ground: zero sidewalks.
+        let rural_frame = frame(16, 47.0, 8.0);
+        let rural_surface = build_test(&rural_frame, &pack, &terrain(&rural_frame), &[]).unwrap();
+        let rural_sidewalk = rural_surface.mesh.vertices.iter().any(|v| {
+            matches!(
+                ((v.face_ao >> 5) & 0xff) as u8,
+                material::CONCRETE_PATH | material::STONE_PAVING | material::STONE_SLAB
+            )
+        });
+        assert!(
+            !rural_sidewalk,
+            "isolated rural roads without buildings must not emit urban sidewalks"
+        );
+    }
+
+    #[test]
+    fn building_aprons_ground_urban_footprints_and_respect_steep_cliffs_and_rural_style() {
+        use vearth_data::vectors::Building;
+
+        let make_box = |x0: f32, y0: f32, x1: f32, y1: f32, use_kind: BuildingUse| Building {
+            rings: vec![vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]]],
+            location_rad: None,
+            height_m: 14.0,
+            min_height_m: 0.0,
+            seed: 42,
+            kind: BuildingKind::Building,
+            roof_shape: None,
+            use_kind,
+            landmark_role: Default::default(),
+        };
+
+        // Flat urban building at L17 (Boulder, CO) with no roads: emits concrete
+        // apron strictly outside the building footprint, with contact AO gradient.
+        let flat_frame = frame(17, 40.015, -105.2705);
+        let flat_terrain = TerrainSurfaceData {
+            heights_m: Box::new([1650.0; (N + 1) * (N + 1)]),
+            shading: None,
+            source_columns: [u32::MAX; N],
+        };
+        let mut pack = FeaturePack::empty();
+        pack.buildings
+            .push(make_box(-8.0, -6.0, 8.0, 6.0, BuildingUse::Commercial));
+        let surface = build_test(&flat_frame, &pack, &flat_terrain, &[]).unwrap();
+        assert!(
+            !surface.mesh.indices.is_empty(),
+            "urban building must emit apron"
+        );
+        let proj = projection(&flat_frame);
+        let center_col = proj.to_cols([0.0, 0.0]);
+        assert!(
+            covering(
+                &surface.mesh,
+                DVec2::new(f64::from(center_col[0]), f64::from(center_col[1]))
+            )
+            .is_empty(),
+            "building interior must be subtracted from its apron"
+        );
+        let outside_col = proj.to_cols([8.8, 0.0]);
+        assert_eq!(
+            covering(
+                &surface.mesh,
+                DVec2::new(f64::from(outside_col[0]), f64::from(outside_col[1]))
+            )
+            .len(),
+            1,
+            "exterior apron perimeter must be covered once"
+        );
+        let has_contact_ao = surface
+            .mesh
+            .vertices
+            .iter()
+            .any(|v| ((v.face_ao >> 3) & 3) == 1);
+        let has_outer_ao = surface
+            .mesh
+            .vertices
+            .iter()
+            .any(|v| ((v.face_ao >> 3) & 3) == 3);
+        assert!(
+            has_contact_ao && has_outer_ao,
+            "apron must carry contact AO gradient"
+        );
+
+        // Utility structure emits zero apron.
+        let mut utility_pack = FeaturePack::empty();
+        utility_pack
+            .buildings
+            .push(make_box(-8.0, -6.0, 8.0, 6.0, BuildingUse::Utility));
+        assert!(
+            build_test(&flat_frame, &utility_pack, &flat_terrain, &[]).is_none(),
+            "utility structures must not emit aprons"
+        );
+
+        // Steep cliff (> 25 deg slope) emits zero ground apron.
+        let steep_terrain = TerrainSurfaceData {
+            heights_m: Box::new(std::array::from_fn(|idx| {
+                let x = (idx % (N + 1)) as f32;
+                1650.0 + x * flat_frame.grid_scale.x as f32 * 0.65
+            })),
+            shading: None,
+            source_columns: [u32::MAX; N],
+        };
+        assert!(
+            build_test(&flat_frame, &pack, &steep_terrain, &[]).is_none(),
+            "steep cliffs must skip flat ground aprons"
+        );
+
+        // Rural barn uses compacted gravel instead of urban concrete.
+        let rural_frame = frame(17, 47.0, 8.0);
+        let rural_surface = build_test(&rural_frame, &pack, &flat_terrain, &[]).unwrap();
+        assert!(
+            rural_surface
+                .mesh
+                .vertices
+                .iter()
+                .all(|v| ((v.face_ao >> 5) & 0xff) as u8 == material::GRAVEL_PATH),
+            "rural buildings must use gravel rather than urban concrete"
+        );
     }
 }

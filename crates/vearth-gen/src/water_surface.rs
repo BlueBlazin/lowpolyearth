@@ -112,6 +112,16 @@ fn watercourse_creates_surface(
 const DATUM_STEP_M: f64 = 64.0;
 const MAX_TRIANGLES: usize = 131_072;
 const MAX_PIECES: usize = 2048;
+/// At L11..L19, uniform deep open-ocean cells decimate their interior to 8x8
+/// while retaining all 32-segment outer perimeter vertices (177 verts, 224 tris
+/// vs 1,089 verts / 2,048 tris) so adjacent 32x32 coastal water cells share
+/// identical boundary vertices with zero T-junction cracks on the curved globe.
+const OPEN_OCEAN_DECIMATE_MIN_LEVEL: u8 = 11;
+const OPEN_OCEAN_DECIMATE_STEP: usize = 4;
+const OPEN_OCEAN_DECIMATE_GRID: usize = N / OPEN_OCEAN_DECIMATE_STEP;
+/// Strictly deeper than seabed refraction (< 14 m) and ocean coastal surf
+/// probes (< 39.5 m), matching the renderer's `OPEN_OCEAN_FAST` batch gate.
+const OPEN_OCEAN_MIN_OPTICAL_DEPTH_M: f32 = 40.0;
 
 /// Vertices share the cell-k0 render grid exactly. Depth is an inferred optical
 /// and bed-conditioning value, not a claim of measured navigable depth.
@@ -203,6 +213,79 @@ fn water_class(kind: WaterRegionKind) -> u32 {
     }
 }
 
+/// 2-bit water optical regime packed into `face_ao` bits `3..=4` on water
+/// vertices (backward-compatible with legacy `ao = 3` cached chunks):
+/// - `3`: Temperate / Fjord / Open Ocean (default)
+/// - `1`: Tropical / Coral Lagoon (warm tropical oceans & reefs)
+/// - `2`: Glacial Rock-Flour Alpine Lake (high-alpine cold turquoise lakes)
+/// - `0`: Sediment / Turbid / Tannin (arid savanna / warm lowland rivers)
+fn water_optics_class(
+    lat: f64,
+    lon: f64,
+    surface_alt_m: f64,
+    optical_depth_m: f32,
+    kind: WaterRegionKind,
+    tint: [u8; 3],
+) -> u32 {
+    if kind.is_ocean() || kind == WaterRegionKind::Reef {
+        let abs_lat = lat.to_degrees().abs();
+        let climate = crate::climate_at(lat, lon, 0.0);
+        // Turbid estuarine/mangrove bays have dark or greenish-brown tints
+        // rather than clear blue/turquoise coral reef water.
+        let turbid_estuary =
+            tint[0] >= tint[2] || tint[1] >= tint[2].saturating_add(12) || tint[2] < 80;
+        if kind == WaterRegionKind::Reef
+            || (abs_lat < 24.5
+                && !turbid_estuary
+                && optical_depth_m < 45.0
+                && (optical_depth_m < 38.0 || (climate.temp_c >= 22.0 && climate.humidity >= 0.40)))
+        {
+            return 1;
+        }
+        let sediment_tint =
+            tint[0] >= tint[2].saturating_add(6) && tint[1] >= tint[2].saturating_add(8);
+        if sediment_tint {
+            return 0;
+        }
+        return 3;
+    }
+
+    let climate = crate::climate_at(lat, lon, surface_alt_m as f32);
+    let is_channel = matches!(kind, WaterRegionKind::River | WaterRegionKind::Canal);
+    let glacial_turquoise_tint =
+        tint[1] >= 85 && tint[2] >= 85 && tint[1] >= tint[0].saturating_add(35);
+    if (!is_channel
+        && ((surface_alt_m >= 900.0 && climate.temp_c <= 7.0)
+            || (surface_alt_m >= 450.0 && climate.temp_c <= 3.5)))
+        || (glacial_turquoise_tint && climate.temp_c <= 10.0)
+    {
+        return 2;
+    }
+
+    let sediment_tint =
+        tint[0] >= tint[2].saturating_add(6) && tint[1] >= tint[2].saturating_add(8);
+    let arid_inland = climate.arid >= 0.52 && climate.humidity <= 0.55;
+    let warm_lowland_channel = climate.temp_c >= 21.0
+        && surface_alt_m < 650.0
+        && matches!(
+            kind,
+            WaterRegionKind::River
+                | WaterRegionKind::Canal
+                | WaterRegionKind::Basin
+                | WaterRegionKind::Drainage
+        );
+    let warm_coastal_marsh = !is_channel
+        && surface_alt_m < 15.0
+        && optical_depth_m < 4.5
+        && climate.temp_c >= 21.0
+        && climate.humidity >= 0.65;
+    if sediment_tint || arid_inland || warm_lowland_channel || warm_coastal_marsh {
+        return 0;
+    }
+
+    3
+}
+
 /// Global angular keys make the inferred datum independent of the caller's
 /// cell, source tile clipping, and rendering level. Longitude keys wrap.
 struct Datum<'a> {
@@ -287,6 +370,7 @@ fn build_with_policy<const COALESCED: bool>(
     build_corrected::<COALESCED>(frame, terrain, pack, elev_geo, appearance, &|_, _, h| h)
 }
 
+#[cfg(test)]
 pub(crate) fn build_corrected<const COALESCED: bool>(
     frame: &ChunkFrame,
     terrain: &TerrainSurfaceData,
@@ -295,6 +379,500 @@ pub(crate) fn build_corrected<const COALESCED: bool>(
     appearance: &dyn Fn(f64, f64, f32, f32, WaterRegionKind) -> SurfaceAppearance,
     inland_height: &dyn Fn(f64, f64, f64) -> f64,
 ) -> WaterGeometry {
+    build_corrected_with_optical_depth::<COALESCED>(
+        frame,
+        terrain,
+        pack,
+        elev_geo,
+        appearance,
+        inland_height,
+        &|_, _, depth, _| depth,
+    )
+}
+
+fn ocean_rings_bbox(rings: &vearth_data::vectors::Rings) -> [f32; 4] {
+    let mut b = [
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    for ring in rings {
+        for &p in ring {
+            b[0] = b[0].min(p[0]);
+            b[1] = b[1].min(p[1]);
+            b[2] = b[2].max(p[0]);
+            b[3] = b[3].max(p[1]);
+        }
+    }
+    b
+}
+
+fn point_in_ocean_rings(p: [f32; 2], rings: &vearth_data::vectors::Rings) -> bool {
+    let mut inside = false;
+    for ring in rings {
+        if ring.len() < 3 {
+            continue;
+        }
+        for i in 0..ring.len() {
+            let a = ring[i];
+            let b = ring[(i + 1) % ring.len()];
+            if (a[1] > p[1]) != (b[1] > p[1]) {
+                let t = (p[1] - a[1]) / (b[1] - a[1]);
+                if p[0] < a[0] + t * (b[0] - a[0]) {
+                    inside = !inside;
+                }
+            }
+        }
+    }
+    inside
+}
+
+fn ocean_distance_m(
+    p: [f32; 2],
+    ocean_polys: &[(&vearth_data::vectors::Rings, [f32; 4])],
+    max_r: f32,
+) -> Option<f64> {
+    let mut best_d2 = max_r * max_r;
+    let mut found = false;
+    for &(rings, bb) in ocean_polys {
+        if p[0] < bb[0] - max_r
+            || p[0] > bb[2] + max_r
+            || p[1] < bb[1] - max_r
+            || p[1] > bb[3] + max_r
+        {
+            continue;
+        }
+        if point_in_ocean_rings(p, rings) {
+            return Some(0.0);
+        }
+        for ring in rings {
+            if ring.len() < 2 {
+                continue;
+            }
+            for i in 0..ring.len() {
+                let a = ring[i];
+                let b = ring[(i + 1) % ring.len()];
+                let dx = b[0] - a[0];
+                let dy = b[1] - a[1];
+                let len2 = dx * dx + dy * dy;
+                let d2 = if len2 <= 1e-12 {
+                    (p[0] - a[0]).powi(2) + (p[1] - a[1]).powi(2)
+                } else {
+                    let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2).clamp(0.0, 1.0);
+                    let qx = a[0] + t * dx;
+                    let qy = a[1] + t * dy;
+                    (p[0] - qx).powi(2) + (p[1] - qy).powi(2)
+                };
+                if d2 <= best_d2 {
+                    best_d2 = d2;
+                    found = true;
+                }
+            }
+        }
+    }
+    found.then(|| f64::from(best_d2.sqrt()))
+}
+
+fn polygon_area(polygon: &[DVec2]) -> f64 {
+    if polygon.len() < 3 {
+        return 0.0;
+    }
+    let mut twice = 0.0;
+    for i in 0..polygon.len() {
+        let a = polygon[i];
+        let b = polygon[(i + 1) % polygon.len()];
+        twice += a.perp_dot(b);
+    }
+    twice.abs() * 0.5
+}
+
+/// Returns true iff `regions` consists solely of non-line `WaterRegionKind::Ocean`
+/// polygons whose union covers the entire `[0, N] x [0, N]` cell with zero gaps.
+fn regions_cover_full_cell(regions: &[Region]) -> bool {
+    use crate::road_surface::{canonical, difference};
+    if regions.is_empty()
+        || regions
+            .iter()
+            .any(|r| r.kind != WaterRegionKind::Ocean || r.line || r.polygon.len() < 3)
+    {
+        return false;
+    }
+    let cell_area = (N * N) as f64;
+    let total_area: f64 = regions.iter().map(|r| polygon_area(&r.polygon)).sum();
+    if total_area < cell_area - 1e-4 {
+        return false;
+    }
+    if regions.len() == 1 {
+        let in_bounds = regions[0].polygon.iter().all(|p| {
+            p.is_finite()
+                && p.x >= -1e-6
+                && p.x <= N as f64 + 1e-6
+                && p.y >= -1e-6
+                && p.y <= N as f64 + 1e-6
+        });
+        return in_bounds;
+    }
+    if regions.len() > 16 {
+        return false;
+    }
+    let mut remaining = vec![canonical(vec![
+        DVec2::new(0.0, 0.0),
+        DVec2::new(N as f64, 0.0),
+        DVec2::new(N as f64, N as f64),
+        DVec2::new(0.0, N as f64),
+    ])];
+    for region in regions {
+        remaining = remaining
+            .into_iter()
+            .flat_map(|piece| difference(&piece, &region.polygon))
+            .collect();
+        if remaining.is_empty() {
+            return true;
+        }
+        if remaining.len() > 64 {
+            return false;
+        }
+    }
+    remaining.is_empty()
+}
+
+#[derive(Clone, Copy)]
+struct OpenOceanCorner {
+    offset: f64,
+    depth: f32,
+    rgba: [u8; 4],
+}
+
+fn try_build_open_ocean_decimated(
+    frame: &ChunkFrame,
+    original: &[f32; (N + 1) * (N + 1)],
+    inferred_ocean: bool,
+    regions: &[Region],
+    complete: bool,
+    appearance: &dyn Fn(f64, f64, f32, f32, WaterRegionKind) -> SurfaceAppearance,
+    optical_depth: &dyn Fn(f64, f64, f32, WaterRegionKind) -> f32,
+) -> Option<WaterGeometry> {
+    if frame.addr.cell.level < OPEN_OCEAN_DECIMATE_MIN_LEVEL || !complete {
+        return None;
+    }
+    if inferred_ocean {
+        if !original.iter().all(|&h| h.is_finite() && h <= -2.0) {
+            return None;
+        }
+    } else {
+        if !original.iter().all(|&h| h.is_finite() && h <= 0.5) {
+            return None;
+        }
+        if !regions_cover_full_cell(regions) {
+            return None;
+        }
+    }
+
+    let sample_corner = |x: usize, z: usize| -> Option<OpenOceanCorner> {
+        let ground = f64::from(original[z * (N + 1) + x]);
+        let depth = (-ground).max(0.0) as f32;
+        let (a, b) = frame.column_latlon(x as f64 / N as f64, z as f64 / N as f64);
+        let opt_depth = optical_depth(a, b, depth, WaterRegionKind::Ocean).max(0.0);
+        if !opt_depth.is_finite() || opt_depth < OPEN_OCEAN_MIN_OPTICAL_DEPTH_M {
+            return None;
+        }
+        let app = appearance(
+            a,
+            b,
+            depth,
+            (1.0 - depth / 8.0).clamp(0.0, 1.0),
+            WaterRegionKind::Ocean,
+        );
+        let optics = water_optics_class(a, b, 0.0, opt_depth, WaterRegionKind::Ocean, app.tint);
+        // Restrict fast-path strictly to temperate / deep open ocean (class 3);
+        // tropical coral lagoons (1) and turbid/sediment bays (0) keep 32x32.
+        if optics != 3 {
+            return None;
+        }
+        let opt_depth_u8 = crate::water_color::encode_optical_depth_u8(opt_depth);
+        let (_, offset) = frame.column_surface(x as f64 / N as f64, z as f64 / N as f64);
+        Some(OpenOceanCorner {
+            offset,
+            depth,
+            rgba: [app.tint[0], app.tint[1], app.tint[2], opt_depth_u8],
+        })
+    };
+
+    // Cheap 5-point reject before evaluating the full 33x33 corner grid.
+    for (x, z) in [(0, 0), (N, 0), (N, N), (0, N), (N / 2, N / 2)] {
+        sample_corner(x, z)?;
+    }
+
+    let edge = N + 1;
+    let mut corners = Vec::with_capacity(edge * edge);
+    for z in 0..=N {
+        for x in 0..=N {
+            corners.push(sample_corner(x, z)?);
+        }
+    }
+
+    // Verify every intermediate 33x33 sample matches piecewise-linear interpolation
+    // of the 8x8 decimated triangulation within <= 1 LSB tint, <= 2 LSB optical
+    // depth, and <= 0.02 m Earth-curvature sagitta.
+    let step = OPEN_OCEAN_DECIMATE_STEP;
+    let inv_step = 1.0 / step as f64;
+    for bz in (0..N).step_by(step) {
+        for bx in (0..N).step_by(step) {
+            let c00 = corners[bz * edge + bx];
+            let c10 = corners[bz * edge + bx + step];
+            let c11 = corners[(bz + step) * edge + bx + step];
+            let c01 = corners[(bz + step) * edge + bx];
+            for dz in 0..=step {
+                let fz = dz as f64 * inv_step;
+                for dx in 0..=step {
+                    if (dx == 0 || dx == step) && (dz == 0 || dz == step) {
+                        continue;
+                    }
+                    let fx = dx as f64 * inv_step;
+                    let c = corners[(bz + dz) * edge + (bx + dx)];
+                    let tri = |v00: f64, v10: f64, v11: f64, v01: f64| {
+                        if dz <= dx {
+                            v00 + (v10 - v00) * fx + (v11 - v10) * fz
+                        } else {
+                            v00 + (v11 - v01) * fx + (v01 - v00) * fz
+                        }
+                    };
+                    let interp_offset = tri(c00.offset, c10.offset, c11.offset, c01.offset);
+                    if (c.offset - interp_offset).abs() > 0.02 {
+                        return None;
+                    }
+                    for ch in 0..3 {
+                        let interp_ch = tri(
+                            f64::from(c00.rgba[ch]),
+                            f64::from(c10.rgba[ch]),
+                            f64::from(c11.rgba[ch]),
+                            f64::from(c01.rgba[ch]),
+                        );
+                        if (f64::from(c.rgba[ch]) - interp_ch).abs() > 1.0 {
+                            return None;
+                        }
+                    }
+                    let interp_depth = tri(
+                        f64::from(c00.rgba[3]),
+                        f64::from(c10.rgba[3]),
+                        f64::from(c11.rgba[3]),
+                        f64::from(c01.rgba[3]),
+                    );
+                    if (f64::from(c.rgba[3]) - interp_depth).abs() > 2.0 {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+
+    let grid = OPEN_OCEAN_DECIMATE_GRID;
+    let face_ao = 2
+        | (3 << 3)
+        | (u32::from(material::WATER) << 5)
+        | (water_class(WaterRegionKind::Ocean) << 13);
+
+    // Emit a watertight border-stitched mesh:
+    // - All 128 outer perimeter vertices at exact 32-segment spacing (so adjacent
+    //   32x32 coastal water cells share identical edge vertices with zero gaps).
+    // - 7x7 = 49 interior vertices on the coarse 4-step lattice (x,z in 4..=28).
+    // Total: 177 vertices, 224 triangles (~9.1x fewer triangles than 32x32).
+    let mut vertex_index = [u32::MAX; (N + 1) * (N + 1)];
+    let mut vertices = Vec::with_capacity(4 * N + (grid - 1) * (grid - 1));
+    let mut depths = Vec::with_capacity(4 * N + (grid - 1) * (grid - 1));
+    let mut ensure_vertex = |x: usize, z: usize| -> u32 {
+        let key = z * edge + x;
+        let existing = vertex_index[key];
+        if existing != u32::MAX {
+            return existing;
+        }
+        let idx = vertices.len() as u32;
+        let c = corners[key];
+        vertices.push(SurfaceVertex {
+            pos: [x as f32, (c.offset / frame.grid_scale.y) as f32, z as f32],
+            face_ao,
+            rgba: c.rgba,
+        });
+        depths.push(c.depth);
+        vertex_index[key] = idx;
+        idx
+    };
+
+    // Populate outer perimeter first, then interior coarse lattice.
+    for x in 0..=N {
+        ensure_vertex(x, 0);
+        ensure_vertex(x, N);
+    }
+    for z in 1..N {
+        ensure_vertex(0, z);
+        ensure_vertex(N, z);
+    }
+    for gz in 1..grid {
+        let z = gz * step;
+        for gx in 1..grid {
+            ensure_vertex(gx * step, z);
+        }
+    }
+
+    let inner_quads = (grid - 2) * (grid - 2);
+    let tri_count = inner_quads * 2 + 4 * (grid - 2) * (step + 1) + 4 * (2 * step);
+    let mut indices = Vec::with_capacity(tri_count * 3);
+    let mut triangles = Vec::with_capacity(tri_count);
+    let mut push_tri = |ids: [u32; 3]| {
+        let triangle = ids.map(|j| vertices[j as usize].pos);
+        let p = triangle.map(|p| DVec3::from_array(p.map(f64::from)));
+        if (p[1] - p[0]).cross(p[2] - p[0]).length_squared() < 1e-20 {
+            return;
+        }
+        indices.extend(ids);
+        triangles.push(WaterTriangle {
+            vertices: triangle,
+            kind: WaterRegionKind::Ocean,
+            depth_m: (depths[ids[0] as usize] + depths[ids[1] as usize] + depths[ids[2] as usize])
+                / 3.0,
+        });
+    };
+    let vid = |x: usize, z: usize| vertex_index[z * edge + x];
+
+    // 1. Coarse 6x6 interior quads ([4..28] x [4..28]).
+    for gz in 1..(grid - 1) {
+        let z0 = gz * step;
+        let z1 = z0 + step;
+        for gx in 1..(grid - 1) {
+            let x0 = gx * step;
+            let x1 = x0 + step;
+            let v0 = vid(x0, z0);
+            let v1 = vid(x1, z0);
+            let v2 = vid(x1, z1);
+            let v3 = vid(x0, z1);
+            push_tri([v0, v2, v1]);
+            push_tri([v0, v3, v2]);
+        }
+    }
+
+    // 2. Four conformal border strips stitching the 32-segment outer edges
+    //    to the 4-step interior ring (5 triangles per 4-unit segment, +Y normal).
+    let half = step / 2;
+    for g in 1..(grid - 1) {
+        let s0 = g * step;
+        let s1 = s0 + step;
+        let sm = s0 + half;
+
+        // Top strip (z in 0..=step, x in s0..=s1)
+        let b0 = vid(s0, step);
+        let b1 = vid(s1, step);
+        for dx in 0..half {
+            push_tri([vid(s0 + dx, 0), b0, vid(s0 + dx + 1, 0)]);
+        }
+        push_tri([vid(sm, 0), b0, b1]);
+        for dx in half..step {
+            push_tri([vid(s0 + dx, 0), b1, vid(s0 + dx + 1, 0)]);
+        }
+
+        // Bottom strip (z in N-step..=N, x in s0..=s1)
+        let b0 = vid(s0, N - step);
+        let b1 = vid(s1, N - step);
+        for dx in 0..half {
+            push_tri([b0, vid(s0 + dx, N), vid(s0 + dx + 1, N)]);
+        }
+        push_tri([b0, vid(sm, N), b1]);
+        for dx in half..step {
+            push_tri([b1, vid(s0 + dx, N), vid(s0 + dx + 1, N)]);
+        }
+
+        // Left strip (x in 0..=step, z in s0..=s1)
+        let b0 = vid(step, s0);
+        let b1 = vid(step, s1);
+        for dz in 0..half {
+            push_tri([vid(0, s0 + dz), vid(0, s0 + dz + 1), b0]);
+        }
+        push_tri([vid(0, sm), b1, b0]);
+        for dz in half..step {
+            push_tri([vid(0, s0 + dz), vid(0, s0 + dz + 1), b1]);
+        }
+
+        // Right strip (x in N-step..=N, z in s0..=s1)
+        let b0 = vid(N - step, s0);
+        let b1 = vid(N - step, s1);
+        for dz in 0..half {
+            push_tri([b0, vid(N, s0 + dz + 1), vid(N, s0 + dz)]);
+        }
+        push_tri([b0, b1, vid(N, sm)]);
+        for dz in half..step {
+            push_tri([b1, vid(N, s0 + dz + 1), vid(N, s0 + dz)]);
+        }
+    }
+
+    // 3. Four corner fans connecting each inner corner to its 8 outer boundary edges.
+    // Top-Left [0..step] x [0..step]
+    let c_tl = vid(step, step);
+    let mut tl_ring = Vec::with_capacity(2 * step + 1);
+    for x in (0..=step).rev() {
+        tl_ring.push(vid(x, 0));
+    }
+    for z in 1..=step {
+        tl_ring.push(vid(0, z));
+    }
+    for w in tl_ring.windows(2) {
+        push_tri([c_tl, w[0], w[1]]);
+    }
+
+    // Bottom-Left [0..step] x [N-step..N]
+    let c_bl = vid(step, N - step);
+    let mut bl_ring = Vec::with_capacity(2 * step + 1);
+    for z in (N - step)..=N {
+        bl_ring.push(vid(0, z));
+    }
+    for x in 1..=step {
+        bl_ring.push(vid(x, N));
+    }
+    for w in bl_ring.windows(2) {
+        push_tri([c_bl, w[0], w[1]]);
+    }
+
+    // Bottom-Right [N-step..N] x [N-step..N]
+    let c_br = vid(N - step, N - step);
+    let mut br_ring = Vec::with_capacity(2 * step + 1);
+    for x in (N - step)..=N {
+        br_ring.push(vid(x, N));
+    }
+    for z in (N - step..N).rev() {
+        br_ring.push(vid(N, z));
+    }
+    for w in br_ring.windows(2) {
+        push_tri([c_br, w[0], w[1]]);
+    }
+
+    // Top-Right [N-step..N] x [0..step]
+    let c_tr = vid(N - step, step);
+    let mut tr_ring = Vec::with_capacity(2 * step + 1);
+    for z in (0..=step).rev() {
+        tr_ring.push(vid(N, z));
+    }
+    for x in (N - step..N).rev() {
+        tr_ring.push(vid(x, 0));
+    }
+    for w in tr_ring.windows(2) {
+        push_tri([c_tr, w[0], w[1]]);
+    }
+
+    Some(WaterGeometry {
+        mesh: MeshBuffers { vertices, indices },
+        triangles,
+        complete: true,
+    })
+}
+
+pub(crate) fn build_corrected_with_optical_depth<const COALESCED: bool>(
+    frame: &ChunkFrame,
+    terrain: &TerrainSurfaceData,
+    pack: Option<&FeaturePack>,
+    elev_geo: &dyn Fn(f64, f64) -> Option<f32>,
+    appearance: &dyn Fn(f64, f64, f32, f32, WaterRegionKind) -> SurfaceAppearance,
+    inland_height: &dyn Fn(f64, f64, f64) -> f64,
+    optical_depth: &dyn Fn(f64, f64, f32, WaterRegionKind) -> f32,
+) -> WaterGeometry {
     use crate::road_surface::{canonical, difference, intersection};
     let mut result = WaterGeometry {
         mesh: MeshBuffers::default(),
@@ -302,7 +880,15 @@ pub(crate) fn build_corrected<const COALESCED: bool>(
         complete: true,
     };
     let (lat, lon) = frame.column_latlon(0.5, 0.5);
+    let cos_lat0 = lat.cos().max(1e-6);
     let projection = crate::tier0::GridProj::of(frame, lat, lon);
+    let ocean_polys: Vec<(&vearth_data::vectors::Rings, [f32; 4])> = pack
+        .into_iter()
+        .flat_map(|p| &p.water)
+        .filter(|w| w.is_ocean() && !w.rings.is_empty())
+        .map(|w| (&w.rings, ocean_rings_bbox(&w.rings)))
+        .filter(|(_, bb)| bb[0].is_finite() && bb[0] <= bb[2] && bb[1] <= bb[3])
+        .collect();
     let mut regions = Vec::<Region>::new();
     if let Some(pack) = pack {
         let mut add = |rings: &vearth_data::vectors::Rings, kind, line| {
@@ -401,13 +987,25 @@ pub(crate) fn build_corrected<const COALESCED: bool>(
         }
     }
     regions.sort_by_key(|r| (r.line, std::cmp::Reverse(r.kind.precedence())));
+    let original = &terrain.heights_m;
+    let inferred_ocean = pack.is_none();
+    if let Some(decimated) = try_build_open_ocean_decimated(
+        frame,
+        original,
+        inferred_ocean,
+        &regions,
+        result.complete,
+        appearance,
+        optical_depth,
+    ) {
+        return decimated;
+    }
     let region_index = RegionIndex::new(&regions);
     let mut datum = Datum {
         source: elev_geo,
         values: BTreeMap::new(),
         complete: true,
     };
-    let original = &terrain.heights_m;
     let terrain_h = |p: DVec2| {
         let x = (p.x.floor().max(0.0) as usize).min(N - 1);
         let z = (p.y.floor().max(0.0) as usize).min(N - 1);
@@ -421,7 +1019,6 @@ pub(crate) fn build_corrected<const COALESCED: bool>(
             a + (c - d) * u + (d - a) * v
         }
     };
-    let inferred_ocean = pack.is_none();
     for z in 0..N {
         for x in 0..N {
             let square = [
@@ -489,6 +1086,8 @@ pub(crate) fn build_corrected<const COALESCED: bool>(
                 let mut vertices = Vec::new();
                 let mut colors = Vec::new();
                 let mut depths = Vec::new();
+                let mut optical_depths = Vec::new();
+                let mut optics = Vec::new();
                 for &p in &polygon {
                     let (a, b) = frame.column_latlon(p.x / N as f64, p.y / N as f64);
                     let surface = if kind.is_ocean() {
@@ -502,14 +1101,48 @@ pub(crate) fn build_corrected<const COALESCED: bool>(
                     };
                     // Correct the inferred datum at shared geographic vertices,
                     // before both the visible surface and riverbed use it.
-                    let surface = if kind.is_ocean() {
+                    let mut surface = if kind.is_ocean() {
                         surface
                     } else {
                         inland_height(a, b, surface)
                     };
+                    // Taper low-lying coastal river mouths, canals, and tidal
+                    // inlets smoothly to sea level (0.0 m) within 64 m of an
+                    // Ocean polygon, eliminating vertical cliff seams at river
+                    // mouths while keeping perched coastal ponds (>= 7.5 m) intact.
+                    if !ocean_polys.is_empty()
+                        && matches!(
+                            kind,
+                            WaterRegionKind::River
+                                | WaterRegionKind::Canal
+                                | WaterRegionKind::InlandWater
+                                | WaterRegionKind::Stream
+                                | WaterRegionKind::Basin
+                                | WaterRegionKind::Drainage
+                                | WaterRegionKind::Dock
+                        )
+                        && surface > 0.0
+                        && surface < 7.5
+                    {
+                        let dlon = (b - lon + std::f64::consts::PI)
+                            .rem_euclid(std::f64::consts::TAU)
+                            - std::f64::consts::PI;
+                        let pt = [
+                            (dlon * cos_lat0 * MEAN_RADIUS) as f32,
+                            ((a - lat) * MEAN_RADIUS) as f32,
+                        ];
+                        if let Some(d_ocean_m) = ocean_distance_m(pt, &ocean_polys, 64.0) {
+                            let u = (d_ocean_m / 64.0).clamp(0.0, 1.0);
+                            let dist_t = u * u * (3.0 - 2.0 * u);
+                            let e = ((surface - 5.0) / 2.5).clamp(0.0, 1.0);
+                            let elev_gate = 1.0 - e * e * (3.0 - 2.0 * e);
+                            surface *= 1.0 - (1.0 - dist_t) * elev_gate;
+                        }
+                    }
                     let ground = terrain_h(p);
                     let depth =
                         (surface - ground).max(if kind.is_ocean() { 0.0 } else { 1.2 }) as f32;
+                    let opt_depth = optical_depth(a, b, depth, kind).max(0.0);
                     let (_, offset) = frame.column_surface(p.x / N as f64, p.y / N as f64);
                     let position = if frame.addr.cell.level < 11 {
                         frame
@@ -524,14 +1157,19 @@ pub(crate) fn build_corrected<const COALESCED: bool>(
                         ]
                     };
                     vertices.push(position);
-                    colors.push(appearance(
+                    let appearance =
+                        appearance(a, b, depth, (1.0 - depth / 8.0).clamp(0.0, 1.0), kind);
+                    optics.push(water_optics_class(
                         a,
                         b,
-                        depth,
-                        (1.0 - depth / 8.0).clamp(0.0, 1.0),
+                        surface,
+                        opt_depth,
                         kind,
+                        appearance.tint,
                     ));
+                    colors.push(appearance);
                     depths.push(depth);
+                    optical_depths.push(opt_depth);
                 }
                 if vertices.len() < 3 || vertices.len() != polygon.len() {
                     continue;
@@ -546,13 +1184,19 @@ pub(crate) fn build_corrected<const COALESCED: bool>(
                     let first = result.mesh.vertices.len() as u32;
                     result.mesh.vertices.extend(ids.map(|j| SurfaceVertex {
                         pos: vertices[j],
-                        // Ordinary packing retains the typed water class in
-                        // two spare bits without another vertex attribute.
+                        // Pack 2-bit water_optics_class into bits 3..=4 and
+                        // 2-bit water_kind into bits 13..=14; both survive
+                        // lossless 12-byte GPU packing.
                         face_ao: 2
-                            | (3 << 3)
+                            | ((optics[j] & 3) << 3)
                             | (u32::from(material::WATER) << 5)
                             | (water_class(kind) << 13),
-                        rgba: [colors[j].tint[0], colors[j].tint[1], colors[j].tint[2], 255],
+                        rgba: [
+                            colors[j].tint[0],
+                            colors[j].tint[1],
+                            colors[j].tint[2],
+                            crate::water_color::encode_optical_depth_u8(optical_depths[j]),
+                        ],
                     }));
                     result.mesh.indices.extend([first, first + 1, first + 2]);
                     result.triangles.push(WaterTriangle {
@@ -1009,20 +1653,23 @@ mod tests {
             (WaterRegionKind::River, 3),
             (WaterRegionKind::Canal, 3),
         ] {
-            let vertex = SurfaceVertex {
-                pos: [1.0, 0.0, 2.0],
-                face_ao: 2
-                    | (3 << 3)
-                    | (u32::from(material::WATER) << 5)
-                    | (water_class(kind) << 13),
-                rgba: [35, 100, 135, 255],
-            };
-            assert_eq!(
-                PackedSurfaceVertex::try_from_full(vertex)
-                    .unwrap()
-                    .to_full(),
-                vertex
-            );
+            for optics_class in 0..4_u32 {
+                let depth_u8 = crate::water_color::encode_optical_depth_u8(10.0);
+                let vertex = SurfaceVertex {
+                    pos: [1.0, 0.0, 2.0],
+                    face_ao: 2
+                        | (optics_class << 3)
+                        | (u32::from(material::WATER) << 5)
+                        | (water_class(kind) << 13),
+                    rgba: [35, 100, 135, depth_u8],
+                };
+                assert_eq!(
+                    PackedSurfaceVertex::try_from_full(vertex)
+                        .unwrap()
+                        .to_full(),
+                    vertex
+                );
+            }
             let mut source = Water::inland(vec![vec![
                 [-100.0, -100.0],
                 [100.0, -100.0],
@@ -1035,14 +1682,62 @@ mod tests {
             let water = build(&frame, &terrain, Some(&pack), &|_, _| Some(1.0), &color);
             assert!(water.complete);
             assert!(!water.mesh.vertices.is_empty());
+            let expected_depth = if kind.is_ocean() { 10.0 } else { 11.0 };
+            let expected_alpha = crate::water_color::encode_optical_depth_u8(expected_depth);
             for vertex in &water.mesh.vertices {
                 assert_eq!((vertex.face_ao >> 13) & 3, class);
                 assert_eq!(vertex.face_ao & SURFACE_NORMAL_FLAG, 0);
                 assert_eq!(vertex.face_ao & 7, 2);
-                assert_eq!((vertex.face_ao >> 3) & 3, 3);
-                assert_eq!(vertex.rgba, [35, 100, 135, 255]);
+                assert!(((vertex.face_ao >> 3) & 3) <= 3);
+                assert_eq!(&vertex.rgba[..3], &[35, 100, 135]);
+                assert_eq!(vertex.rgba[3], expected_alpha);
             }
         }
+        // Verify biome classification across canonical Earth water regimes.
+        assert_eq!(
+            water_optics_class(
+                62.1_f64.to_radians(),
+                7.1_f64.to_radians(),
+                0.0,
+                12.0,
+                WaterRegionKind::Ocean,
+                [8, 38, 58]
+            ),
+            3
+        );
+        assert_eq!(
+            water_optics_class(
+                (-16.5_f64).to_radians(),
+                (-151.7_f64).to_radians(),
+                0.0,
+                8.0,
+                WaterRegionKind::Ocean,
+                [26, 178, 196]
+            ),
+            1
+        );
+        assert_eq!(
+            water_optics_class(
+                51.41_f64.to_radians(),
+                (-116.21_f64).to_radians(),
+                1600.0,
+                24.0,
+                WaterRegionKind::Lake,
+                [38, 102, 108]
+            ),
+            2
+        );
+        assert_eq!(
+            water_optics_class(
+                (-3.1_f64).to_radians(),
+                (-60.0_f64).to_radians(),
+                40.0,
+                6.0,
+                WaterRegionKind::River,
+                [84, 103, 74]
+            ),
+            0
+        );
     }
     #[test]
     fn direct_ocean_is_geodetic_zero_and_shares_render_query_vertices() {
@@ -1872,5 +2567,420 @@ mod tests {
             assert!(water_diff.0 > 0);
             assert_eq!(bed_diff.0, 8192);
         }
+    }
+
+    #[test]
+    fn bora_bora_lagoon_classifies_as_tropical_coral_and_deep_offshore_as_ocean() {
+        let lat = (-16.50_f64).to_radians();
+        let lon = (-151.74_f64).to_radians();
+        assert_eq!(
+            water_optics_class(lat, lon, 0.0, 4.0, WaterRegionKind::Ocean, [26, 178, 196]),
+            1
+        );
+        assert_eq!(
+            water_optics_class(lat, lon, 0.0, 18.0, WaterRegionKind::Ocean, [16, 110, 168]),
+            1
+        );
+        assert_eq!(
+            water_optics_class(lat, lon, 0.0, 200.0, WaterRegionKind::Ocean, [10, 42, 88]),
+            3
+        );
+        // Moorea shallow tropical coral lagoon also remains class 1.
+        assert_eq!(
+            water_optics_class(
+                (-17.53_f64).to_radians(),
+                (-149.83_f64).to_radians(),
+                0.0,
+                5.0,
+                WaterRegionKind::Ocean,
+                [24, 184, 200]
+            ),
+            1
+        );
+        // Florida Bay / Everglades subtropical estuarine bays must not be tagged
+        // as neon Bora Bora tropical coral reef (`1`).
+        for (lat_deg, lon_deg) in [(25.25_f64, -80.93_f64), (24.85_f64, -80.85_f64)] {
+            assert_eq!(
+                water_optics_class(
+                    lat_deg.to_radians(),
+                    lon_deg.to_radians(),
+                    0.0,
+                    3.0,
+                    WaterRegionKind::Ocean,
+                    [26, 150, 170]
+                ),
+                3
+            );
+            assert_eq!(
+                water_optics_class(
+                    lat_deg.to_radians(),
+                    lon_deg.to_radians(),
+                    0.5,
+                    1.8,
+                    WaterRegionKind::InlandWater,
+                    [42, 74, 58]
+                ),
+                0
+            );
+        }
+        // Turbid tropical mangrove estuaries inside <24 deg also avoid class 1.
+        assert_eq!(
+            water_optics_class(
+                10.0_f64.to_radians(),
+                106.7_f64.to_radians(),
+                0.0,
+                3.0,
+                WaterRegionKind::Ocean,
+                [66, 78, 56]
+            ),
+            0
+        );
+        // Temperate coast (Dubrovnik) remains temperate open ocean even in shallows.
+        assert_eq!(
+            water_optics_class(
+                42.64_f64.to_radians(),
+                18.11_f64.to_radians(),
+                0.0,
+                4.0,
+                WaterRegionKind::Ocean,
+                [24, 58, 92]
+            ),
+            3
+        );
+    }
+
+    #[test]
+    fn coastal_river_mouth_tapers_smoothly_to_ocean_zero_datum() {
+        use vearth_data::vectors::Water;
+        let (frame, terrain) = fixture();
+        let mut pack = FeaturePack::empty();
+        // Ocean covers the west side (columns -4..12), River meets it from columns 12..36.
+        pack.water.push(Water::ocean(vec![
+            [[-4.0, -4.0], [12.0, -4.0], [12.0, 36.0], [-4.0, 36.0]]
+                .map(|p| component_en(&frame, p))
+                .to_vec(),
+        ]));
+        let mut river = Water::inland(vec![
+            [[12.0, 10.0], [36.0, 10.0], [36.0, 22.0], [12.0, 22.0]]
+                .map(|p| component_en(&frame, p))
+                .to_vec(),
+        ]);
+        river.kind = WaterRegionKind::River;
+        pack.water.push(river);
+
+        // Low coastal datum (+3.0 m) must taper smoothly to 0.0 m right at the ocean mouth.
+        let water = build(&frame, &terrain, Some(&pack), &|_, _| Some(3.0), &color);
+        assert!(water.complete);
+        let mut mouth_max_alt = 0.0_f64;
+        let mut upstream_max_alt = 0.0_f64;
+        let mut seen_mouth = false;
+        let mut seen_upstream = false;
+        for tri in &water.triangles {
+            if tri.kind != WaterRegionKind::River {
+                continue;
+            }
+            for v in tri.vertices {
+                let (_, offset) =
+                    frame.column_surface(f64::from(v[0]) / N as f64, f64::from(v[2]) / N as f64);
+                let alt = f64::from(v[1]) * frame.grid_scale.y - offset;
+                if (f64::from(v[0]) - 12.0).abs() < 0.05 {
+                    seen_mouth = true;
+                    mouth_max_alt = mouth_max_alt.max(alt.abs());
+                } else if v[0] > 30.0 {
+                    seen_upstream = true;
+                    upstream_max_alt = upstream_max_alt.max(alt);
+                }
+            }
+        }
+        assert!(seen_mouth && seen_upstream);
+        assert!(
+            mouth_max_alt < 0.05,
+            "river mouth must meet ocean seamlessly at 0.0 m: {mouth_max_alt}"
+        );
+        assert!(
+            upstream_max_alt > 1.0,
+            "upstream river must rise smoothly toward inland datum: {upstream_max_alt}"
+        );
+
+        // Perched coastal water (+12.0 m) must not be pulled down to sea level.
+        let perched = build(&frame, &terrain, Some(&pack), &|_, _| Some(12.0), &color);
+        for tri in &perched.triangles {
+            if tri.kind != WaterRegionKind::River {
+                continue;
+            }
+            for v in tri.vertices {
+                let (_, offset) =
+                    frame.column_surface(f64::from(v[0]) / N as f64, f64::from(v[2]) / N as f64);
+                let alt = f64::from(v[1]) * frame.grid_scale.y - offset;
+                assert!(
+                    (alt - 12.0).abs() < 0.05,
+                    "perched coastal water must keep its elevation: {alt}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn deep_open_ocean_decimates_to_8x8_with_exact_area_and_encoding() {
+        use vearth_core::mesh::{PackedSurfaceVertex, SURFACE_NORMAL_FLAG};
+        use vearth_data::vectors::Water;
+
+        let mesh_area_m2 = |frame: &ChunkFrame, mesh: &MeshBuffers| -> f64 {
+            let s = frame.grid_scale;
+            mesh.indices
+                .chunks_exact(3)
+                .map(|tri| {
+                    let p0 = mesh.vertices[tri[0] as usize].pos;
+                    let p1 = mesh.vertices[tri[1] as usize].pos;
+                    let p2 = mesh.vertices[tri[2] as usize].pos;
+                    let e1 = DVec3::new(
+                        f64::from(p1[0] - p0[0]) * s.x,
+                        f64::from(p1[1] - p0[1]) * s.y,
+                        f64::from(p1[2] - p0[2]) * s.z,
+                    );
+                    let e2 = DVec3::new(
+                        f64::from(p2[0] - p0[0]) * s.x,
+                        f64::from(p2[1] - p0[1]) * s.y,
+                        f64::from(p2[2] - p0[2]) * s.z,
+                    );
+                    0.5 * e1.cross(e2).length()
+                })
+                .sum()
+        };
+
+        for level in [12_u8, 14] {
+            let frame = ChunkFrame::of(ChunkAddr {
+                cell: CellId {
+                    face: Face(0),
+                    level,
+                    i: (1 << (level - 1)) + 3,
+                    j: (1 << (level - 1)) + 5,
+                },
+                k: 0,
+            });
+            let deep_terrain = TerrainSurfaceData {
+                heights_m: Box::new([-120.0; (N + 1) * (N + 1)]),
+                shading: None,
+                source_columns: [u32::MAX; N],
+            };
+            let deep_tint = [12, 42, 76];
+            let deep_color =
+                |_: f64, _: f64, _: f32, _: f32, _: WaterRegionKind| SurfaceAppearance {
+                    material: material::WATER,
+                    tint: deep_tint,
+                };
+
+            // 1. Inferred deep open ocean (pack = None).
+            let inferred = build(
+                &frame,
+                &deep_terrain,
+                None,
+                &|_, _| Some(-120.0),
+                &deep_color,
+            );
+            assert!(inferred.complete);
+            assert_eq!(inferred.triangles.len(), 224);
+            assert_eq!(inferred.mesh.vertices.len(), 177);
+            assert_eq!(inferred.mesh.indices.len(), 224 * 3);
+
+            // 2. Single vector Ocean polygon covering the entire cell (flat sea-level DEM).
+            let flat_dem = TerrainSurfaceData {
+                heights_m: Box::new([0.0; (N + 1) * (N + 1)]),
+                shading: None,
+                source_columns: [u32::MAX; N],
+            };
+            let mut single_pack = FeaturePack::empty();
+            single_pack.water.push(Water::ocean(vec![
+                [[-4.0, -4.0], [36.0, -4.0], [36.0, 36.0], [-4.0, 36.0]]
+                    .map(|p| component_en(&frame, p))
+                    .to_vec(),
+            ]));
+            let vectorized = build_corrected_with_optical_depth::<true>(
+                &frame,
+                &flat_dem,
+                Some(&single_pack),
+                &|_, _| Some(0.0),
+                &deep_color,
+                &|_, _, h| h,
+                &|_, _, _, _| 120.0,
+            );
+            assert!(vectorized.complete);
+            assert_eq!(vectorized.triangles.len(), 224);
+            assert_eq!(vectorized.mesh.vertices.len(), 177);
+
+            // 3. Multi-tile split Ocean polygons covering [0..32]x[0..32] seamlessly.
+            let mut split_pack = FeaturePack::empty();
+            split_pack.water.push(Water::ocean(vec![
+                [[-4.0, -4.0], [16.0, -4.0], [16.0, 36.0], [-4.0, 36.0]]
+                    .map(|p| component_en(&frame, p))
+                    .to_vec(),
+            ]));
+            split_pack.water.push(Water::ocean(vec![
+                [[16.0, -4.0], [36.0, -4.0], [36.0, 36.0], [16.0, 36.0]]
+                    .map(|p| component_en(&frame, p))
+                    .to_vec(),
+            ]));
+            let split_ocean = build_corrected_with_optical_depth::<true>(
+                &frame,
+                &flat_dem,
+                Some(&split_pack),
+                &|_, _| Some(0.0),
+                &deep_color,
+                &|_, _, h| h,
+                &|_, _, _, _| 120.0,
+            );
+            assert!(split_ocean.complete);
+            assert_eq!(split_ocean.triangles.len(), 224);
+
+            // Compare area, vertex encoding, packing, and geodetic sea-level heights
+            // against a 32x32 reference cell (depth 10 m, below decimation threshold).
+            let shallow_ref_terrain = TerrainSurfaceData {
+                heights_m: Box::new([-10.0; (N + 1) * (N + 1)]),
+                shading: None,
+                source_columns: [u32::MAX; N],
+            };
+            let reference = build(
+                &frame,
+                &shallow_ref_terrain,
+                None,
+                &|_, _| Some(-10.0),
+                &deep_color,
+            );
+            assert_eq!(reference.triangles.len(), N * N * 2);
+            let ref_area = mesh_area_m2(&frame, &reference.mesh);
+            let expected_alpha = crate::water_color::encode_optical_depth_u8(120.0);
+            for candidate in [&inferred, &vectorized, &split_ocean] {
+                let area = mesh_area_m2(&frame, &candidate.mesh);
+                assert!(
+                    (area - ref_area).abs() <= ref_area * 1e-5,
+                    "L{level} water area drifted: {area} vs {ref_area}"
+                );
+                for &v in &candidate.mesh.vertices {
+                    assert_eq!(v.face_ao & 7, 2);
+                    assert_eq!((v.face_ao >> 3) & 3, 3);
+                    assert_eq!((v.face_ao >> 5) & 255, u32::from(material::WATER));
+                    assert_eq!((v.face_ao >> 13) & 3, 1);
+                    assert_eq!(v.face_ao & SURFACE_NORMAL_FLAG, 0);
+                    assert_eq!(
+                        v.rgba,
+                        [deep_tint[0], deep_tint[1], deep_tint[2], expected_alpha]
+                    );
+                    let quantized = SurfaceVertex {
+                        pos: [v.pos[0], (v.pos[1] * 256.0).round() / 256.0, v.pos[2]],
+                        ..v
+                    };
+                    assert_eq!(
+                        PackedSurfaceVertex::try_from_full(quantized)
+                            .unwrap()
+                            .to_full(),
+                        quantized
+                    );
+                    let (_, offset) = frame.column_surface(
+                        f64::from(v.pos[0]) / N as f64,
+                        f64::from(v.pos[2]) / N as f64,
+                    );
+                    let alt = f64::from(v.pos[1]) * frame.grid_scale.y - offset;
+                    assert!(alt.abs() < 1e-3, "L{level} sea-level altitude drift: {alt}");
+                }
+                for tri in &candidate.triangles {
+                    let p = tri.vertices.map(|p| DVec3::from_array(p.map(f64::from)));
+                    assert!((p[1] - p[0]).cross(p[2] - p[0]).y > 0.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn coastal_island_and_coarse_ocean_cells_keep_full_water_detail() {
+        use vearth_data::vectors::Water;
+
+        let frame = ChunkFrame::of(ChunkAddr {
+            cell: CellId {
+                face: Face(0),
+                level: 14,
+                i: (1 << 13) + 3,
+                j: (1 << 13) + 5,
+            },
+            k: 0,
+        });
+        let deep_tint = [12, 42, 76];
+        let deep_color = |_: f64, _: f64, _: f32, _: f32, _: WaterRegionKind| SurfaceAppearance {
+            material: material::WATER,
+            tint: deep_tint,
+        };
+
+        // Coastal cell with dry land across the east half keeps full 32x32 detail.
+        let mut coastal_terrain = TerrainSurfaceData {
+            heights_m: Box::new([-120.0; (N + 1) * (N + 1)]),
+            shading: None,
+            source_columns: [u32::MAX; N],
+        };
+        for z in 0..=N {
+            for x in 18..=N {
+                coastal_terrain.heights_m[z * (N + 1) + x] = 8.0;
+            }
+        }
+        let coastal = build(
+            &frame,
+            &coastal_terrain,
+            None,
+            &|_, _| Some(-120.0),
+            &deep_color,
+        );
+        assert!(coastal.complete);
+        assert!(
+            coastal.triangles.len() > 1000,
+            "coastal cell must retain full 32x32 shoreline detail, got {}",
+            coastal.triangles.len()
+        );
+
+        // Ocean cell with an island hole keeps full detail and leaves the island dry.
+        let flat_dem = TerrainSurfaceData {
+            heights_m: Box::new([-120.0; (N + 1) * (N + 1)]),
+            shading: None,
+            source_columns: [u32::MAX; N],
+        };
+        let mut island_pack = FeaturePack::empty();
+        island_pack.water.push(Water::ocean(vec![
+            [[-4.0, -4.0], [36.0, -4.0], [36.0, 36.0], [-4.0, 36.0]]
+                .map(|p| component_en(&frame, p))
+                .to_vec(),
+            [[12.0, 12.0], [12.0, 20.0], [20.0, 20.0], [20.0, 12.0]]
+                .map(|p| component_en(&frame, p))
+                .to_vec(),
+        ]));
+        let with_island = build_corrected_with_optical_depth::<true>(
+            &frame,
+            &flat_dem,
+            Some(&island_pack),
+            &|_, _| Some(-120.0),
+            &deep_color,
+            &|_, _, h| h,
+            &|_, _, _, _| 120.0,
+        );
+        assert!(with_island.complete);
+        assert!(with_island.triangles.len() > 1500);
+        let probe = ComponentMeshProbe::new(&with_island.mesh);
+        assert!(probe.at(DVec2::new(16.0, 16.0)).is_none());
+
+        // Coarse L10 curved-globe ocean cell keeps full 32x32 ellipsoid detail.
+        let l10_frame = ChunkFrame::of(ChunkAddr {
+            cell: CellId {
+                face: Face(0),
+                level: 10,
+                i: 512,
+                j: 512,
+            },
+            k: 0,
+        });
+        let l10 = build(
+            &l10_frame,
+            &flat_dem,
+            None,
+            &|_, _| Some(-120.0),
+            &deep_color,
+        );
+        assert!(l10.complete);
+        assert_eq!(l10.triangles.len(), N * N * 2);
     }
 }

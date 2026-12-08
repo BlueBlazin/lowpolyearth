@@ -224,6 +224,7 @@ pub struct WeatherOverrides {
     pub vegetation_phase: Option<f32>,
     pub drought_stress: Option<f32>,
     pub aerosol: Option<f32>,
+    pub aerosol_dust_fraction: Option<f32>,
     pub lightning: Option<f32>,
     pub wind_east_mps: Option<f32>,
     pub wind_north_mps: Option<f32>,
@@ -292,6 +293,9 @@ impl FromStr for WeatherOverrides {
                 "vegetation" | "vegetation_phase" => result.vegetation_phase = Some(unit()?),
                 "drought" | "drought_stress" => result.drought_stress = Some(unit()?),
                 "aerosol" => result.aerosol = Some(unit()?),
+                "dust" | "dust_fraction" | "aerosol_dust_fraction" => {
+                    result.aerosol_dust_fraction = Some(unit()?)
+                }
                 "lightning" => result.lightning = Some(unit()?),
                 "wind_east" | "wind_east_mps" => {
                     result.wind_east_mps = Some(ranged(-150.0, 150.0)?)
@@ -306,7 +310,7 @@ impl FromStr for WeatherOverrides {
                 "turbulence" => result.turbulence = Some(unit()?),
                 _ => {
                     return Err(format!(
-                        "unknown weather override {raw_key:?}; use temperature, humidity, visibility, precip, kind, cloud_base, cloud_top, cloud, convection, wetness, snow, sea_ice, sea_state, vegetation, drought, aerosol, lightning, wind_east, wind_north, wind_up, gust, or turbulence"
+                        "unknown weather override {raw_key:?}; use temperature, humidity, visibility, precip, kind, cloud_base, cloud_top, cloud, convection, wetness, snow, sea_ice, sea_state, vegetation, drought, aerosol, dust, lightning, wind_east, wind_north, wind_up, gust, or turbulence"
                     ));
                 }
             }
@@ -504,6 +508,7 @@ impl WeatherSample {
         replace!(vegetation_phase);
         replace!(drought_stress);
         replace!(aerosol);
+        replace!(aerosol_dust_fraction);
         replace!(lightning);
         if let Some(value) = overrides.wind_east_mps {
             self.wind.east_mps = value;
@@ -728,7 +733,38 @@ impl WeatherModel {
         let ground_m = regional_ground_m(lat, lon);
         let a = self.sample_tick(lat, lon, altitude_m, ground_m, tick0);
         let b = self.sample_tick(lat, lon, altitude_m, ground_m, tick1);
-        a.lerp(b, alpha).apply_overrides(self.config.overrides)
+        let mut sample = a.lerp(b, alpha);
+        let preset_overrides = if self.config.mode == WeatherMode::Preset {
+            named_preset_overrides(self.config.preset)
+        } else {
+            None
+        };
+        if let Some(preset_overrides) = preset_overrides {
+            sample = sample.apply_overrides(preset_overrides);
+        }
+        sample = sample.apply_overrides(self.config.overrides);
+        let explicit_sea_ice = self.config.overrides.sea_ice.is_some()
+            || preset_overrides.is_some_and(|preset| preset.sea_ice.is_some());
+        if !explicit_sea_ice {
+            let explicit_temp = self.config.overrides.air_temperature_c.is_some()
+                || preset_overrides.is_some_and(|preset| preset.air_temperature_c.is_some());
+            // When temperature is explicitly authored (e.g. an Arctic winter
+            // override), treat it as the surface freeze temperature; otherwise
+            // undo camera altitude lapse so high-altitude summer cameras never
+            // falsely freeze polar seas.
+            let surface_temp_c = if explicit_temp {
+                f64::from(sample.air_temperature_c)
+            } else {
+                f64::from(sample.air_temperature_c) + (altitude_m.max(0.0) * 0.0065).min(35.0)
+            };
+            sample.sea_ice = polar_sea_ice(
+                lat,
+                surface_temp_c,
+                f64::from(sample.snow_cover),
+                f64::from(sample.sea_ice),
+            );
+        }
+        sample
     }
 
     pub fn render_state(&self, position_ecef: DVec3, simulation_utc: f64) -> WeatherRenderState {
@@ -791,7 +827,9 @@ impl WeatherModel {
         let frontal = weather_noise(lat, lon, hours, base_key ^ 0x4652_4f4e_5441_4c53, 8.0, 7.0);
         let cell = weather_noise(lat, lon, hours, base_key ^ 0x434f_4e56_4543_544e, 3.5, 2.5);
         let pressure = (synoptic - 0.5) * 1.35 + (frontal - 0.5) * 0.55;
-        let preset_intensity = if self.config.mode == WeatherMode::Preset {
+        let generic_preset = self.config.mode == WeatherMode::Preset
+            && named_preset_overrides(self.config.preset).is_none();
+        let preset_intensity = if generic_preset {
             0.72 + 0.16 * (lon * 2.0 - lat + hours * 0.018 + seed_phase).cos()
         } else {
             0.0
@@ -814,13 +852,13 @@ impl WeatherModel {
         let storm_signal = (0.52 * synoptic + 0.34 * frontal + 0.14 * cell).clamp(0.0, 1.0);
         let wet_threshold = (0.73 - wet_fraction * 0.76).clamp(0.12, 0.73);
         let mut rain_gate = smoothstep(wet_threshold - 0.045, wet_threshold + 0.045, storm_signal);
-        if self.config.mode == WeatherMode::Preset {
+        if generic_preset {
             rain_gate = rain_gate.max(0.82);
         }
         let mut conditional_rate = (climate.precipitation_mm_day as f64
             / (24.0 * wet_fraction.max(0.006)))
         .clamp(0.0, 38.0);
-        if self.config.mode == WeatherMode::Preset {
+        if generic_preset {
             conditional_rate = conditional_rate.max(5.5);
         }
         let lift = ((frontal - 0.42) * 1.05 + (-pressure).max(0.0) * 0.48).max(0.0);
@@ -971,7 +1009,12 @@ impl WeatherModel {
             convective_intensity: convection as f32,
             wetness: wetness as f32,
             snow_cover: snow_cover as f32,
-            sea_ice: (climate.sea_ice_likelihood as f64 * snow_factor) as f32,
+            sea_ice: polar_sea_ice(
+                lat,
+                surface_temperature,
+                snow_cover,
+                climate.sea_ice_likelihood as f64 * snow_factor,
+            ),
             sea_state: sea_state as f32,
             vegetation_phase: climate.phenology_phase,
             drought_stress: drought_stress as f32,
@@ -984,6 +1027,21 @@ impl WeatherModel {
             wind_upper,
         }
     }
+}
+
+/// Physical polar freeze fallback for high-latitude sub-zero coastal waters
+/// (such as Disko Bay / Ilulissat fjords) whose coarse climate-atlas cell may
+/// report zero open-ocean sea-ice likelihood.
+fn polar_sea_ice(lat_rad: f64, surface_temp_c: f64, snow_cover: f64, climate_sea_ice: f64) -> f32 {
+    let base = climate_sea_ice.clamp(0.0, 1.0);
+    let abs_lat_deg = lat_rad.to_degrees().abs();
+    if abs_lat_deg <= 62.0 || surface_temp_c >= -3.0 {
+        return base as f32;
+    }
+    let lat_factor = smoothstep(62.0, 72.0, abs_lat_deg);
+    let cold_factor = smoothstep(-3.0, -12.0, surface_temp_c);
+    let fallback = lat_factor * cold_factor * (0.45 + 0.55 * snow_cover.clamp(0.0, 1.0));
+    base.max(fallback).clamp(0.0, 1.0) as f32
 }
 
 fn precipitation_kind(temperature_c: f32, rate: f32, convection: f32) -> PrecipitationKind {
@@ -1094,10 +1152,127 @@ fn enu_at(position_ecef: DVec3) -> (DVec3, DVec3, DVec3) {
     )
 }
 
-fn stable_text_hash(value: &str) -> u64 {
-    value.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
-    })
+const PRESET_SMOG: u64 = stable_text_hash("smog");
+const PRESET_HABOOB: u64 = stable_text_hash("haboob");
+const PRESET_VALLEY_FOG: u64 = stable_text_hash("valley-fog");
+const PRESET_VALLEY_FOG_ALT: u64 = stable_text_hash("valley_fog");
+const PRESET_BLIZZARD: u64 = stable_text_hash("blizzard");
+const PRESET_MONSOON: u64 = stable_text_hash("monsoon");
+
+/// Deterministic authored presets for primary atmospheric/weather elements.
+/// Explicit CLI `--weather-override` flags layer cleanly on top of these values.
+pub fn named_preset_overrides(preset: u64) -> Option<WeatherOverrides> {
+    match preset {
+        PRESET_SMOG => Some(WeatherOverrides {
+            relative_humidity: Some(0.56),
+            visibility_m: Some(6_500.0),
+            precipitation_mm_h: Some(0.0),
+            precipitation_kind: Some(PrecipitationKind::None),
+            cloud_coverage: Some(0.22),
+            convective_intensity: Some(0.08),
+            wetness: Some(0.05),
+            aerosol: Some(0.72),
+            aerosol_dust_fraction: Some(0.10),
+            lightning: Some(0.0),
+            wind_east_mps: Some(1.6),
+            wind_north_mps: Some(-0.8),
+            wind_up_mps: Some(0.0),
+            wind_gust_mps: Some(2.4),
+            turbulence: Some(0.12),
+            ..Default::default()
+        }),
+        PRESET_HABOOB => Some(WeatherOverrides {
+            air_temperature_c: Some(36.0),
+            relative_humidity: Some(0.14),
+            visibility_m: Some(2_400.0),
+            precipitation_mm_h: Some(0.0),
+            precipitation_kind: Some(PrecipitationKind::None),
+            cloud_coverage: Some(0.28),
+            convective_intensity: Some(0.45),
+            wetness: Some(0.0),
+            drought_stress: Some(0.92),
+            aerosol: Some(0.92),
+            aerosol_dust_fraction: Some(0.94),
+            lightning: Some(0.0),
+            wind_east_mps: Some(16.5),
+            wind_north_mps: Some(-7.5),
+            wind_up_mps: Some(1.4),
+            wind_gust_mps: Some(26.0),
+            turbulence: Some(0.82),
+            ..Default::default()
+        }),
+        PRESET_VALLEY_FOG | PRESET_VALLEY_FOG_ALT => Some(WeatherOverrides {
+            air_temperature_c: Some(8.5),
+            relative_humidity: Some(0.96),
+            visibility_m: Some(14_000.0),
+            precipitation_mm_h: Some(0.0),
+            precipitation_kind: Some(PrecipitationKind::None),
+            cloud_coverage: Some(0.24),
+            convective_intensity: Some(0.05),
+            wetness: Some(0.32),
+            aerosol: Some(0.12),
+            aerosol_dust_fraction: Some(0.0),
+            lightning: Some(0.0),
+            wind_east_mps: Some(1.1),
+            wind_north_mps: Some(0.6),
+            wind_up_mps: Some(0.0),
+            wind_gust_mps: Some(1.5),
+            turbulence: Some(0.08),
+            ..Default::default()
+        }),
+        PRESET_BLIZZARD => Some(WeatherOverrides {
+            air_temperature_c: Some(-6.5),
+            relative_humidity: Some(0.92),
+            visibility_m: Some(1_800.0),
+            precipitation_mm_h: Some(14.0),
+            precipitation_kind: Some(PrecipitationKind::Snow),
+            cloud_coverage: Some(0.94),
+            convective_intensity: Some(0.35),
+            wetness: Some(0.25),
+            snow_cover: Some(0.95),
+            aerosol: Some(0.10),
+            aerosol_dust_fraction: Some(0.0),
+            lightning: Some(0.0),
+            wind_east_mps: Some(15.0),
+            wind_north_mps: Some(-9.5),
+            wind_up_mps: Some(0.8),
+            wind_gust_mps: Some(24.0),
+            turbulence: Some(0.88),
+            ..Default::default()
+        }),
+        PRESET_MONSOON => Some(WeatherOverrides {
+            air_temperature_c: Some(26.0),
+            relative_humidity: Some(0.96),
+            visibility_m: Some(3_200.0),
+            precipitation_mm_h: Some(42.0),
+            precipitation_kind: Some(PrecipitationKind::Rain),
+            cloud_coverage: Some(0.96),
+            convective_intensity: Some(0.78),
+            wetness: Some(0.96),
+            snow_cover: Some(0.0),
+            aerosol: Some(0.09),
+            aerosol_dust_fraction: Some(0.0),
+            lightning: Some(0.72),
+            wind_east_mps: Some(11.5),
+            wind_north_mps: Some(7.5),
+            wind_up_mps: Some(1.6),
+            wind_gust_mps: Some(19.0),
+            turbulence: Some(0.76),
+            ..Default::default()
+        }),
+        _ => None,
+    }
+}
+
+const fn stable_text_hash(value: &str) -> u64 {
+    let bytes = value.as_bytes();
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut idx = 0;
+    while idx < bytes.len() {
+        hash = (hash ^ bytes[idx] as u64).wrapping_mul(0x100_0000_01b3);
+        idx += 1;
+    }
+    hash
 }
 
 fn mix64(mut value: u64) -> u64 {
@@ -1464,7 +1639,7 @@ mod tests {
 
     #[test]
     fn cli_overrides_cover_weather_and_wind_fields() {
-        let overrides: WeatherOverrides = "temperature=-4,humidity=.9,visibility=8000,precip=6,kind=snow,cloud_base=500,cloud_top=3200,cloud=.8,convection=.3,wetness=.7,snow=.9,sea_ice=.4,sea_state=.6,vegetation=.2,drought=.1,aerosol=.25,lightning=.05,wind_east=12,wind_north=-7,wind_up=1,gust=18,turbulence=.8".parse().unwrap();
+        let overrides: WeatherOverrides = "temperature=-4,humidity=.9,visibility=8000,precip=6,kind=snow,cloud_base=500,cloud_top=3200,cloud=.8,convection=.3,wetness=.7,snow=.9,sea_ice=.4,sea_state=.6,vegetation=.2,drought=.1,aerosol=.25,dust=.65,lightning=.05,wind_east=12,wind_north=-7,wind_up=1,gust=18,turbulence=.8".parse().unwrap();
         let model = WeatherModel::new(WeatherConfig {
             overrides,
             ..Default::default()
@@ -1474,9 +1649,103 @@ mod tests {
         assert_eq!(sample.precipitation_kind, PrecipitationKind::Snow);
         assert_eq!(sample.cloud_coverage, 0.8);
         assert_eq!(sample.aerosol, 0.25);
+        assert_eq!(sample.aerosol_dust_fraction, 0.65);
         assert_eq!(sample.wind.east_mps, 12.0);
         assert_eq!(sample.wind.north_mps, -7.0);
         assert_eq!(sample.wind.turbulence, 0.8);
+    }
+
+    #[test]
+    fn named_atmospheric_presets_are_deterministic_and_distinct() {
+        let utc = crate::solar::parse_utc_datetime("2026-07-19T06:30:00Z").unwrap();
+        let sample_for = |spec: &str, overrides: WeatherOverrides| {
+            let (mode, preset) = WeatherConfig::parse_mode(spec).unwrap();
+            let model = WeatherModel::new(WeatherConfig {
+                mode,
+                preset,
+                overrides,
+                ..Default::default()
+            });
+            let first = model.sample_weather(sydney(40.0), utc);
+            let second = model.sample_weather(sydney(40.0), utc);
+            assert_eq!(first, second, "{spec} must be deterministic");
+            first
+        };
+
+        let smog = sample_for("preset:smog", WeatherOverrides::default());
+        assert!(smog.aerosol >= 0.65 && smog.aerosol_dust_fraction <= 0.15);
+        assert_eq!(smog.precipitation_kind, PrecipitationKind::None);
+        assert_eq!(smog.precipitation_mm_h, 0.0);
+
+        let haboob = sample_for("preset:haboob", WeatherOverrides::default());
+        assert!(haboob.aerosol >= 0.85 && haboob.aerosol_dust_fraction >= 0.85);
+        assert!(haboob.relative_humidity <= 0.20);
+        assert!(haboob.wind.east_mps.hypot(haboob.wind.north_mps) >= 15.0);
+        assert_eq!(haboob.precipitation_kind, PrecipitationKind::None);
+
+        let fog = sample_for("preset:valley-fog", WeatherOverrides::default());
+        assert!(fog.relative_humidity >= 0.92);
+        assert!(fog.aerosol <= 0.14);
+        assert!(fog.visibility_m <= 16_000.0);
+        assert_eq!(fog.precipitation_kind, PrecipitationKind::None);
+
+        let blizzard = sample_for("preset:blizzard", WeatherOverrides::default());
+        assert_eq!(blizzard.precipitation_kind, PrecipitationKind::Snow);
+        assert!(blizzard.precipitation_mm_h >= 10.0);
+        assert!(blizzard.air_temperature_c <= -4.0);
+        assert!(blizzard.wind.turbulence >= 0.75);
+
+        let monsoon = sample_for("preset:monsoon", WeatherOverrides::default());
+        assert_eq!(monsoon.precipitation_kind, PrecipitationKind::Rain);
+        assert!(monsoon.precipitation_mm_h >= 30.0);
+        assert!(monsoon.lightning >= 0.50);
+
+        // Explicit CLI overrides still refine a named preset cleanly.
+        let dusty_smog = sample_for("preset:smog", "dust=0.8,visibility=4000".parse().unwrap());
+        assert_eq!(dusty_smog.aerosol, smog.aerosol);
+        assert_eq!(dusty_smog.aerosol_dust_fraction, 0.8);
+        assert_eq!(dusty_smog.visibility_m, 4000.0);
+    }
+
+    #[test]
+    fn polar_sea_ice_fallback_freezes_ilulissat_winter_and_stays_open_in_summer() {
+        let ilulissat =
+            ellipsoid::geodetic_to_ecef(69.22_f64.to_radians(), (-51.10_f64).to_radians(), 120.0);
+        let winter = crate::solar::parse_utc_datetime("2026-02-15T14:00:00Z").unwrap();
+        let summer = crate::solar::parse_utc_datetime("2026-07-15T14:00:00Z").unwrap();
+
+        let procedural = WeatherModel::new(WeatherConfig::default());
+        let winter_sample = procedural.sample_weather(ilulissat, winter);
+        let summer_sample = procedural.sample_weather(ilulissat, summer);
+        assert!(
+            winter_sample.sea_ice > 0.45,
+            "Ilulissat winter should produce Arctic sea ice: {winter_sample:?}"
+        );
+        assert_eq!(
+            summer_sample.sea_ice, 0.0,
+            "Ilulissat summer should remain open water: {summer_sample:?}"
+        );
+
+        // Explicit winter cold/snow override (without sea_ice override) also freezes Disko Bay.
+        let winter_override = WeatherModel::new(WeatherConfig {
+            overrides: "temperature=-14,snow=0.85".parse().unwrap(),
+            ..Default::default()
+        })
+        .sample_weather(ilulissat, summer);
+        assert!(
+            (0.55..=0.85).contains(&winter_override.sea_ice),
+            "Ilulissat -14C snow=0.85 override should yield 0.55..=0.85 sea_ice: {winter_override:?}"
+        );
+
+        // Temperate waters stay ice-free even under sub-zero air temperatures.
+        let boston =
+            ellipsoid::geodetic_to_ecef(42.36_f64.to_radians(), (-71.06_f64).to_radians(), 20.0);
+        let cold_temperate = WeatherModel::new(WeatherConfig {
+            overrides: "temperature=-14,snow=0.85".parse().unwrap(),
+            ..Default::default()
+        })
+        .sample_weather(boston, winter);
+        assert_eq!(cold_temperate.sea_ice, 0.0);
     }
 
     #[test]

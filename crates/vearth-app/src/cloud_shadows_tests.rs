@@ -40,7 +40,7 @@ const COMPARE: &str = r#"
 @group(2) @binding(0) var<storage, read_write> comparisons: array<vec4<f32>>;
 @compute @workgroup_size(64)
 fn compare_columns(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x >= arrayLength(&comparisons) { return; }
+    if id.x * 2u + 1u >= arrayLength(&comparisons) { return; }
     let size = f32(textureDimensions(cloud_sunlight_tex).x);
     let pixel = floor(vec2<f32>(0.125 + f32(id.x % 8u) * 0.105, 0.125 + f32(id.x / 8u) * 0.105) * size) + vec2<f32>(0.5);
     let offset = (pixel / size - vec2<f32>(0.5)) / frame.right.w;
@@ -60,10 +60,18 @@ fn compare_columns(@builtin(global_invocation_id) id: vec3<u32>) {
         optical += cloud_common_optical_density(density) * step;
     }
     let receiver = origin + sun * start + g.planet_center.xyz;
-    let cached = cloud_sunlight(receiver, 1.0, 0.37);
+    let column_cached = cloud_sunlight_column(receiver).x;
+    let direct_cached = cloud_sunlight(receiver, 1.0, 0.37);
+    let mid_height = cloud_sunlight(origin + sun * ((start + end) * 0.5) + g.planet_center.xyz, 1.0, 0.37);
     let above = cloud_sunlight(origin + sun * (end + 20.0) + g.planet_center.xyz, 1.0, 0.37);
     let coarse = cloud_sunlight(receiver, 0.0, 0.37);
-    comparisons[id.x] = vec4<f32>(cached, cloud_common_light_transmittance(optical), above, coarse);
+    comparisons[id.x * 2u] = vec4<f32>(
+        column_cached,
+        cloud_common_light_transmittance(optical),
+        direct_cached,
+        cloud_shadow_direct_transmittance(column_cached),
+    );
+    comparisons[id.x * 2u + 1u] = vec4<f32>(above, coarse, mid_height, 0.0);
 }
 "#;
 
@@ -224,13 +232,13 @@ fn gpu_cloud_columns_match_dense_integration_and_leave_clear_sky_and_high_receiv
     });
     let output = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
-        size: 64 * 16,
+        size: 64 * 32,
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     });
     let readback = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
-        size: 64 * 16,
+        size: 64 * 32,
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
@@ -271,7 +279,7 @@ fn gpu_cloud_columns_match_dense_integration_and_leave_clear_sky_and_high_receiv
             pass.set_bind_group(2, &result_group, &[]);
             pass.dispatch_workgroups(1, 1, 1);
         }
-        encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, 64 * 16);
+        encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, 64 * 32);
         queue.submit([encoder.finish()]);
         let (send, receive) = std::sync::mpsc::channel();
         readback
@@ -287,32 +295,67 @@ fn gpu_cloud_columns_match_dense_integration_and_leave_clear_sky_and_high_receiv
             .unwrap();
         receive.recv().unwrap().unwrap();
         let mapped = readback.slice(..).get_mapped_range().unwrap();
-        let values: &[[f32; 4]] = bytemuck::cast_slice(&mapped);
+        let values: &[[f32; 8]] = bytemuck::cast_slice(&mapped);
+        let mut column_darkest = 1.0f32;
+        let mut column_brightest = 0.0f32;
         let mut darkest = 1.0f32;
         let mut brightest = 0.0f32;
-        for &[cached, reference, above, coarse] in values {
+        for &[
+            column_cached,
+            reference,
+            cached,
+            direct_expected,
+            above,
+            coarse,
+            mid_height,
+            _,
+        ] in values
+        {
+            assert!((0.0..=1.0).contains(&column_cached));
             assert!((0.0..=1.0).contains(&cached));
             assert!(
-                (cached - reference).abs() < 0.055,
-                "cached={cached}, dense={reference}"
+                (column_cached - reference).abs() < 0.055,
+                "column={column_cached}, dense={reference}"
+            );
+            assert!(
+                (cached - direct_expected).abs() < 1e-5,
+                "direct={cached}, expected={direct_expected}"
+            );
+            assert!(
+                cached <= column_cached + 1e-5,
+                "direct shadow {cached} must be at least as dark as cloud light {column_cached}"
+            );
+            assert!(
+                cached <= mid_height + 1e-5 && mid_height <= above + 1e-5,
+                "height ordering violated: ground={cached}, mid={mid_height}, above={above}"
             );
             assert!((above - 1.0).abs() < 1e-5, "above={above}");
             assert!((coarse - 0.37).abs() < 1e-5);
+            column_darkest = column_darkest.min(column_cached);
+            column_brightest = column_brightest.max(column_cached);
             darkest = darkest.min(cached);
             brightest = brightest.max(cached);
         }
         if coverage > 0.0 {
-            assert!(brightest - darkest > 0.25, "{darkest}..{brightest}");
+            assert!(
+                column_brightest - column_darkest > 0.25,
+                "column {column_darkest}..{column_brightest}"
+            );
+            assert!(
+                brightest - darkest > 0.25,
+                "direct shadow {darkest}..{brightest}"
+            );
             if !previous_pattern.is_empty() {
                 let moved = values
                     .iter()
                     .zip(&previous_pattern)
-                    .filter(|(value, previous)| (value[0] - **previous).abs() > 0.05)
+                    .filter(|(value, previous)| (value[2] - **previous).abs() > 0.05)
                     .count();
                 assert!(moved > 8, "wind must move the sunlight patches");
             }
-            previous_pattern = values.iter().map(|value| value[0]).collect();
+            previous_pattern = values.iter().map(|value| value[2]).collect();
         } else {
+            assert!((column_darkest - 1.0).abs() < 1e-5);
             assert!((darkest - 1.0).abs() < 1e-5);
         }
         drop(mapped);
